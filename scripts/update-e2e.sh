@@ -212,7 +212,7 @@ follow() {
         if [ "$CODE" = 200 ] && [ "$(jq -r '.run.run_id // empty' <<<"$BODY")" = "$run_id" ]; then
             now="$(jq -r '"\(.run.effective) at \(.run.step)"' <<<"$BODY")"
             if [ "$now" != "$seen" ]; then
-                log "  run ${run_id:0:8}: $now"
+                log "  run ${run_id: -12}: $now"
                 seen=$now
             fi
             case "$(jq -r .run.effective <<<"$BODY")" in
@@ -222,7 +222,7 @@ follow() {
                     ;;
             esac
         elif [ "$CODE" != 200 ] && [ "$seen" != "HTTP $CODE" ]; then
-            log "  run ${run_id:0:8}: HTTP $CODE (the gateway restarts)"
+            log "  run ${run_id: -12}: HTTP $CODE (the gateway restarts)"
             seen="HTTP $CODE"
         fi
         sleep 2
