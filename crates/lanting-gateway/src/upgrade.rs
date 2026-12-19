@@ -213,6 +213,14 @@ impl Host {
             .as_deref()
             .map(|dir| dir.join(lanting_core::upgrade::STATE_DIR).join("audited"))
     }
+
+    /// Where the environment a run is given is, beside the state: a path
+    /// systemd takes, so absolute.
+    fn env_path(&self) -> Option<PathBuf> {
+        self.data_dir.as_deref().and_then(|dir| {
+            std::path::absolute(dir.join(lanting_core::upgrade::STATE_DIR).join("env")).ok()
+        })
+    }
 }
 
 /// `name`, an executable on `PATH` (or in `/usr/bin` or `/bin`).
@@ -479,16 +487,18 @@ fn passed_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
 }
 
 /// What `systemd-run` is given to start `job` as run `run_id` for user
-/// `started_by`, with `cli`, the `lanting` beside the gateway, and `env`,
-/// from the gateway's environment; `exec` when it takes
-/// `--service-type=exec`.
+/// `started_by`, with `cli`, the `lanting` beside the gateway, and
+/// `env_file`, root's file of what the run is given of the gateway's
+/// environment, if anything is; `exec` when it takes `--service-type=exec`.
+/// The values themselves are never on the command line, nor in the unit's
+/// properties others can read with `systemctl show`: only the file's path.
 #[must_use]
 pub fn launch_args(
     cli: &Path,
     job: &Job,
     run_id: Uuid,
     started_by: Uuid,
-    env: &[(String, String)],
+    env_file: Option<&Path>,
     exec: bool,
 ) -> Vec<String> {
     let description = match job {
@@ -520,10 +530,12 @@ pub fn launch_args(
         // Agents keep answering while it reads their files.
         args.extend(["-p", "Nice=10", "-p", "IOSchedulingClass=idle"].map(String::from));
     }
-    args.extend(
-        env.iter()
-            .map(|(name, value)| format!("--setenv={name}={value}")),
-    );
+    if let Some(file) = env_file {
+        args.extend([
+            "-p".into(),
+            format!("EnvironmentFile={}", file.to_string_lossy()),
+        ]);
+    }
     args.push(cli.to_string_lossy().into_owned());
     match job {
         Job::Update(tag) => args.extend(["update".into(), "--version".into(), tag.0.clone()]),
@@ -1084,18 +1096,50 @@ fn read_audited(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Keep `runs` in `path`, whole or not at all: written to a new file in its
-/// directory (made 0700 if it is not there) and renamed over it.
+/// Keep `runs` in `path`, whole or not at all.
 fn write_audited(path: &Path, runs: &[String]) -> std::io::Result<()> {
+    let mut text = runs.join("\n");
+    text.push('\n');
+    write_whole(path, &text)
+}
+
+/// `env` as systemd's `EnvironmentFile=` reads it: one `NAME="value"` a
+/// line, with `"`, `\`, `` ` `` and `$` escaped, which every systemd since
+/// 236 reads back as written (no value holds a line break or NUL, see
+/// [`passed_env`]).
+fn env_file_text(env: &[(String, String)]) -> String {
+    env.iter()
+        .map(|(name, value)| {
+            let mut line = format!("{name}=\"");
+            for c in value.chars() {
+                if matches!(c, '"' | '\\' | '`' | '$') {
+                    line.push('\\');
+                }
+                line.push(c);
+            }
+            line.push_str("\"\n");
+            line
+        })
+        .collect()
+}
+
+/// Write `text` to `path`, root's alone (0600) and whole or not at all:
+/// written to a new file in its directory (made 0700 if it is not there)
+/// and renamed over it.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::other("no directory"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("no file name"))?
+        .to_string_lossy();
     if !dir.exists() {
         std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
             .create(dir)?;
     }
-    let temporary = dir.join(format!(".audited.{}.tmp", std::process::id()));
+    let temporary = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&temporary);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -1103,8 +1147,6 @@ fn write_audited(path: &Path, runs: &[String]) -> std::io::Result<()> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&temporary)?;
-    let mut text = runs.join("\n");
-    text.push('\n');
     let written = file
         .write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
@@ -1312,7 +1354,17 @@ impl Upgrade {
         self.idle_now().await?;
         let run_id = Uuid::now_v7();
         let env = passed_env(|name| std::env::var(name).ok());
-        let args = launch_args(&ready.cli, &job, run_id, *user.as_uuid(), &env, ready.exec);
+        let env_file = self.env_file(&env).map_err(|e| {
+            ApiError::Unavailable(format!("could not write what the run is given: {e}"))
+        })?;
+        let args = launch_args(
+            &ready.cli,
+            &job,
+            run_id,
+            *user.as_uuid(),
+            env_file.as_deref(),
+            ready.exec,
+        );
         let mut launch = Launch {
             run_id,
             op: job.op(),
@@ -1378,6 +1430,26 @@ impl Upgrade {
         *self.launched.lock().unwrap_or_else(PoisonError::into_inner) = Some(launch.clone());
         self.watch(db.clone(), fallback);
         Ok(launch.view(true))
+    }
+
+    /// Write `env` to the file the run is given, root's alone, and say where
+    /// it is; nothing to pass, no file (one left from an earlier run is
+    /// removed).
+    fn env_file(&self, env: &[(String, String)]) -> std::io::Result<Option<PathBuf>> {
+        let path = self.host.env_path();
+        if env.is_empty() {
+            if let Some(path) = &path
+                && let Err(e) = std::fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+            return Ok(None);
+        }
+        let path =
+            path.ok_or_else(|| std::io::Error::other("the gateway has no data directory"))?;
+        write_whole(&path, &env_file_text(env))?;
+        Ok(Some(path))
     }
 
     /// `update.started` or `backup.started`, for `launch`.
@@ -2061,7 +2133,7 @@ pub(crate) mod tests {
         let user = Uuid::parse_str("0193d2a4-0000-7000-8000-0000000000aa").unwrap();
         let cli = Path::new("/usr/local/bin/lanting");
         assert_eq!(
-            launch_args(cli, &Job::Update(tag.clone()), run, user, &[], true),
+            launch_args(cli, &Job::Update(tag.clone()), run, user, None, true),
             [
                 "--unit=lanting-update",
                 "--description=Lanting update to v0.4.2, from the dashboard",
@@ -2084,7 +2156,7 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(
-            launch_args(cli, &Job::Backup, run, user, &[], false),
+            launch_args(cli, &Job::Backup, run, user, None, false),
             [
                 "--unit=lanting-update",
                 "--description=Lanting backup, from the dashboard",
@@ -2132,17 +2204,68 @@ pub(crate) mod tests {
             ));
         }
         assert_eq!(env, expected, "no line breaks, nothing empty, nothing else");
-        let args = launch_args(cli, &Job::Update(tag), run, user, &env, true);
+        // Only the path of root's file reaches the command line and the
+        // unit's properties, never a value (a proxy may hold a password).
+        let file = Path::new("/var/lib/lanting/update/env");
+        let args = launch_args(cli, &Job::Update(tag), run, user, Some(file), true);
         let at = args
             .iter()
             .position(|a| a == "/usr/local/bin/lanting")
             .unwrap();
-        let setenv: Vec<String> = expected
-            .iter()
-            .map(|(name, value)| format!("--setenv={name}={value}"))
-            .collect();
-        assert_eq!(args[at - setenv.len()..at], setenv[..], "{args:?}");
-        assert_eq!(args[at - setenv.len() - 1], "TimeoutStopSec=60");
+        assert_eq!(
+            args[at - 4..at],
+            [
+                "TimeoutStopSec=60",
+                "-p",
+                "EnvironmentFile=/var/lib/lanting/update/env"
+            ][..],
+            "{args:?}"
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("proxy.example") || a.contains("setenv")),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn the_environment_a_run_is_given_is_root_s_file_alone() {
+        // As systemd's EnvironmentFile= reads it back: in double quotes, with
+        // what is special there escaped.
+        let env = vec![
+            (
+                "HTTPS_PROXY".to_string(),
+                r#"http://us$er:p'a"ss\w`d #x@proxy.example:3128"#.to_string(),
+            ),
+            ("no_proxy".to_string(), "localhost, 127.0.0.1 ".to_string()),
+        ];
+        assert_eq!(
+            env_file_text(&env),
+            "HTTPS_PROXY=\"http://us\\$er:p'a\\\"ss\\\\w\\`d #x@proxy.example:3128\"\n\
+             no_proxy=\"localhost, 127.0.0.1 \"\n"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let upgrade = on_host(dir.path(), Arc::new(server("inactive")));
+        let path = std::path::absolute(dir.path())
+            .unwrap()
+            .join("data")
+            .join(lanting_core::upgrade::STATE_DIR)
+            .join("env");
+        assert_eq!(upgrade.env_file(&env).unwrap(), Some(path.clone()));
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), env_file_text(&env));
+
+        // Nothing to pass: no file, and none left from before.
+        assert_eq!(upgrade.env_file(&[]).unwrap(), None);
+        assert!(!path.exists());
+        assert_eq!(upgrade.env_file(&[]).unwrap(), None);
     }
 
     #[test]

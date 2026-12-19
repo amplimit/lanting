@@ -71,7 +71,7 @@ Dashboard 的 **settings** 页面可开启或关闭它并写入 config.toml（�
 
 谁是运维者，决定了谁能发起。未开启登录的单用户网关上，凡是从回环地址访问它的人都是运维者，而不带 `Origin` 头的请求（例如用 `curl` 访问 `listen`）不算其他站点的页面：因此 `update_from_dashboard` 开启时（默认如此），**服务器上的任何用户都可以发起一次备份，或升级到兰亭官方的最新版本**。有不可信的人能登录这台服务器时，请关闭它。设置了 `trust_header`（单点登录）时没有人是运维者，这些功能都不可用：请在服务器上升级。
 
-从 Dashboard 发起的升级就是替你运行 `sudo lanting update`：先备份（总是备份，备份到网关服务的 `HOME`），安装该版本，重启网关，再升级各渠道适配器（见[升级](install.md#upgrading)）。网关用 `systemd-run` 以临时单元 `lanting-update` 启动它，不在网关自己的服务之内，因为升级会重启那个服务；网关自己用的代理（`HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY` 和 `NO_PROXY`，大小写均可）也会传给它；它的输出在 journal 中（`journalctl -u lanting-update`）。同一时间只运行一个：`lanting-update` 已加载，或服务器上的 `lanting update` 持有它的锁时，都不会启动新的；systemd 说不清 `lanting-update` 是否已加载时也不会。安装的版本是网关上次检查时找到的最新版本，它必须就是页面显示的那个，且比网关新：不能降级，也不能重装同一版本。从哪里下载由 `lanting update` 决定，而不是页面。运维者看到版本、Agent 会重启以及备份位置后确认一次即可，不需要再输入密码。
+从 Dashboard 发起的升级就是替你运行 `sudo lanting update`：先备份（总是备份，备份到网关服务的 `HOME`），安装该版本，重启网关，再升级各渠道适配器（见[升级](install.md#upgrading)）。网关用 `systemd-run` 以临时单元 `lanting-update` 启动它，不在网关自己的服务之内，因为升级会重启那个服务；网关自己用的代理（`HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY` 和 `NO_PROXY`，大小写均可）也会传给它，经由只有 root 能读的文件（数据目录下的 `update/env`），因此代理地址中的密码不会出现在命令行上，也不会出现在 `systemctl show` 给任何人看的内容中；它的输出在 journal 中（`journalctl -u lanting-update`）。同一时间只运行一个：`lanting-update` 已加载，或服务器上的 `lanting update` 持有它的锁时，都不会启动新的；systemd 说不清 `lanting-update` 是否已加载时也不会。安装的版本是网关上次检查时找到的最新版本，它必须就是页面显示的那个，且比网关新：不能降级，也不能重装同一版本。从哪里下载由 `lanting update` 决定，而不是页面。运维者看到版本、Agent 会重启以及备份位置后确认一次即可，不需要再输入密码。
 
 只有以下条件全部满足时 Dashboard 才能发起；否则会给出以下原因之一：
 
