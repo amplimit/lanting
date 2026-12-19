@@ -31,6 +31,9 @@ pub struct CliConfig {
     pub trust_header: CliTrustHeader,
     pub db_path: Option<PathBuf>,
     pub workspace_root: Option<PathBuf>,
+    /// Backups `lanting update` keeps where it writes them
+    /// ([`lanting_core::backup::KEPT`] when unset).
+    pub backups_kept: Option<u32>,
     pub channels: BTreeMap<String, CliChannel>,
 }
 

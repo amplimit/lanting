@@ -85,6 +85,9 @@ enum Command {
         /// Only say which newer releases are out.
         #[arg(long)]
         check: bool,
+        /// With `--check`, print what it found as JSON alone.
+        #[arg(long, requires = "check")]
+        json: bool,
         /// Update only the gateway, not the channel adapters.
         #[arg(long, value_name = "COMPONENT", value_parser = ["gateway"])]
         only: Option<String>,
@@ -637,12 +640,14 @@ fn main() -> anyhow::Result<()> {
         Command::Update {
             version,
             check,
+            json,
             only,
             no_backup,
             allow_downgrade,
         } => async_runtime()?.block_on(run_update(
             version,
             check,
+            json,
             !no_backup,
             allow_downgrade,
             only.is_some(),
@@ -803,6 +808,11 @@ async fn run_backup(output: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     for note in &manifest.incomplete {
         println!("not in the backup: {note}");
     }
+    // Written where the operator chose, so no older backup is removed.
+    let kind = lanting_core::backup::Kind::Manual;
+    if let Err(e) = backup::write_note(&output, &manifest, kind, None) {
+        eprintln!("warning: {e:#}");
+    }
     let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
     println!(
         "backed up the gateway and {} agent(s) to {} ({:.1} MB)",
@@ -831,17 +841,19 @@ async fn run_backup(_output: Option<std::path::PathBuf>) -> anyhow::Result<()> {
 async fn run_update(
     version: Option<String>,
     check: bool,
+    json: bool,
     backup: bool,
     downgrade: bool,
     only_gateway: bool,
 ) -> anyhow::Result<()> {
-    update::run(version, check, backup, downgrade, only_gateway).await
+    update::run(version, check, json, backup, downgrade, only_gateway).await
 }
 
 #[cfg(not(unix))]
 async fn run_update(
     _version: Option<String>,
     _check: bool,
+    _json: bool,
     _backup: bool,
     _downgrade: bool,
     _only_gateway: bool,
@@ -1071,5 +1083,19 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn update_json_goes_with_check() {
+        let cli = Cli::try_parse_from(["lanting", "update", "--check", "--json"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                check: true,
+                json: true,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["lanting", "update", "--json"]).is_err());
     }
 }
