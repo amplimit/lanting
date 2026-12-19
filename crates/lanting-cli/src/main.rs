@@ -100,6 +100,9 @@ enum Command {
         /// Let `--version` name a release older than the gateway's.
         #[arg(long)]
         allow_downgrade: bool,
+        /// Do not check there is room on disk before anything is changed.
+        #[arg(long, hide = true, conflicts_with_all = ["check", "from_dashboard"])]
+        no_space_check: bool,
         /// Run as the dashboard's run RUN_ID: as root, only a newer
         /// `--version`, backed up first, with its state written as it goes
         /// for the gateway to show (issue #501).
@@ -668,6 +671,7 @@ fn main() -> anyhow::Result<()> {
             only,
             no_backup,
             allow_downgrade,
+            no_space_check,
             from_dashboard,
             started_by,
         } => async_runtime()?.block_on(run_update(
@@ -676,6 +680,7 @@ fn main() -> anyhow::Result<()> {
             json,
             !no_backup,
             allow_downgrade,
+            !no_space_check,
             only.is_some(),
             from_dashboard.map(|run_id| (run_id, started_by)),
         )),
@@ -896,6 +901,7 @@ async fn run_update(
     json: bool,
     backup: bool,
     downgrade: bool,
+    space_check: bool,
     only_gateway: bool,
     from_dashboard: FromDashboard,
 ) -> anyhow::Result<()> {
@@ -905,6 +911,7 @@ async fn run_update(
         json,
         backup,
         downgrade,
+        space_check,
         only_gateway,
         started(from_dashboard),
     )
@@ -918,6 +925,7 @@ async fn run_update(
     _json: bool,
     _backup: bool,
     _downgrade: bool,
+    _space_check: bool,
     _only_gateway: bool,
     _from_dashboard: FromDashboard,
 ) -> anyhow::Result<()> {
@@ -1216,6 +1224,16 @@ mod tests {
             &["lanting", "update", "--started-by", user][..],
             &[
                 "lanting",
+                "update",
+                "--version",
+                "v0.4.2",
+                "--from-dashboard",
+                run,
+                "--no-space-check",
+            ][..],
+            &["lanting", "update", "--check", "--no-space-check"][..],
+            &[
+                "lanting",
                 "backup",
                 "-o",
                 "x.tar.gz",
@@ -1243,5 +1261,14 @@ mod tests {
             .render_long_help()
             .to_string();
         assert!(!help.contains("from-dashboard"), "{help}");
+        assert!(!help.contains("no-space-check"), "{help}");
+        let cli = Cli::try_parse_from(["lanting", "update", "--no-space-check"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                no_space_check: true,
+                ..
+            }
+        ));
     }
 }

@@ -6,19 +6,24 @@
 //!
 //! The file is root's, in a directory only root reads (`<data>/update`,
 //! 0700), and is written whole each time, to a new file renamed over it, so
-//! a reader never finds half of one. Each step is written as it starts and
-//! ends; lines said and heartbeats at most once a second.
+//! a reader never finds half of one. The directory is opened once, without
+//! following a link, and everything after is done through that open
+//! directory, so what is checked of it is where the state goes. Each step is
+//! written as it starts and ends, as are the lines that say where a run is;
+//! other lines and heartbeats at most once a second.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
+use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, anyhow, bail};
 use lanting_core::upgrade::{Op, Outcome, State, StepId, StepStatus};
 
 /// How often at most the state is written for a line said or a heartbeat.
@@ -35,6 +40,11 @@ pub struct Started {
 /// A run's state and the file it is kept in.
 #[derive(Debug)]
 pub struct Progress {
+    /// The directory the state is in, open.
+    dir: File,
+    /// The state's name in it.
+    name: OsString,
+    /// Where it is, to say so.
     path: PathBuf,
     state: State,
     written: Instant,
@@ -61,9 +71,15 @@ impl Progress {
             &now(),
             std::process::id(),
         );
-        prepare(path)?;
-        write(path, &state)?;
+        let name = path
+            .file_name()
+            .context("the state's path names no file")?
+            .to_os_string();
+        let dir = open_dir(path)?;
+        write(&dir, &name, &state).with_context(|| format!("writing {}", path.display()))?;
         Ok(Self {
+            dir,
+            name,
             path: path.to_path_buf(),
             state,
             written: Instant::now(),
@@ -86,14 +102,17 @@ impl Progress {
     }
 
     fn flush(&mut self) {
-        match write(&self.path, &self.state) {
+        match write(&self.dir, &self.name, &self.state) {
             Ok(()) => {
                 self.dirty = false;
                 self.written = Instant::now();
             }
             Err(e) if !self.warned => {
                 self.warned = true;
-                eprintln!("warning: the state of this run is not written: {e:#}");
+                eprintln!(
+                    "warning: the state of this run is not written to {}: {e:#}",
+                    self.path.display()
+                );
             }
             Err(_) => {}
         }
@@ -160,6 +179,17 @@ pub fn say(line: impl AsRef<str>) {
     log(line.as_ref());
 }
 
+/// Print `line`, a mark of where the run is, and keep it in the run's log,
+/// written at once.
+pub fn say_now(line: impl AsRef<str>) {
+    println!("{}", line.as_ref());
+    with(true, |state, _| {
+        for line in line.as_ref().lines() {
+            state.push_log(line);
+        }
+    });
+}
+
 /// Print `line` to stderr, and keep it in the run's log.
 pub fn warn(line: impl AsRef<str>) {
     eprintln!("{}", line.as_ref());
@@ -194,51 +224,84 @@ pub fn finish(result: &anyhow::Result<()>) {
     }
 }
 
-/// Make `path`'s directory if it is not there, 0700; refuse one that is a
-/// link or not root's (when this runs as root), or a state that is not a
-/// regular file.
-fn prepare(path: &Path) -> anyhow::Result<()> {
+/// Why a data directory with `mode`, owned by `uid`, is not one a run as
+/// root keeps its state in: one another user can write to could have its
+/// `update` put in place of the one checked.
+fn data_dir_fits(mode: u32, uid: u32) -> Result<(), String> {
+    if uid != 0 {
+        return Err(format!("is owned by uid {uid}, not root"));
+    }
+    if mode & 0o022 != 0 {
+        return Err(format!(
+            "can be written by users other than root (mode {:o})",
+            mode & 0o777
+        ));
+    }
+    Ok(())
+}
+
+/// The directory of `path`, made 0700 if it is not there, opened without
+/// following a link: root's when this runs as root (as is the directory
+/// it is in, and only root writes there), made 0700 through the open
+/// directory, and holding no state but a regular file.
+fn open_dir(path: &Path) -> anyhow::Result<File> {
     let dir = path
         .parent()
         .context("the state's path names no directory")?;
     // SAFETY: geteuid has no preconditions and cannot fail.
     let root = unsafe { libc::geteuid() } == 0;
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() => {
-            if root && meta.uid() != 0 {
-                bail!("{} is owned by uid {}, not root", dir.display(), meta.uid());
-            }
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("setting the mode of {}", dir.display()))?;
-        }
-        Ok(_) => bail!("{} is not a directory", dir.display()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(dir)
-                .with_context(|| format!("making {}", dir.display()))?;
-        }
-        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    if root {
+        let data = dir
+            .parent()
+            .context("the state's directory is in no directory")?;
+        let meta = fs::metadata(data).with_context(|| format!("reading {}", data.display()))?;
+        data_dir_fits(meta.mode(), meta.uid())
+            .map_err(|why| anyhow!("{} {why}", data.display()))?;
     }
-    if let Ok(meta) = fs::symlink_metadata(path)
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            return Err(e).with_context(|| format!("making {}", dir.display()));
+        }
+        _ => {}
+    }
+    let open = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir);
+    let open = match open {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            bail!("{} is not a directory", dir.display())
+        }
+        other => other.with_context(|| format!("opening {}", dir.display()))?,
+    };
+    let meta = open.metadata()?;
+    if root && meta.uid() != 0 {
+        bail!("{} is owned by uid {}, not root", dir.display(), meta.uid());
+    }
+    open.set_permissions(fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("setting the mode of {}", dir.display()))?;
+    let name = path.file_name().context("the state's path names no file")?;
+    if let Ok(meta) = fs::symlink_metadata(within(&open, name))
         && !meta.is_file()
     {
         bail!("{} is not a regular file", path.display());
     }
-    Ok(())
+    Ok(open)
 }
 
-/// Write `state` to `path` whole: a new file beside it (0600, made only if
-/// it is not there), synced, renamed over it, and the rename synced.
-fn write(path: &Path, state: &State) -> anyhow::Result<()> {
-    let dir = path
-        .parent()
-        .context("the state's path names no directory")?;
-    let name = path.file_name().context("the state's path names no file")?;
-    let mut fresh_name = std::ffi::OsString::from(".");
+/// `name` in open directory `dir`, reached through it.
+fn within(dir: &File, name: &OsStr) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name)
+}
+
+/// Write `state` as `name` in open directory `dir` whole: a new file beside
+/// it (0600, made only if it is not there), synced, renamed over it, and the
+/// rename synced.
+fn write(dir: &File, name: &OsStr, state: &State) -> io::Result<()> {
+    let mut fresh_name = OsString::from(".");
     fresh_name.push(name);
     fresh_name.push(format!(".{}.tmp", std::process::id()));
-    let fresh = dir.join(fresh_name);
+    let fresh = within(dir, &fresh_name);
     let _ = fs::remove_file(&fresh);
     let written = (|| -> io::Result<()> {
         let mut file = OpenOptions::new()
@@ -250,13 +313,13 @@ fn write(path: &Path, state: &State) -> anyhow::Result<()> {
         file.write_all(&serde_json::to_vec_pretty(state)?)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&fresh, path)?;
-        File::open(dir)?.sync_all()
+        fs::rename(&fresh, within(dir, name))?;
+        dir.sync_all()
     })();
     if written.is_err() {
         let _ = fs::remove_file(&fresh);
     }
-    written.with_context(|| format!("writing {}", path.display()))
+    written
 }
 
 #[cfg(test)]
@@ -355,11 +418,24 @@ mod tests {
     }
 
     #[test]
+    fn a_data_directory_only_root_writes_to_is_one_to_keep_it_in() {
+        assert!(data_dir_fits(0o40755, 0).is_ok());
+        assert!(data_dir_fits(0o40700, 0).is_ok());
+        let err = data_dir_fits(0o40775, 0).unwrap_err();
+        assert!(err.contains("other than root"), "{err}");
+        assert!(data_dir_fits(0o40757, 0).is_err());
+        assert!(data_dir_fits(0o41777, 0).is_err());
+        let err = data_dir_fits(0o40755, 1000).unwrap_err();
+        assert!(err.contains("uid 1000"), "{err}");
+    }
+
+    #[test]
     fn without_a_run_nothing_is_written() {
         // Only said: no run was begun in this process by this test, and
         // none of these fails or writes.
         step(StepId::Download);
         say("said");
+        say_now("said at once");
         warn("warned");
         beat();
         finish(&Ok(()));

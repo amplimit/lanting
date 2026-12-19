@@ -197,6 +197,10 @@ pub struct State {
     pub from: Option<String>,
     pub to: Option<String>,
     pub outcome: Outcome,
+    /// The gateway runs the release asked for, put in place by this run:
+    /// so with an update that failed after (an adapter's), the gateway's
+    /// part of it is done.
+    pub gateway_updated: bool,
     /// The step it is at; where it stopped, when it failed.
     pub step: StepId,
     pub steps: Vec<Step>,
@@ -289,14 +293,27 @@ impl State {
     }
 
     /// End the run at `now` as `outcome`; a run that failed says why in
-    /// `error`, and the step it was at failed.
+    /// `error`, and the step it was at failed: the one that runs, or with
+    /// none running (it failed between steps), the last taken.
     pub fn finish(&mut self, outcome: Outcome, now: &str, error: Option<String>) {
-        let status = if outcome == Outcome::Succeeded {
-            StepStatus::Done
-        } else {
-            StepStatus::Failed
-        };
-        self.end_step(status, now, None);
+        if outcome == Outcome::Succeeded {
+            self.end_step(StepStatus::Done, now, None);
+        } else if self
+            .steps
+            .last()
+            .is_some_and(|s| s.status == StepStatus::Running)
+        {
+            self.end_step(StepStatus::Failed, now, None);
+        } else if let Some(last) = self
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| s.status != StepStatus::Skipped)
+        {
+            last.status = StepStatus::Failed;
+            last.finished_at.get_or_insert_with(|| now.to_string());
+            self.step = last.id;
+        }
         if outcome == Outcome::Succeeded {
             self.step = StepId::Done;
         }
@@ -367,6 +384,16 @@ mod tests {
         assert!(!state.interrupted(false));
         assert_eq!(state.updated_at, "t6");
 
+        // Failing between steps fails the last one taken, not one skipped.
+        let mut between = State::new("r3", Op::Backup, None, "t0", 1);
+        between.start_step(StepId::Backup, "t1");
+        between.end_step(StepStatus::Done, "t2", None);
+        between.skip_step(StepId::Prune, "t3", "incomplete");
+        between.finish(Outcome::Failed, "t4", Some("incomplete".into()));
+        assert_eq!(between.step, StepId::Backup);
+        assert_eq!(between.steps[1].status, StepStatus::Failed);
+        assert_eq!(between.steps[2].status, StepStatus::Skipped);
+
         let mut done = State::new("r2", Op::Backup, None, "t0", 1);
         done.finish(Outcome::Succeeded, "t1", None);
         assert_eq!(done.step, StepId::Done);
@@ -417,6 +444,7 @@ mod tests {
         assert_eq!(json["steps"][0]["status"], "running");
         assert_eq!(json["components"][0]["status"], "updated");
         assert_eq!(json["backup"]["kept_all_because_incomplete"], false);
+        assert_eq!(json["gateway_updated"], false);
         assert_eq!(
             serde_json::to_value(Outcome::RolledBack).unwrap(),
             "rolled_back"

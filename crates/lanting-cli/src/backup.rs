@@ -561,6 +561,46 @@ pub fn databases_bytes(install: &Install) -> u64 {
     total
 }
 
+/// The bytes of what a backup of `install` holds, as it is on disk: the
+/// gateway's database, every file of every agent and the skills for every
+/// agent (links not followed). The archive holds them compressed.
+pub fn contents_bytes(install: &Install) -> u64 {
+    let db: u64 = ["", "-wal"]
+        .iter()
+        .map(|suffix| {
+            let mut name = install.db.as_os_str().to_os_string();
+            name.push(suffix);
+            fs::symlink_metadata(PathBuf::from(name))
+                .ok()
+                .filter(fs::Metadata::is_file)
+                .map_or(0, |m| m.len())
+        })
+        .sum();
+    db + tree_bytes(&install.workspaces) + tree_bytes(&install.shared())
+}
+
+/// The bytes of the regular files under `root`, never through a link.
+fn tree_bytes(root: &Path) -> u64 {
+    let mut total = 0;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file() {
+                total += entry.metadata().map_or(0, |m| m.len());
+            }
+        }
+    }
+    total
+}
+
 /// The size of the newest backup in `dir`, as [`prune`] counts backups.
 pub fn newest_bytes(dir: &Path) -> Option<u64> {
     fs::read_dir(dir)
@@ -807,9 +847,6 @@ impl Walk<'_> {
             .collect::<io::Result<_>>()?;
         children.sort();
         for child in children {
-            if name == Path::new(AGENTS) {
-                crate::progress::beat();
-            }
             let path = base.join(&child);
             let entry = name.join(&child);
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -846,6 +883,9 @@ impl Walk<'_> {
         meta: &fs::Metadata,
         dir_meta: &fs::Metadata,
     ) -> io::Result<()> {
+        // Alive while large directories are archived; written once a
+        // second at most.
+        crate::progress::beat();
         if let Some(copy) = self.copies.get(entry) {
             let mut header = tar::Header::new_gnu();
             header.set_metadata_in_mode(meta, tar::HeaderMode::Complete);
