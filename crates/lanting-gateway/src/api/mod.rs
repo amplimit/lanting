@@ -40,6 +40,7 @@ pub mod skills;
 pub mod tasks;
 pub mod team_credentials;
 pub mod teams;
+pub mod update;
 pub mod usage;
 pub mod webchat_ws;
 pub mod webhooks;

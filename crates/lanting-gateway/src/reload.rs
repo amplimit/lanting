@@ -131,6 +131,16 @@ pub const RULES: &[ReloadRule] = &[
         prefix: "attachments",
         kind: ReloadKind::Hot,
     },
+    // Read when the dashboard asks (issue #501). `update_check`, the daily
+    // look, starts with the gateway and stays restart-class.
+    ReloadRule {
+        prefix: "update_from_dashboard",
+        kind: ReloadKind::Hot,
+    },
+    ReloadRule {
+        prefix: "backups_kept",
+        kind: ReloadKind::Hot,
+    },
     ReloadRule {
         prefix: "reload",
         kind: ReloadKind::Restart,
@@ -257,6 +267,8 @@ pub struct ReloadHandles {
     /// `[llm.endpoints]` as the gateway started with them, which a reloaded
     /// model list may name.
     pub endpoints: Arc<crate::config::Endpoints>,
+    /// `update_from_dashboard` and `backups_kept`.
+    pub upgrade: Arc<crate::upgrade::Settings>,
 }
 
 impl ReloadHandles {
@@ -274,6 +286,7 @@ impl ReloadHandles {
             attachments: Arc::new(ArcSwap::from_pointee(cfg.attachments.clone())),
             channels: Arc::new(ArcSwap::from_pointee(cfg.channels.clone())),
             endpoints: Arc::new(cfg.llm.endpoints.clone()),
+            upgrade: Arc::new(crate::upgrade::Settings::from_config(cfg)),
         }
     }
 
@@ -281,7 +294,14 @@ impl ReloadHandles {
     /// whose dot-path appears in `paths`.
     pub fn apply_hot(&self, new: &GatewayConfig, paths: &[String]) {
         for path in paths {
-            if path.starts_with("allowed_origins") {
+            if path == "update_from_dashboard" || path == "backups_kept" {
+                self.upgrade.reload(new);
+                info!(
+                    update_from_dashboard = new.update_from_dashboard,
+                    backups_kept = new.backups_kept,
+                    "hot-reloaded updating from the dashboard"
+                );
+            } else if path.starts_with("allowed_origins") {
                 self.allowed_origins
                     .store(Arc::new(new.allowed_origins.clone()));
                 info!(
@@ -668,6 +688,28 @@ mod tests {
         assert!(plan.restart_paths.is_empty());
         handles.apply_hot(&edited, &plan.hot_paths);
         assert_eq!(*handles.video.load_full(), edited.video);
+    }
+
+    #[test]
+    fn updating_from_the_dashboard_applies_in_place() {
+        let old = GatewayConfig::default();
+        let handles = ReloadHandles::from_config(&old);
+        assert!(handles.upgrade.from_dashboard());
+        assert_eq!(handles.upgrade.backups_kept(), 5);
+        let new = GatewayConfig::from_toml(
+            "update_from_dashboard = false\nbackups_kept = 3\nupdate_check = false\n",
+        )
+        .expect("config");
+        let plan = ReloadPlan::build(&diff_paths(
+            &serde_json::to_value(&old).expect("old"),
+            &serde_json::to_value(&new).expect("new"),
+        ));
+        assert_eq!(plan.hot_paths, ["backups_kept", "update_from_dashboard"]);
+        assert_eq!(plan.restart_paths, ["update_check"], "the daily look");
+        handles.apply_hot(&new, &plan.hot_paths);
+        assert!(!handles.upgrade.from_dashboard());
+        assert_eq!(handles.upgrade.backups_kept(), 3);
+        assert!(handles.upgrade.auto_check, "as the gateway started");
     }
 
     #[test]

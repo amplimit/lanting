@@ -62,3 +62,39 @@ browse = true   # default false
 ```
 
 The dashboard's **settings** page turns it on or off and writes it to config.toml (with `trust_header` on, only the file can); it applies at once. With it on, every agent's page is there unless its owner turns it off on the agent's settings page (`PUT /agents/{id}/workspace/access`); with it off, no agent's is, and an agent's settings cannot turn it on. Only the owner can browse, and not from another site's page. Links in the workspace are listed with where they point and never followed; the agent's database and `.lanting` are never listed or sent (by name: a copy the agent makes elsewhere is shown like any file, as the agent can read them anyway); files over 50 MB are not sent; images are shown in place and everything else is sent as a download. Changes are audited as `workspace.browse.changed` and `agent.workspace_browse.changed`.
+
+## Updating and backing up
+
+The gateway's operator can update Lanting and back it up from the dashboard (the page comes in a later release; the gateway already serves its API, below). `update_from_dashboard = false` in config.toml turns that off, and `backups_kept` (5 by default) says how many backups are kept; both apply at once, without a restart. The dashboard shows the setting but cannot change it.
+
+An update from the dashboard is `sudo lanting update` run for you: it backs up first (always, to the `HOME` of the gateway's service), installs the release, restarts the gateway, then updates the channel adapters (see [Upgrading](install.md#upgrading)). The gateway starts it with `systemd-run` as the transient unit `lanting-update`, outside its own service, which the update restarts; its output is in the journal (`journalctl -t lanting-update`). Only one runs at a time: none starts while `lanting-update` is loaded or a `lanting update` on the server holds its lock. The release installed is the newest the gateway found when it last looked, which must be the one the page showed and newer than the gateway: no older release, and not the same one again. Where it is downloaded from is for `lanting update` to say, not the page. The operator confirms once, seeing the release, that agents restart and where the backup goes; no password is asked again.
+
+The dashboard can start a run only where all of these hold; otherwise it says why, as one of these reasons:
+
+| Reason | What is missing |
+|---|---|
+| `disabled` | `update_from_dashboard = false` |
+| `not_root` | the gateway runs as root |
+| `not_systemd_unit` | the gateway is the main process of the systemd unit `lanting` |
+| `no_systemd_run` | `systemd-run` is on the server |
+| `old_systemd` | systemd is 236 or newer |
+| `no_cli` | `lanting` is beside the gateway's binary |
+| `cli_unsafe` | that `lanting` and its directory are root's, and no one else can write to them |
+| `no_release_for_arch` | Lanting publishes a release for this machine (x86_64 or aarch64) |
+
+The gateway looks for a newer release once a day (`update_check = false` turns that off), and when the operator asks; a look asked for within two minutes of the last is answered with what that found (GitHub answers 60 calls an hour from an address that does not sign in). Asked for, it also runs `lanting update --check --json` to say what would become of each component.
+
+How a run goes is read from the state `lanting` writes (`update/state.json` in the gateway's data directory); the gateway writes none of it. A run that says it runs, while nothing of it does (its unit, its lock, its process) and its state has not changed for 30 seconds, is shown as `interrupted`: killed, or the machine stopped. A run that ended before it wrote its state (refused before it began: another update holding the lock, say) is shown as failed at the step `launch`, with the journal's last lines; that is kept in the gateway's memory only.
+
+Backups are listed from the `HOME` of the gateway's service (`/root` as install.sh sets it up), newest first: the files named as `lanting backup` and `lanting update` name them, links and other files left out, with their time, size, path, what made them and what is missing from them, from the note beside each (a backup from before notes is listed from its name). Each comes with the commands that restore it on the server, in the gateway's own environment: stop the gateway, put back the release that made it when that is needed (a backup made before an update, by a release other than the one that runs, or a backup made by a newer release), `lanting restore --force`, and start the gateway. **No backup can be downloaded from the dashboard**: each holds everyone's chats and files.
+
+| Request | What it does |
+|---|---|
+| `GET /settings/update` | `{current, check: {auto, checked_at, latest, newer, notes, url, published_at, error, cached, components, components_at, components_error}, dashboard: {enabled, available, reason, reason_text}, run}` |
+| `POST /settings/update/check` | looks now; answers as `GET`, `cached: true` when it did not look again |
+| `POST /settings/update/start` | `{"release": "v0.4.2", "confirm": true}`: `202 {run}`; 400 for a body not so; 403 off or not possible here; 409 while a run goes, or when the release is not the one the gateway found |
+| `GET /settings/update/run` | `{run}`, to follow a run |
+| `GET /settings/backups` | `{dir, keep, free_bytes, items: [{name, path, bytes, created_at, kind, for_release, made_by, incomplete, restore}]}` |
+| `POST /settings/backups` | `{"confirm": true}`: `202 {run}`, a backup alone |
+
+`run` is the state as `lanting` writes it (`outcome`, `step`, `steps`, `backup`, `components`, `gateway_updated`, `error`, `log` and the rest), or `null` before the first, with `effective` (`running`, `succeeded`, `failed`, `rolled_back` or `interrupted`) and `active` (something of it runs: its unit, its lock or its process). Only the operator may use these, and only from the dashboard's own page (or one in `allowed_origins`), whether or not the dashboard asks for a login. The gateway audits `update.started` and `backup.started` when it starts a run, and when it ends, `update.finished` (with how it ended, the version that runs then, the backup and the components), `backup.made` (`trigger` is `update` or `dashboard`) and `backup.failed`, each once, recorded for whoever started it.

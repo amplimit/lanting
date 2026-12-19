@@ -43,6 +43,7 @@ mod tasks;
 mod timezone;
 mod transcribe;
 mod update_check;
+mod upgrade;
 mod video;
 mod web_fetch;
 mod web_search;
@@ -208,6 +209,8 @@ struct AppState {
     pub search: Arc<web_search::WebSearch>,
     /// What people ask each other through their agents (issue #463).
     pub people: people::People,
+    /// Updating and backing up from the dashboard (issue #501).
+    pub upgrade: Arc<upgrade::Upgrade>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -672,6 +675,11 @@ async fn serve() -> anyhow::Result<()> {
         models_write: Arc::new(tokio::sync::Mutex::new(())),
         search: Arc::clone(&search),
         people: people::People::new(db.clone(), registry.clone(), cfg.workspace_root.clone()),
+        upgrade: Arc::new(upgrade::Upgrade::new(
+            Arc::clone(&reload_handles.upgrade),
+            upgrade::Host::detect(&cfg.db_path),
+            Arc::new(upgrade::Processes),
+        )),
     };
     let start: agent_requests::Starter = {
         let state = state.clone();
@@ -834,7 +842,13 @@ async fn serve() -> anyhow::Result<()> {
     // Background task: a look for a newer release, once a day (issue #236).
     let update_task = cfg
         .update_check
-        .then(|| update_check::spawn(state.http.clone()));
+        .then(|| update_check::spawn(Arc::clone(&state.upgrade.checks), state.http.clone()));
+    // A run from the dashboard that ended, or ends, while no gateway
+    // watched it (this one restarted on the release it installed) is
+    // audited now, or as it ends (issue #501).
+    state
+        .upgrade
+        .watch(state.db.clone(), state.bootstrap_user_id);
 
     // Background task: config watcher.
     let reload_task = reload::spawn_watcher(config_path, cfg.clone(), reload_handles);
@@ -1037,6 +1051,14 @@ fn management() -> Router<AppState> {
             post(api::login::link_password).layer(few_bytes()),
         )
         .route("/settings/login", get(api::login::settings))
+        .route("/settings/update", get(api::update::get))
+        .route("/settings/update/check", post(api::update::check))
+        .route("/settings/update/start", post(api::update::start))
+        .route("/settings/update/run", get(api::update::run))
+        .route(
+            "/settings/backups",
+            get(api::update::backups).post(api::update::back_up),
+        )
         .route("/settings/login/on", post(api::login::turn_on))
         .route("/settings/login/off", post(api::login::turn_off))
         .route(

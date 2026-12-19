@@ -114,7 +114,7 @@ pub async fn info(
         "trust_header": app.trusted_proxies.is_some(),
         "version": env!("CARGO_PKG_VERSION"),
         // A newer release, when the gateway looked and found one (#236).
-        "newer_release": crate::update_check::newer(),
+        "newer_release": app.upgrade.checks.newer(),
     }))
 }
 
@@ -456,6 +456,7 @@ pub(crate) mod tests {
         );
         let app = AppState {
             people,
+            upgrade: Arc::new(crate::upgrade::Upgrade::idle()),
             db: pool,
             bootstrap_user_id: bootstrap,
             passwords: crate::login::Passwords::default(),
