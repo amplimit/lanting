@@ -12,6 +12,12 @@ authors.workspace = true
 name = "lanting"
 path = "src/main.rs"
 
+[features]
+# `LANTING_TEST_RELEASES` names a server to look for releases on, in place
+# of GitHub: for the end-to-end tests of `lanting update` (issue #501). Off
+# in every build that is installed.
+e2e = []
+
 [dependencies]
 lanting-core.workspace = true
 lanting-db.workspace = true

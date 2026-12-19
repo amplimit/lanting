@@ -13,6 +13,7 @@ pub mod policy;
 pub mod release;
 pub mod secret_ref;
 pub mod skill;
+pub mod upgrade;
 
 pub use error::{Error, Result};
 pub use ids::{

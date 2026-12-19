@@ -34,6 +34,9 @@ pub struct CliConfig {
     /// Backups `lanting update` keeps where it writes them
     /// ([`lanting_core::backup::KEPT`] when unset).
     pub backups_kept: Option<u32>,
+    /// Whether the dashboard may start an update or a backup (true when
+    /// unset).
+    pub update_from_dashboard: Option<bool>,
     pub channels: BTreeMap<String, CliChannel>,
 }
 

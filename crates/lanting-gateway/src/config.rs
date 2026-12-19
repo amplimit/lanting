@@ -25,6 +25,9 @@ pub struct GatewayConfig {
     /// `lanting backup` wrote there counted with them (issue #501); 0 keeps
     /// them all.
     pub backups_kept: u32,
+    /// Whether the dashboard may start an update or a backup (issue #501);
+    /// off, they are started on the server, with `sudo lanting update`.
+    pub update_from_dashboard: bool,
     /// Path to the gateway's `SQLite` database file. Per locked scope, no
     /// other datastore is supported. Created on first run with WAL + foreign
     /// keys.
@@ -1302,6 +1305,7 @@ impl Default for GatewayConfig {
             metrics_listen: String::new(),
             update_check: true,
             backups_kept: lanting_core::backup::KEPT,
+            update_from_dashboard: true,
             db_path: default_data_dir().join("lanting.db"),
             agent_socket_path: default_data_dir().join("agent.sock"),
             workspace_root: default_data_dir().join("agents"),
@@ -1749,6 +1753,13 @@ mod tests {
         assert!(parsed.bindings.is_empty());
         assert_eq!(parsed.trust_header.header, "X-User-ID");
         assert_eq!(parsed.trust_header.match_user_id, None);
+    }
+
+    #[test]
+    fn the_dashboard_may_update_unless_told_not_to() {
+        assert!(GatewayConfig::from_toml("").unwrap().update_from_dashboard);
+        let cfg = GatewayConfig::from_toml("update_from_dashboard = false").unwrap();
+        assert!(!cfg.update_from_dashboard);
     }
 
     #[test]

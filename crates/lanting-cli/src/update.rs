@@ -24,9 +24,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
 use lanting_core::release;
+use lanting_core::upgrade::{ComponentStatus as Status, StepId};
 use sha2::{Digest as _, Sha256};
 
-use crate::paths;
+use crate::{paths, progress};
 
 /// The binaries a release must bring; others it brings named `lanting*` are
 /// installed too.
@@ -356,9 +357,16 @@ fn open_lock(path: &Path) -> anyhow::Result<std::fs::File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path);
+    let denied = |e: &std::io::Error| matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM));
     let file = match file {
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
             bail!("{} is a link: remove it", path.display())
+        }
+        Err(e) if denied(&e) => {
+            bail!(
+                "cannot open {}: run it as root (sudo lanting update)",
+                path.display()
+            )
         }
         other => other.with_context(|| format!("opening {}", path.display()))?,
     };
@@ -367,8 +375,13 @@ fn open_lock(path: &Path) -> anyhow::Result<std::fs::File> {
     let root = unsafe { libc::geteuid() } == 0;
     lock_file_fits(meta.is_file(), meta.uid(), root)
         .map_err(|why| anyhow!("{} {why}: remove it", path.display()))?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("setting the mode of {}", path.display()))?;
+    match file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+        Err(e) if denied(&e) => bail!(
+            "cannot set the mode of {}: run it as root (sudo lanting update)",
+            path.display()
+        ),
+        other => other.with_context(|| format!("setting the mode of {}", path.display()))?,
+    }
     Ok(file)
 }
 
@@ -401,8 +414,13 @@ fn is_at(file: &std::fs::File, path: &Path) -> anyhow::Result<bool> {
 fn held_by(file: &mut std::fs::File, path: &Path) -> String {
     let mut text = String::new();
     let _ = file.read_to_string(&mut text);
+    // Named only while it is a lanting: a pid left in the file may be
+    // another process's by now.
+    let lanting = |pid: u32| {
+        std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| runs_lanting(&comm))
+    };
     match text.trim().parse::<u32>() {
-        Ok(pid) if pid > 0 && Path::new(&format!("/proc/{pid}")).exists() => {
+        Ok(pid) if pid > 0 && lanting(pid) => {
             format!("another lanting update runs (pid {pid})")
         }
         _ => format!(
@@ -411,6 +429,11 @@ fn held_by(file: &mut std::fs::File, path: &Path) -> String {
             path.display()
         ),
     }
+}
+
+/// Whether a process whose `/proc/<pid>/comm` is `comm` is a `lanting`.
+fn runs_lanting(comm: &str) -> bool {
+    comm.trim_end_matches('\n') == "lanting"
 }
 
 /// What [`swap`] did: the binaries it replaced (the old kept as
@@ -701,9 +724,12 @@ async fn comes_up_as(listen: &str, version: &str, restarts: u64) -> anyhow::Resu
             return Ok(false);
         }
         if said.elapsed() > Duration::from_secs(15) {
-            println!("  still starting ({state}); a database being migrated takes a while…");
+            progress::say(format!(
+                "  still starting ({state}); a database being migrated takes a while…"
+            ));
             said = Instant::now();
         }
+        progress::beat();
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     Ok(false)
@@ -718,35 +744,6 @@ fn install_dir() -> anyhow::Result<PathBuf> {
         .parent()
         .ok_or_else(|| anyhow!("this lanting is in no directory"))?
         .to_path_buf())
-}
-
-/// What became of a component, as `--check --json` writes it: one word that
-/// stays as it is, beside the row's text, which may change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Status {
-    /// A newer release is out (`--check`).
-    Newer,
-    /// It runs the latest release, or the one asked for is not newer.
-    Current,
-    /// Put in place and restarted on it.
-    Updated,
-    /// Put in place, with nothing of it running to restart.
-    Installed,
-    /// Left as it is: `skip = true`, its binary not there, no repository or
-    /// release for it, or a release that needs a newer gateway.
-    Skipped,
-    /// It could not be checked or updated.
-    Failed,
-    /// Found, but not one `lanting update` updates until it is listed.
-    NotManaged,
-    /// A pack: updated by its own `setup.sh`, not by `lanting update`.
-    NotUpdated,
-    /// The list of components could not be read (`--check`).
-    NotRead,
-    /// A unit of an adapter left as it is, as what it runs cannot be told or
-    /// is not that adapter's binary.
-    LeftAlone,
 }
 
 /// One line of the report: a component, the version it was, the release
@@ -815,6 +812,17 @@ impl Row {
         self.status == Status::Failed
     }
 
+    /// This row as the state of a run has it.
+    fn component(&self) -> lanting_core::upgrade::Component {
+        lanting_core::upgrade::Component {
+            component: self.name.clone(),
+            from: or_null(&self.from).map(str::to_string),
+            to: or_null(&self.to).map(str::to_string),
+            status: self.status,
+            result: self.result.clone(),
+        }
+    }
+
     /// This row, become `status` with `result`.
     fn now(mut self, status: Status, result: impl Into<String>) -> Self {
         self.status = status;
@@ -834,23 +842,233 @@ struct Gateway {
     updating: Option<Updating>,
 }
 
+impl Gateway {
+    /// This, holding the update's lock `updating`.
+    fn holding(mut self, updating: Option<Updating>) -> Self {
+        self.updating = updating;
+        self
+    }
+}
+
+/// What [`run`] is asked to do.
+#[derive(Debug, Clone, Default)]
+struct Asked {
+    /// The gateway's release to install; the latest when `None`.
+    version: Option<String>,
+    /// Only say which releases are out.
+    check: bool,
+    /// With `check`, say it as JSON alone.
+    json: bool,
+    backup: bool,
+    downgrade: bool,
+    /// Check there is room on disk before anything is changed.
+    space_check: bool,
+    /// Started from the dashboard: only a newer release, backed up first
+    /// into the `HOME` of the gateway's service, and nothing done unless
+    /// `update_from_dashboard` lets it.
+    dashboard: bool,
+}
+
+/// The gateway as the systemd unit runs it (with none, as this process's
+/// environment says it would run): its process, its `HOME`, where its files
+/// are and its settings.
+#[derive(Debug)]
+struct Service {
+    pid: Option<u32>,
+    home: Option<OsString>,
+    install: crate::backup::Install,
+    cfg: paths::CliConfig,
+}
+
+impl Service {
+    fn read() -> anyhow::Result<Self> {
+        let pid = unit_gateway()?;
+        let (config, home) = match pid {
+            Some(pid) => environment_of(pid)?,
+            None => (std::env::var_os("LANTING_CONFIG"), std::env::var_os("HOME")),
+        };
+        let install = crate::backup::Install::in_env(config.as_deref(), home.as_deref())?;
+        let cfg = if install.config.exists() {
+            let text = std::fs::read_to_string(&install.config)
+                .with_context(|| format!("reading {}", install.config.display()))?;
+            toml::from_str(&text)
+                .with_context(|| format!("parsing {}", install.config.display()))?
+        } else {
+            paths::CliConfig::default()
+        };
+        Ok(Self {
+            pid,
+            home,
+            install,
+            cfg,
+        })
+    }
+
+    /// [`dashboard_home`] of this gateway.
+    fn dashboard_home(&self) -> anyhow::Result<PathBuf> {
+        dashboard_home(
+            self.cfg.update_from_dashboard != Some(false),
+            &self.install.config,
+            self.pid,
+            self.home.as_deref(),
+        )
+    }
+
+    /// Where the state of a run from the dashboard is kept: in the gateway's
+    /// data directory, beside its database.
+    fn state_path(&self) -> anyhow::Result<PathBuf> {
+        let data = self
+            .install
+            .db
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .context("the gateway's database path names no directory")?;
+        Ok(lanting_core::upgrade::state_path(data))
+    }
+
+    /// The version the gateway answers as at `listen`; this lanting's when
+    /// none runs as the unit.
+    async fn current(&self, listen: &str) -> anyhow::Result<String> {
+        if self.pid.is_none() {
+            return Ok(env!("CARGO_PKG_VERSION").to_string());
+        }
+        let probe = reqwest::Client::builder().no_proxy().build()?;
+        answering(&probe, listen).await.ok_or_else(|| {
+            anyhow!("the gateway does not answer at {listen}: run lanting update once it does")
+        })
+    }
+}
+
+/// Where a run from the dashboard backs up to, the `HOME` of the gateway's
+/// service, if the dashboard may start one: not when `allowed` is false
+/// (`update_from_dashboard = false` in `config`), nor unless the gateway
+/// runs as the unit (`pid`) with a `HOME` (`home`) to read.
+fn dashboard_home(
+    allowed: bool,
+    config: &Path,
+    pid: Option<u32>,
+    home: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<PathBuf> {
+    if !allowed {
+        bail!(
+            "update_from_dashboard = false in {}: update on the server, with `sudo lanting \
+             update`",
+            config.display()
+        );
+    }
+    if pid.is_none() {
+        bail!("the gateway does not run as the systemd unit {UNIT}, in whose HOME backups go");
+    }
+    match home {
+        Some(home) if !home.is_empty() => Ok(PathBuf::from(home)),
+        _ => bail!("the gateway's unit {UNIT} sets no HOME, where backups go"),
+    }
+}
+
+/// Whether the dashboard installs release `tag` over a gateway that runs
+/// `current`: only a newer one; `false` when that one runs already. Both
+/// must read as versions.
+fn dashboard_installs(current: &str, tag: &str) -> anyhow::Result<bool> {
+    let (Some(now), Some(asked)) = (release::parse_version(current), release::parse_version(tag))
+    else {
+        bail!(
+            "cannot tell {tag} from the gateway's {current}: the dashboard installs only a \
+             newer release"
+        );
+    };
+    if asked < now {
+        bail!("{tag} is older than {current}: the dashboard installs no older release");
+    }
+    Ok(asked > now)
+}
+
+/// End a run from the dashboard as `result` says: `end` writes it while
+/// `updating` is held, so whoever finds the lock let go finds the end
+/// written; then the lock goes.
+fn end_holding(
+    updating: Updating,
+    result: anyhow::Result<()>,
+    end: impl FnOnce(&anyhow::Result<()>),
+) -> anyhow::Result<()> {
+    end(&result);
+    drop(updating);
+    result
+}
+
+/// Start run `started` from the dashboard, doing `op`: as root, holding the
+/// update's lock, with its state written; and the gateway it runs on. What
+/// goes wrong before the state is written is only said: with the lock held
+/// by another run, writing it would put this run's in the place of that
+/// one's.
+fn begin_from_dashboard(
+    started: &progress::Started,
+    op: lanting_core::upgrade::Op,
+) -> anyhow::Result<(Updating, Service)> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("--from-dashboard runs as root");
+    }
+    let updating = Updating::take(&install_dir()?)?;
+    let service = Service::read()?;
+    progress::begin(&service.state_path()?, started, op)?;
+    Ok((updating, service))
+}
+
 /// `lanting update`: install release `version` of the gateway (the latest
 /// when `None`), then, unless `only_gateway`, the latest release of each
 /// channel adapter; with `check` only say which are out, with `json` as
 /// [`checked_json`] alone. With `backup`, the installation is backed up
 /// first: the new gateway migrates its databases, which the old binaries
 /// put back may not open. A release older than the gateway's needs
-/// `downgrade`.
+/// `downgrade`. Started from the dashboard as `dashboard`, it backs up
+/// always, installs only a newer release, and writes its state as it goes
+/// ([`progress`]).
 pub async fn run(
     version: Option<String>,
     check: bool,
     json: bool,
     backup: bool,
     downgrade: bool,
+    space_check: bool,
     only_gateway: bool,
+    dashboard: Option<progress::Started>,
 ) -> anyhow::Result<()> {
-    let json = check && json;
+    let asked = Asked {
+        version,
+        check,
+        json: check && json,
+        backup,
+        downgrade,
+        space_check,
+        dashboard: false,
+    };
+    let Some(started) = dashboard else {
+        return run_asked(&asked, only_gateway, None).await;
+    };
+    let (updating, _) = begin_from_dashboard(&started, lanting_core::upgrade::Op::Update)?;
+    let asked = Asked {
+        check: false,
+        json: false,
+        backup: true,
+        downgrade: false,
+        space_check: true,
+        dashboard: true,
+        ..asked
+    };
+    let result = run_asked(&asked, only_gateway, Some(&updating)).await;
+    end_holding(updating, result, progress::finish)
+}
+
+/// [`run`] as `asked`; `held` is the update's lock when it was taken
+/// already, and held until whoever took it lets it go.
+async fn run_asked(
+    asked: &Asked,
+    only_gateway: bool,
+    held: Option<&Updating>,
+) -> anyhow::Result<()> {
+    let (check, json) = (asked.check, asked.json);
     let http = client()?;
+    let releases = releases();
     // The adapters' list is read first: a bad one stops the update before
     // the gateway's.
     let gathered = if only_gateway {
@@ -865,30 +1083,35 @@ pub async fn run(
             check,
         )?)
     };
-    let gateway = gateway(&http, version, check, json, backup, downgrade).await;
+    let gateway = gateway(&http, &releases, asked, held.is_some()).await;
     let Some(gathered) = gathered else {
         let gateway = gateway?;
+        progress::update(|state| state.components = vec![gateway.row.component()]);
         if json {
             println!("{}", checked_json(&[gateway.row])?);
         }
         return Ok(());
     };
     let gateway = gateway.inspect_err(|_| {
-        eprintln!("The channel adapters were not updated, as the gateway was not.");
+        progress::warn("The channel adapters were not updated, as the gateway was not.");
     })?;
-    // One update at a time: the gateway's lock, or one taken now.
+    // One update at a time: the lock held already, the gateway's, or one
+    // taken now.
     let _updating = match gateway.updating {
         Some(lock) => Some(lock),
-        None if check => None,
+        None if check || held.is_some() => None,
         None => Some(Updating::take(&install_dir()?)?),
     };
     let probe = reqwest::Client::builder().no_proxy().build()?;
     let gateway_up = !check && answering(&probe, &gateway.listen).await.is_some();
+    if !check {
+        progress::step(StepId::Adapters);
+    }
     let mut rows = vec![gateway.row];
     rows.extend(
         update_components(
             &http,
-            &Github::default(),
+            &releases,
             gathered,
             &gateway.now,
             gateway_up,
@@ -898,6 +1121,7 @@ pub async fn run(
         )
         .await,
     );
+    progress::update(|state| state.components = rows.iter().map(Row::component).collect());
     if json {
         println!("{}", checked_json(&rows)?);
         return Ok(());
@@ -920,42 +1144,36 @@ pub async fn run(
     Ok(())
 }
 
-/// The gateway's step of [`run`]; with `quiet`, `check` says nothing.
+/// The gateway's step of [`run`], as `asked`; `held` when the update's lock
+/// was taken already, else it is taken here and returned with the gateway.
 async fn gateway(
     http: &reqwest::Client,
-    version: Option<String>,
-    check: bool,
-    quiet: bool,
-    backup: bool,
-    downgrade: bool,
+    releases: &Github,
+    asked: &Asked,
+    held: bool,
 ) -> anyhow::Result<Gateway> {
-    // The gateway as systemd runs it: its config and the release it is.
-    let pid = unit_gateway()?;
-    let (config, home) = match pid {
-        Some(pid) => environment_of(pid)?,
-        None => (std::env::var_os("LANTING_CONFIG"), std::env::var_os("HOME")),
-    };
-    let install = crate::backup::Install::in_env(config.as_deref(), home.as_deref())?;
-    let cfg = if install.config.exists() {
-        let text = std::fs::read_to_string(&install.config)
-            .with_context(|| format!("reading {}", install.config.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", install.config.display()))?
+    // One update at a time: each would undo the other's files. What is read
+    // of the gateway below is read once it is held, so it stays so.
+    let updating = if held || asked.check {
+        None
     } else {
-        paths::CliConfig::default()
+        Some(Updating::take(&install_dir()?)?)
     };
-    let listen = paths::listen_addr(&cfg);
-    let probe = reqwest::Client::builder().no_proxy().build()?;
-    let current = match pid {
-        Some(_) => answering(&probe, &listen).await.ok_or_else(|| {
-            anyhow!("the gateway does not answer at {listen}: run lanting update once it does")
-        })?,
-        None => env!("CARGO_PKG_VERSION").to_string(),
+    let service = Service::read()?;
+    // The dashboard backs up into the service's HOME: there must be one.
+    let home_for_dashboard = if asked.dashboard {
+        Some(service.dashboard_home()?)
+    } else {
+        None
     };
+    let pid = service.pid;
+    let listen = paths::listen_addr(&service.cfg);
+    let current = service.current(&listen).await?;
 
-    let tag = match version {
+    let tag = match &asked.version {
         Some(tag) => {
             let tag = if tag.starts_with('v') {
-                tag
+                tag.clone()
             } else {
                 format!("v{tag}")
             };
@@ -966,23 +1184,27 @@ async fn gateway(
         }
         None => None,
     };
-    let asked = tag.is_some();
+    let asked_for = tag.is_some();
     let tag = match tag {
         Some(tag) => tag,
         None => {
-            latest(http, release::LATEST_RELEASE_API)
+            latest(http, &releases.lanting_latest())
                 .await?
                 .ok_or_else(|| anyhow!("GitHub has no release of Lanting"))?
                 .0
         }
     };
+    progress::update(|state| {
+        state.from = Some(current.clone());
+        state.to = Some(tag.clone());
+    });
     let stays = |status: Status, result: &str, now: &str| Gateway {
         row: Row::new("gateway", &current, &tag, status, result),
         now: now.to_string(),
         listen: listen.clone(),
         updating: None,
     };
-    if check {
+    if asked.check {
         let (said, step) = if release::newer(&tag, &current) {
             (
                 format!("{tag} is out (this is {current}): `lanting update` installs it."),
@@ -992,7 +1214,7 @@ async fn gateway(
                     tag.trim_start_matches('v'),
                 ),
             )
-        } else if asked {
+        } else if asked_for {
             (
                 format!("{tag} is not newer than {current}."),
                 stays(Status::Current, "current", &current),
@@ -1003,16 +1225,20 @@ async fn gateway(
                 stays(Status::Current, "current", &current),
             )
         };
-        if !quiet {
+        if !asked.json {
             println!("{said}");
         }
         return Ok(step);
     }
-    if !asked && !release::newer(&tag, &current) {
-        println!("Lanting {current} is the latest release.");
-        return Ok(stays(Status::Current, "current", &current));
+    if asked.dashboard && !dashboard_installs(&current, &tag)? {
+        progress::say_now(format!("Lanting {current} runs already."));
+        return Ok(stays(Status::Current, "current", &current).holding(updating));
     }
-    if release::newer(&current, &tag) && !downgrade {
+    if !asked_for && !release::newer(&tag, &current) {
+        progress::say(format!("Lanting {current} is the latest release."));
+        return Ok(stays(Status::Current, "current", &current).holding(updating));
+    }
+    if release::newer(&current, &tag) && !asked.downgrade {
         bail!(
             "{tag} is older than {current}: its gateway cannot open databases a newer one \
              migrated (--allow-downgrade to try, with a backup to restore)"
@@ -1020,11 +1246,11 @@ async fn gateway(
     }
     // Read before anything is downloaded, with --no-backup too: the new
     // gateway would refuse to start on it.
-    let keep = crate::backup::kept(&cfg)?;
+    let keep = crate::backup::kept(&service.cfg)?;
     if pid.is_none() {
         let other = gateway_process()
             .map(|pid| format!("pid {pid}"))
-            .or_else(|| crate::gateway::running_gateway(&cfg));
+            .or_else(|| crate::gateway::running_gateway(&service.cfg));
         if let Some(holder) = other {
             bail!(
                 "a gateway runs ({holder}), not as the systemd unit {UNIT}: stop it, run lanting \
@@ -1040,6 +1266,26 @@ async fn gateway(
         )
     })?;
     let dir = install_dir()?;
+    let backups = if !asked.backup {
+        None
+    } else if let Some(home) = home_for_dashboard {
+        Some(home)
+    } else {
+        Some(
+            service
+                .home
+                .as_deref()
+                .map_or_else(|| dir.clone(), PathBuf::from),
+        )
+    };
+    if asked.space_check {
+        preflight(
+            &service.install,
+            backups.as_deref(),
+            Some(&dir),
+            !asked.dashboard,
+        )?;
+    }
     let stage = tempfile::Builder::new()
         .prefix("lanting-update-")
         .tempdir()
@@ -1054,88 +1300,379 @@ async fn gateway(
             dir.display()
         );
     }
-    // One update at a time: each would undo the other's files.
-    let updating = Updating::take(&dir)?;
 
-    println!("Downloading Lanting {tag} for {}…", std::env::consts::ARCH);
-    let url = format!("{}/{tag}/{archive_name}", release::RELEASE_DOWNLOADS);
+    progress::step(StepId::Download);
+    progress::say_now(format!(
+        "Downloading Lanting {tag} for {}…",
+        std::env::consts::ARCH
+    ));
+    let url = format!("{}/{tag}/{archive_name}", releases.lanting_downloads());
     let archive = fetch(http, &url).await?;
     let sums = fetch(http, &format!("{url}.sha256")).await?;
+    progress::step(StepId::Verify);
     verify(&archive, &String::from_utf8_lossy(&sums))?;
     let names = unpack(&archive, stage.path(), &BINARIES)?;
 
-    if backup {
-        let output = home
-            .as_deref()
-            .map_or_else(|| dir.clone(), PathBuf::from)
-            .join(format!(
+    match backups {
+        Some(backups) => {
+            progress::step(StepId::Backup);
+            let output = backups.join(format!(
                 "lanting-backup-before-{tag}-{}.tar.gz",
                 chrono::Utc::now().format("%Y%m%d-%H%M%S")
             ));
-        let manifest = crate::backup::backup(&install, &output)
-            .await
-            .context("backing up first (--no-backup skips it)")?;
-        for note in &manifest.incomplete {
-            println!("not in the backup: {note}");
+            let manifest = crate::backup::backup(&service.install, &output)
+                .await
+                .context(if asked.dashboard {
+                    "backing up first"
+                } else {
+                    "backing up first (--no-backup skips it)"
+                })?;
+            let kind = lanting_core::backup::Kind::BeforeUpdate;
+            backed_up(&output, &manifest, kind, Some(&tag), keep, false);
         }
-        println!("Backed up to {}.", output.display());
-        let kind = lanting_core::backup::Kind::BeforeUpdate;
-        if let Err(e) = crate::backup::write_note(&output, &manifest, kind, Some(&tag)) {
-            eprintln!("warning: {e:#}");
-        }
-        for old in crate::backup::prune_after(&output, &manifest, keep) {
-            println!("Removed the older backup {}.", old.display());
-        }
+        None => progress::skip(StepId::Backup, "--no-backup"),
     }
+    progress::step(StepId::Install);
     let swapped = swap(&dir, stage.path(), &names, false)?;
-    println!(
+    progress::say_now(format!(
         "Installed {tag} in {} (the previous binaries are kept as *.old).",
         dir.display()
-    );
+    ));
 
     let moved = |status: Status, result: &str| Gateway {
         row: Row::new("gateway", &current, &tag, status, result),
         now: tag.clone(),
         listen: listen.clone(),
-        updating: Some(updating),
+        updating,
     };
     if pid.is_none() {
-        println!("No gateway runs as the systemd unit {UNIT}: start it to use {tag}.");
+        progress::say(format!(
+            "No gateway runs as the systemd unit {UNIT}: start it to use {tag}."
+        ));
         return Ok(moved(Status::Installed, "installed; not running"));
     }
-    println!("Restarting the gateway…");
+    progress::step(StepId::Restart);
+    progress::say_now("Restarting the gateway…");
+    // Whatever stops the wait, the previous binaries are put back.
+    let waited = |up: anyhow::Result<bool>| {
+        up.unwrap_or_else(|e| {
+            progress::warn(format!("{e:#}"));
+            false
+        })
+    };
     let came_up = match restart_unit(UNIT) {
-        Ok(restarts) => comes_up_as(&listen, &tag, restarts).await?,
+        Ok(restarts) => {
+            progress::step(StepId::Wait);
+            waited(comes_up_as(&listen, &tag, restarts).await)
+        }
         Err(e) => {
-            eprintln!("{e:#}");
+            progress::warn(format!("{e:#}"));
             false
         }
     };
     if came_up {
-        println!("The gateway runs {tag}. Agents start on it as they are restarted.");
-        println!("The release's lanting.service is not installed over yours.");
+        progress::update(|state| state.gateway_updated = true);
+        progress::say_now(format!(
+            "The gateway runs {tag}. Agents start on it as they are restarted."
+        ));
+        progress::say("The release's lanting.service is not installed over yours.");
         return Ok(moved(Status::Updated, "updated"));
     }
-    eprintln!("The gateway did not come up as {tag}; putting the previous binaries back.");
+    progress::step(StepId::Rollback);
+    progress::warn(format!(
+        "The gateway did not come up as {tag}; putting the previous binaries back."
+    ));
     if let Err(e) = restore(&dir, &swapped) {
-        eprintln!("{e:#}");
+        progress::warn(format!("{e:#}"));
     }
     let back = match restart_unit(UNIT) {
-        Ok(restarts) => comes_up_as(&listen, &current, restarts).await?,
+        Ok(restarts) => waited(comes_up_as(&listen, &current, restarts).await),
         Err(_) => false,
     };
-    let restore_hint = if backup {
+    let restore_hint = if asked.backup {
         ", and restore the backup with `lanting restore` if its databases were migrated"
     } else {
         ""
     };
     if back {
+        progress::rolled_back();
         bail!("{tag} did not start; {current} runs again (see the gateway's log{restore_hint})");
     }
     bail!(
         "{tag} did not start, and {current}, put back, does not answer either: see the gateway's \
          log{restore_hint}"
     )
+}
+
+/// Say what came of backup `output`, which `manifest` describes, made as
+/// `kind` (before installing `for_release`): what is not in it, where it is,
+/// its note; then remove the older ones beyond `keep` (step `prune`). The
+/// run's state has it all. A backup with something left out of it removes
+/// none; with `incomplete_fails` its step is left running, for the run to
+/// end failed there.
+fn backed_up(
+    output: &Path,
+    manifest: &crate::backup::Manifest,
+    kind: lanting_core::backup::Kind,
+    for_release: Option<&str>,
+    keep: u32,
+    incomplete_fails: bool,
+) {
+    for note in &manifest.incomplete {
+        progress::say(format!("not in the backup: {note}"));
+    }
+    progress::say_now(format!("Backed up to {}.", output.display()));
+    if let Err(e) = crate::backup::write_note(output, manifest, kind, for_release) {
+        progress::warn(format!("warning: {e:#}"));
+    }
+    let incomplete = !manifest.incomplete.is_empty();
+    let state = |pruned: &[PathBuf]| lanting_core::upgrade::Backup {
+        path: output.display().to_string(),
+        bytes: std::fs::metadata(output).map_or(0, |m| m.len()),
+        agents: manifest.agents.len(),
+        incomplete: manifest.incomplete.clone(),
+        pruned: pruned.iter().map(|p| p.display().to_string()).collect(),
+        kept_all_because_incomplete: incomplete && keep != 0,
+    };
+    let made = format!(
+        "{} agent(s) backed up to {}",
+        manifest.agents.len(),
+        output.display()
+    );
+    if incomplete {
+        // Says that none is removed, and why.
+        crate::backup::prune_after(output, manifest, keep);
+        let backup = state(&[]);
+        progress::update(|s| s.backup = Some(backup));
+        if incomplete_fails {
+            return;
+        }
+        progress::step_done(format!(
+            "{made}; {} thing(s) are not in it",
+            manifest.incomplete.len()
+        ));
+        progress::skip(
+            StepId::Prune,
+            if keep == 0 {
+                "backups_kept = 0: no older backup is removed"
+            } else {
+                "this backup is incomplete: no older one is removed"
+            },
+        );
+        return;
+    }
+    progress::step_done(made);
+    progress::step(StepId::Prune);
+    let pruned = crate::backup::prune_after(output, manifest, keep);
+    for old in &pruned {
+        progress::say(format!("Removed the older backup {}.", old.display()));
+    }
+    progress::step_done(format!("{} older backup(s) removed", pruned.len()));
+    let backup = state(&pruned);
+    progress::update(|s| s.backup = Some(backup));
+}
+
+/// `lanting backup --from-dashboard`: as run `started`, a backup into the
+/// `HOME` of the gateway's service, named as `lanting backup` names one,
+/// then the older ones there removed as after an update's. Under the
+/// update's lock, so never while an update runs, and only as
+/// `update_from_dashboard` lets it.
+pub async fn backup_from_dashboard(started: progress::Started) -> anyhow::Result<()> {
+    let (updating, service) = begin_from_dashboard(&started, lanting_core::upgrade::Op::Backup)?;
+    let result = dashboard_backup(&service).await;
+    end_holding(updating, result, progress::finish)
+}
+
+async fn dashboard_backup(service: &Service) -> anyhow::Result<()> {
+    let home = service.dashboard_home()?;
+    let keep = crate::backup::kept(&service.cfg)?;
+    preflight(&service.install, Some(&home), None, false)?;
+    progress::step(StepId::Backup);
+    let output = home.join(format!(
+        "lanting-backup-{}.tar.gz",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+    ));
+    let manifest = crate::backup::backup(&service.install, &output).await?;
+    let kind = lanting_core::backup::Kind::Manual;
+    backed_up(&output, &manifest, kind, None, keep, true);
+    if !manifest.incomplete.is_empty() {
+        bail!(
+            "the backup was written, but {} thing(s) are not in it (above)",
+            manifest.incomplete.len()
+        );
+    }
+    Ok(())
+}
+
+/// Room an update or a backup needs at `at` before it starts: `bytes`, for
+/// `what`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Need {
+    what: &'static str,
+    at: PathBuf,
+    bytes: u64,
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// What a backup needs where it is written, with `databases` bytes of
+/// databases and an archive of `archive` bytes: a copy of every database
+/// (each is copied beside the archive, and the copies stay until it is
+/// whole), the archive, and 256 MB to spare.
+fn backup_need(databases: u64, archive: u64) -> u64 {
+    databases + archive + 256 * MIB
+}
+
+/// How large the archive of a backup is taken to be: the last one in the
+/// same place and a fifth, or with none there, what it holds as it is on
+/// disk (`contents`, read only then: it walks every agent's files).
+fn archive_estimate(last: Option<u64>, contents: impl FnOnce() -> u64) -> u64 {
+    match last {
+        Some(last) => last + last / 5,
+        None => contents(),
+    }
+}
+
+/// What a release's binaries need where they are unpacked and where they
+/// are put in place, with this one's `binaries` bytes: as much and half as
+/// much again, and 64 MB to spare.
+fn binaries_need(binaries: u64) -> u64 {
+    binaries + binaries / 2 + 64 * MIB
+}
+
+/// The room an update needs: for a backup into `backups` of `install`, and
+/// for a release put in place in `binaries` (unpacked in the temporary
+/// directory first).
+fn space_needs(
+    install: &crate::backup::Install,
+    backups: Option<&Path>,
+    binaries: Option<&Path>,
+) -> Vec<Need> {
+    let mut needs = Vec::new();
+    if let Some(backups) = backups {
+        needs.push(Need {
+            what: "the backup",
+            at: backups.to_path_buf(),
+            bytes: backup_need(
+                crate::backup::databases_bytes(install),
+                archive_estimate(crate::backup::newest_bytes(backups), || {
+                    crate::backup::contents_bytes(install)
+                }),
+            ),
+        });
+    }
+    if let Some(binaries) = binaries {
+        let now: u64 = std::fs::read_dir(binaries)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_str().is_some_and(a_binary))
+                    .filter_map(|e| e.metadata().ok().filter(std::fs::Metadata::is_file))
+                    .map(|m| m.len())
+                    .sum()
+            })
+            .unwrap_or(0);
+        needs.push(Need {
+            what: "unpacking the release",
+            at: std::env::temp_dir(),
+            bytes: binaries_need(now),
+        });
+        needs.push(Need {
+            what: "the new binaries",
+            at: binaries.to_path_buf(),
+            bytes: binaries_need(now),
+        });
+    }
+    needs
+}
+
+/// Whether there is room for `needs`, those on one filesystem together, as
+/// `free` says of a path: its filesystem (device) and the bytes free there.
+/// Why not otherwise.
+fn enough_space(
+    needs: &[Need],
+    free: impl Fn(&Path) -> std::io::Result<(u64, u64)>,
+) -> Result<(), String> {
+    struct Filesystem {
+        dev: u64,
+        free: u64,
+        needed: u64,
+        what: Vec<String>,
+    }
+    let mut filesystems: Vec<Filesystem> = Vec::new();
+    for need in needs {
+        let (dev, available) = free(&need.at)
+            .map_err(|e| format!("cannot tell the free space in {}: {e}", need.at.display()))?;
+        let what = format!("{} in {}", need.what, need.at.display());
+        match filesystems.iter_mut().find(|f| f.dev == dev) {
+            Some(filesystem) => {
+                filesystem.needed += need.bytes;
+                filesystem.what.push(what);
+            }
+            None => filesystems.push(Filesystem {
+                dev,
+                free: available,
+                needed: need.bytes,
+                what: vec![what],
+            }),
+        }
+    }
+    let mb = |bytes: u64| bytes.div_ceil(MIB);
+    let short: Vec<String> = filesystems
+        .iter()
+        .filter(|f| f.needed > f.free)
+        .map(|f| {
+            format!(
+                "{} need {} MB, and {} MB is free there",
+                f.what.join(" and "),
+                mb(f.needed),
+                mb(f.free)
+            )
+        })
+        .collect();
+    if short.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "not enough space on disk, so nothing was changed: {}",
+        short.join("; ")
+    ))
+}
+
+/// The filesystem `path` is on (its device) and the bytes free there to a
+/// process that is not root's.
+fn free_space(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let dev = std::fs::metadata(path)?.dev();
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `name` is NUL-terminated and `stat` is as large as statvfs
+    // writes.
+    if unsafe { libc::statvfs(name.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: statvfs returned 0, having written `stat`.
+    let stat = unsafe { stat.assume_init() };
+    Ok((dev, stat.f_bavail.saturating_mul(stat.f_frsize)))
+}
+
+/// Check there is room for what an update (or a backup, without
+/// `binaries`) writes before anything is: see [`space_needs`]. With
+/// `skippable`, the error says how to go on without the check.
+fn preflight(
+    install: &crate::backup::Install,
+    backups: Option<&Path>,
+    binaries: Option<&Path>,
+    skippable: bool,
+) -> anyhow::Result<()> {
+    enough_space(&space_needs(install, backups, binaries), free_space).map_err(|why| {
+        if skippable {
+            anyhow!("{why}. Free some space, or run it with --no-space-check to go on anyway")
+        } else {
+            anyhow!("{why}. Free some space on the server")
+        }
+    })
 }
 
 /// Where GitHub's API and its release downloads are.
@@ -1152,6 +1689,49 @@ impl Default for Github {
             downloads: "https://github.com".to_string(),
         }
     }
+}
+
+impl Github {
+    /// The address of Lanting's latest release.
+    fn lanting_latest(&self) -> String {
+        format!("{}/repos/amplimit/lanting/releases/latest", self.api)
+    }
+
+    /// Where Lanting's releases are downloaded from: this, the tag, the
+    /// file's name.
+    fn lanting_downloads(&self) -> String {
+        format!("{}/amplimit/lanting/releases/download", self.downloads)
+    }
+}
+
+/// Where releases are looked for: GitHub, or in a build with the `e2e`
+/// feature (the end-to-end tests') the server at `LANTING_TEST_RELEASES`,
+/// which answers as GitHub would at both its API's paths and its
+/// downloads'.
+fn releases() -> Github {
+    match test_releases() {
+        Some(base) => {
+            let base = base.trim_end_matches('/').to_string();
+            Github {
+                api: base.clone(),
+                downloads: base,
+            }
+        }
+        None => Github::default(),
+    }
+}
+
+#[cfg(feature = "e2e")]
+fn test_releases() -> Option<String> {
+    std::env::var("LANTING_TEST_RELEASES")
+        .ok()
+        .filter(|base| !base.is_empty())
+}
+
+/// Without the `e2e` feature, releases are looked for on GitHub only.
+#[cfg(not(feature = "e2e"))]
+fn test_releases() -> Option<String> {
+    None
 }
 
 /// What [`COMPONENTS`] holds: the channel adapters and packs on this
@@ -2071,7 +2651,7 @@ async fn install(
     gateway_up: bool,
     host: &impl Host,
     watch: Watch,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<(Status, String, Vec<String>), String> {
     let error = |e: anyhow::Error| format!("{e:#}");
     verify(archive, sums).map_err(error)?;
     let binary = adapter
@@ -2142,16 +2722,25 @@ async fn install(
             .map(String::as_str)
             .filter(|u| !running.iter().any(|(r, _)| r == u))
             .collect();
-        let done = if running.is_empty() {
-            "installed; no unit of it runs".to_string()
+        let (status, done) = if running.is_empty() {
+            (
+                Status::Installed,
+                "installed; no unit of it runs".to_string(),
+            )
         } else if restarted.is_empty() {
-            "installed; no unit of it runs it".to_string()
+            (
+                Status::Installed,
+                "installed; no unit of it runs it".to_string(),
+            )
         } else if stopped.is_empty() {
-            "updated".to_string()
+            (Status::Updated, "updated".to_string())
         } else {
-            format!("updated; not started: {}", stopped.join(", "))
+            (
+                Status::Updated,
+                format!("updated; not started: {}", stopped.join(", ")),
+            )
         };
-        return Ok((done, apart));
+        return Ok((status, done, apart));
     };
     if let Err(e) = restore(dir, &swapped) {
         return Err(format!(
@@ -2279,7 +2868,7 @@ async fn adapter_step(
         "{}/{}/releases/download/{tag}/{name}-{arch}.tar.gz",
         github.downloads, adapter.repo
     );
-    println!("Downloading {name} {tag}…");
+    progress::say(format!("Downloading {name} {tag}…"));
     let fetched = async {
         let archive = fetch(http, &url).await?;
         let sums = fetch(http, &format!("{url}.sha256")).await?;
@@ -2296,16 +2885,9 @@ async fn adapter_step(
     )
     .await
     {
-        Ok((result, left)) => {
+        Ok((status, result, left)) => {
             adapter.version = Some(tag.trim_start_matches('v').to_string());
             apart.extend(left);
-            // What `install` says starts with "updated" once a unit of it
-            // runs the new binary, with "installed" otherwise.
-            let status = if result.starts_with("updated") {
-                Status::Updated
-            } else {
-                Status::Installed
-            };
             row.now(status, result)
         }
         Err(e) => failed(row, e),
@@ -2474,7 +3056,7 @@ async fn update_components(
         && gathered.list != gathered.read
         && let Err(e) = gathered.list.write(&gathered.path)
     {
-        eprintln!("{e:#}");
+        progress::warn(format!("{e:#}"));
     }
     rows
 }
@@ -2560,7 +3142,12 @@ mod tests {
         let err = Updating::take_within(dir.path(), Duration::from_millis(300)).expect_err("held");
         assert!(started.elapsed() >= Duration::from_millis(300), "waited");
         let pid = std::process::id();
-        assert!(err.to_string().contains(&format!("pid {pid}")), "{err}");
+        // This test's process is not a `lanting`, so its pid is not named.
+        assert!(!err.to_string().contains("(pid"), "{err}");
+        assert!(err.to_string().contains("try again"), "{err}");
+        assert!(runs_lanting("lanting\n"));
+        assert!(!runs_lanting("lanting-gateway\n"));
+        assert!(!runs_lanting("lanting-cli-1a2b\n"));
         drop(first);
         let again = Updating::take(dir.path()).expect("let go when dropped");
         drop(again);
@@ -3235,6 +3822,212 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_this_user_cannot_open_says_to_run_as_root() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root opens it anyway
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = Updating::take(dir.path()).expect_err("not writable");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(err.to_string().contains("sudo lanting update"), "{err}");
+    }
+
+    #[test]
+    fn there_must_be_room_before_anything_is_changed() {
+        const GB: u64 = 1024 * MIB;
+        assert_eq!(backup_need(GB, 3 * GB), 4 * GB + 256 * MIB);
+        assert_eq!(archive_estimate(Some(10 * GB), || unreachable!()), 12 * GB);
+        assert_eq!(
+            archive_estimate(Some(GB / 2), || unreachable!()),
+            GB / 2 + GB / 10
+        );
+        assert_eq!(archive_estimate(None, || 7 * GB), 7 * GB);
+        assert_eq!(binaries_need(100 * MIB), 150 * MIB + 64 * MIB);
+
+        let need = |what, at: &str, bytes| Need {
+            what,
+            at: PathBuf::from(at),
+            bytes,
+        };
+        let needs = [
+            need("the backup", "/root", 3 * GB),
+            need("unpacking the release", "/tmp", 200 * MIB),
+            need("the new binaries", "/usr/local/bin", 200 * MIB),
+        ];
+        // One filesystem for all: they add up.
+        let one = |free: u64| move |_: &Path| Ok((1, free));
+        assert!(enough_space(&needs, one(4 * GB)).is_ok());
+        let err = enough_space(&needs, one(3 * GB)).unwrap_err();
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert!(err.contains("3472 MB"), "{err}");
+        assert!(err.contains("3072 MB is free"), "{err}");
+        // /tmp on a filesystem of its own, too small.
+        let apart = |path: &Path| {
+            Ok(if path == Path::new("/tmp") {
+                (2, 100 * MIB)
+            } else {
+                (1, 10 * GB)
+            })
+        };
+        let err = enough_space(&needs, apart).unwrap_err();
+        assert!(err.contains("unpacking the release in /tmp"), "{err}");
+        assert!(!err.contains("the backup"), "{err}");
+        let unknown = |_: &Path| Err(std::io::Error::other("gone"));
+        assert!(enough_space(&needs, unknown).is_err());
+        assert!(enough_space(&[], unknown).is_ok());
+    }
+
+    #[test]
+    fn the_room_needed_is_read_from_what_is_there() {
+        let host = tempfile::tempdir().unwrap();
+        let install = crate::backup::Install {
+            db: host.path().join("data/lanting.db"),
+            workspaces: host.path().join("data/agents"),
+            config: host.path().join("config.toml"),
+        };
+        std::fs::create_dir_all(install.workspaces.join("a1/db")).unwrap();
+        std::fs::create_dir_all(install.workspaces.join("a2/workspace")).unwrap();
+        std::fs::write(&install.db, vec![0; 1000]).unwrap();
+        std::fs::write(host.path().join("data/lanting.db-wal"), vec![0; 100]).unwrap();
+        std::fs::write(install.workspaces.join("a1/db/agent.db"), vec![0; 10]).unwrap();
+        std::fs::write(install.workspaces.join("a2/workspace/agent.db"), vec![0; 1]).unwrap();
+        assert_eq!(crate::backup::databases_bytes(&install), 1111);
+        // What a first backup holds: the files too, not what links lead to.
+        std::fs::write(
+            install.workspaces.join("a2/workspace/notes.txt"),
+            vec![0; 50],
+        )
+        .unwrap();
+        let big = host.path().join("big");
+        std::fs::write(&big, vec![0; 4096]).unwrap();
+        std::os::unix::fs::symlink(&big, install.workspaces.join("a2/workspace/big")).unwrap();
+        assert_eq!(crate::backup::contents_bytes(&install), 1161);
+        // A sparse file a backup leaves out counts for nothing, however
+        // long it says it is.
+        let sparse = std::fs::File::create(install.workspaces.join("a2/workspace/huge")).unwrap();
+        sparse.set_len(16 * 1024 * MIB).unwrap();
+        drop(sparse);
+        assert_eq!(crate::backup::contents_bytes(&install), 1161);
+        let backups = host.path().join("home");
+        std::fs::create_dir(&backups).unwrap();
+        assert_eq!(crate::backup::newest_bytes(&backups), None);
+        std::fs::write(
+            backups.join("lanting-backup-20261201-000000.tar.gz"),
+            vec![0; 7],
+        )
+        .unwrap();
+        std::fs::write(
+            backups.join("lanting-backup-20261202-000000.tar.gz"),
+            vec![0; 5],
+        )
+        .unwrap();
+        std::fs::write(backups.join("lanting-backup-x.tar.gz"), vec![0; 99]).unwrap();
+        assert_eq!(crate::backup::newest_bytes(&backups), Some(5));
+        let bin = host.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for (name, len) in [
+            ("lanting", 10),
+            ("lanting-gateway", 20),
+            ("lanting.old", 400),
+        ] {
+            std::fs::write(bin.join(name), vec![0; len]).unwrap();
+        }
+        let needs = space_needs(&install, Some(&backups), Some(&bin));
+        assert_eq!(
+            needs,
+            [
+                Need {
+                    what: "the backup",
+                    at: backups.clone(),
+                    bytes: backup_need(1111, 6),
+                },
+                Need {
+                    what: "unpacking the release",
+                    at: std::env::temp_dir(),
+                    bytes: binaries_need(30),
+                },
+                Need {
+                    what: "the new binaries",
+                    at: bin.clone(),
+                    bytes: binaries_need(30),
+                },
+            ]
+        );
+        assert_eq!(space_needs(&install, None, None), []);
+        let (dev, free) = free_space(host.path()).unwrap();
+        assert!(dev > 0 || free > 0);
+    }
+
+    #[test]
+    fn a_run_from_the_dashboard_ends_before_its_lock_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let updating = Updating::take(dir.path()).unwrap();
+        let path = dir.path().join(LOCK_FILE);
+        let ended = std::cell::Cell::new(false);
+        let result = end_holding(updating, Err(anyhow!("failed")), |result| {
+            assert!(result.is_err());
+            let other = std::fs::File::open(&path).unwrap();
+            assert!(
+                matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                "held while the end is written"
+            );
+            ended.set(true);
+        });
+        assert!(ended.get());
+        assert!(result.is_err(), "the result as it was");
+        let other = std::fs::File::open(&path).unwrap();
+        other.try_lock().expect("let go after");
+    }
+
+    #[test]
+    fn the_dashboard_installs_only_a_newer_release_on_a_unit_it_may() {
+        let config = Path::new("/root/.config/lanting/config.toml");
+        let home = std::ffi::OsStr::new("/root");
+        assert_eq!(
+            dashboard_home(true, config, Some(7), Some(home)).unwrap(),
+            Path::new("/root")
+        );
+        let refused = |allowed, pid, home| {
+            dashboard_home(allowed, config, pid, home)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refused(false, Some(7), Some(home)).contains("update_from_dashboard = false"));
+        assert!(refused(true, None, Some(home)).contains("does not run as the systemd unit"));
+        assert!(refused(true, Some(7), None).contains("sets no HOME"));
+        assert!(refused(true, Some(7), Some(std::ffi::OsStr::new(""))).contains("sets no HOME"));
+
+        assert!(dashboard_installs("0.4.1", "v0.4.2").unwrap());
+        assert!(
+            !dashboard_installs("0.4.2", "v0.4.2").unwrap(),
+            "runs already"
+        );
+        let older = dashboard_installs("0.4.2", "v0.4.1").unwrap_err();
+        assert!(older.to_string().contains("no older release"), "{older}");
+        for (current, tag) in [("0.4.2-dev", "v0.4.2"), ("0.4.1", "latest"), ("", "v0.4.2")] {
+            let err = dashboard_installs(current, tag).unwrap_err();
+            assert!(
+                err.to_string().contains("cannot tell"),
+                "{current} {tag}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn releases_are_looked_for_on_github_unless_a_test_says() {
+        let github = Github::default();
+        assert_eq!(github.lanting_latest(), release::LATEST_RELEASE_API);
+        assert_eq!(github.lanting_downloads(), release::RELEASE_DOWNLOADS);
+        if std::env::var_os("LANTING_TEST_RELEASES").is_none() {
+            assert_eq!(releases().api, github.api);
+        }
+    }
+
+    #[test]
     fn the_check_is_written_as_json() {
         let rows = [
             Row::new(
@@ -3590,7 +4383,7 @@ mod tests {
             watch,
         )
         .await
-        .map(|(done, apart)| {
+        .map(|(_, done, apart)| {
             std::iter::once(done)
                 .chain(apart)
                 .collect::<Vec<_>>()
