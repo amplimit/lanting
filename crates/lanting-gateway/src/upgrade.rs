@@ -3810,13 +3810,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn each_run_s_end_is_audited_once() {
+        const R1: &str = "0193d2a4-0000-7000-8000-0000000000b1";
+        const R2: &str = "0193d2a4-0000-7000-8000-0000000000b2";
         let (app, bootstrap) = crate::auth::tests::state_with(false).await;
         let db = app.db.clone();
         let root = tempfile::tempdir().unwrap();
         let upgrade = on_host(root.path(), Arc::new(server("inactive")));
         assert!(!upgrade.reconcile(&db, bootstrap).await, "no run yet");
 
-        let mut state = State::new("r1", Op::Update, Some(&bootstrap.to_string()), &at(90), 1);
+        let mut state = State::new(R1, Op::Update, Some(&bootstrap.to_string()), &at(90), 1);
         state.from = Some("0.4.1".into());
         state.to = Some("v0.4.2".into());
         state.updated_at = at(1);
@@ -3840,7 +3842,7 @@ pub(crate) mod tests {
         assert!(!restarted.reconcile(&db, bootstrap).await);
         let finished = audited(&db, "update.finished").await;
         assert_eq!(finished.len(), 1, "{finished:?}");
-        assert_eq!(finished[0]["run_id"], "r1");
+        assert_eq!(finished[0]["run_id"], R1);
         assert_eq!(finished[0]["outcome"], "succeeded");
         assert_eq!(finished[0]["to"], "v0.4.2");
         assert_eq!(finished[0]["gateway_updated"], true);
@@ -3851,7 +3853,7 @@ pub(crate) mod tests {
         assert_eq!(made[0]["bytes"], 2048);
 
         // A run killed half way is audited as interrupted, once.
-        let mut killed = State::new("r2", Op::Backup, None, &at(300), 1);
+        let mut killed = State::new(R2, Op::Backup, None, &at(300), 1);
         killed.updated_at = at(200);
         write_state(&upgrade, &killed);
         assert!(!upgrade.reconcile(&db, bootstrap).await);
@@ -3860,7 +3862,7 @@ pub(crate) mod tests {
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0]["outcome"], "interrupted");
         let audited_file = std::fs::read_to_string(upgrade.host.audited_path().unwrap()).unwrap();
-        assert_eq!(audited_file, "r1\nr2\n");
+        assert_eq!(audited_file, format!("{R1}\n{R2}\n"));
     }
 
     #[test]
