@@ -1613,7 +1613,7 @@ mod tests {
         assert!(prune_after(bare, &manifest, 1).is_empty());
         assert!(prune_after(&made, &manifest, 0).is_empty());
         assert!(old.is_file());
-        assert_eq!(prune_after(&made, &manifest, 1), [old.clone()]);
+        assert_eq!(prune_after(&made, &manifest, 1), std::slice::from_ref(&old));
         assert!(!old.exists());
     }
 
