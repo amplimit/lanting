@@ -1356,18 +1356,29 @@ fn backed_up(
     if let Err(e) = crate::backup::write_note(output, manifest, kind, for_release) {
         progress::warn(format!("warning: {e:#}"));
     }
+    progress::step_done(format!(
+        "{} agent(s) backed up to {}",
+        manifest.agents.len(),
+        output.display()
+    ));
     progress::step(StepId::Prune);
     let pruned = crate::backup::prune_after(output, manifest, keep);
     for old in &pruned {
         progress::say(format!("Removed the older backup {}.", old.display()));
     }
+    let kept_all = keep != 0 && !manifest.incomplete.is_empty();
+    progress::step_done(if kept_all {
+        "none removed: this backup is incomplete".to_string()
+    } else {
+        format!("{} older backup(s) removed", pruned.len())
+    });
     let backup = lanting_core::upgrade::Backup {
         path: output.display().to_string(),
         bytes: std::fs::metadata(output).map_or(0, |m| m.len()),
         agents: manifest.agents.len(),
         incomplete: manifest.incomplete.clone(),
         pruned: pruned.iter().map(|p| p.display().to_string()).collect(),
-        kept_all_because_incomplete: keep != 0 && !manifest.incomplete.is_empty(),
+        kept_all_because_incomplete: kept_all,
     };
     progress::update(|state| state.backup = Some(backup));
 }
