@@ -72,6 +72,9 @@ pub enum Kind {
     BeforeUpdate,
     /// `lanting backup`.
     Manual,
+    /// Made by something a later release knows of.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The note beside a backup: what can be said of it without opening the
@@ -92,6 +95,21 @@ pub struct Note {
     /// The release `lanting update` installed after it, as its tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub for_release: Option<String>,
+}
+
+/// The note `text` holds, as this release reads it: `None` for a note of a
+/// format it does not know, or not a note at all, which is as good as none.
+#[must_use]
+pub fn read_note(text: &str) -> Option<Note> {
+    #[derive(Deserialize)]
+    struct Format {
+        format: u32,
+    }
+    let Format { format } = serde_json::from_str(text).ok()?;
+    if format != NOTE_FORMAT {
+        return None;
+    }
+    serde_json::from_str(text).ok()
 }
 
 #[cfg(test)]
@@ -165,6 +183,28 @@ mod tests {
         let json = serde_json::to_value(&manual).unwrap();
         assert_eq!(json["kind"], "manual");
         assert!(json.get("for_release").is_none());
+        assert_eq!(read_note(&json.to_string()), Some(manual));
+    }
+
+    #[test]
+    fn a_note_this_release_cannot_read_is_as_none() {
+        let note = |format: u32, kind: &str| {
+            serde_json::json!({
+                "format": format,
+                "lanting_version": "0.5.0",
+                "created_at": "2027-01-01T00:00:00+00:00",
+                "agents": 1,
+                "kind": kind,
+            })
+            .to_string()
+        };
+        let read = read_note(&note(1, "after_restore")).expect("a kind it does not know");
+        assert_eq!(read.kind, Kind::Unknown);
+        assert!(read.incomplete.is_empty());
+        assert_eq!(read_note(&note(2, "manual")), None);
+        assert_eq!(read_note("{\"format\": 1}"), None);
+        assert_eq!(read_note("not json"), None);
+        assert_eq!(read_note(""), None);
     }
 
     #[test]

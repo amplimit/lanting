@@ -279,8 +279,18 @@ fn unpack(archive: &[u8], to: &Path, required: &[&str]) -> anyhow::Result<Vec<St
     Ok(names)
 }
 
-/// The lock an update holds on `dir`: `flock` on its `.lanting-update.lock`,
-/// so it goes with the process however that ends (killed, or the machine
+/// The file beside the binaries that the update lock is taken on. Not the
+/// `.lanting-update.lock` of 0.4.1 and before, whose being there was the
+/// lock and which those removed as they ended: a release of either kind
+/// leaves the other's file alone.
+const LOCK_FILE: &str = ".lanting-update.flock";
+
+/// How long an update waits for the lock: another process may hold it a
+/// moment only, to see whether an update runs.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// The lock an update holds on `dir`: `flock` on its [`LOCK_FILE`], so it
+/// goes with the process however that ends (killed, or the machine
 /// stopped), and no file left behind stops the next update. The file holds
 /// the pid of the update that took it, for the one turned away to name.
 /// It stays when the lock goes: removed, an update that opened it just
@@ -293,36 +303,113 @@ struct Updating {
 
 impl Updating {
     fn take(dir: &Path) -> anyhow::Result<Self> {
-        use std::io::{Seek as _, Write as _};
-        use std::os::unix::fs::OpenOptionsExt as _;
+        Self::take_within(dir, LOCK_WAIT)
+    }
 
-        let path = dir.join(".lanting-update.lock");
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                let mut pid = String::new();
-                let _ = file.read_to_string(&mut pid);
-                match pid.trim() {
-                    "" => bail!("another lanting update runs (it holds {})", path.display()),
-                    pid => bail!("another lanting update runs (pid {pid})"),
+    /// [`Self::take`], waiting up to `wait` for a lock held meanwhile.
+    fn take_within(dir: &Path, wait: Duration) -> anyhow::Result<Self> {
+        use std::io::{Seek as _, Write as _};
+
+        let path = dir.join(LOCK_FILE);
+        let until = Instant::now() + wait;
+        loop {
+            let mut file = open_lock(&path)?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => bail!(held_by(&mut file, &path)),
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(e).with_context(|| format!("locking {}", path.display()));
                 }
             }
-            Err(std::fs::TryLockError::Error(e)) => {
-                return Err(e).with_context(|| format!("locking {}", path.display()));
+            // A file removed or put in the place of this one meanwhile is
+            // not the one the next update locks: opened again.
+            if !is_at(&file, &path)? {
+                if Instant::now() >= until {
+                    bail!("{} kept changing while it was locked", path.display());
+                }
+                continue;
             }
+            file.set_len(0)?;
+            file.rewind()?;
+            writeln!(file, "{}", std::process::id())?;
+            return Ok(Self { _file: file });
         }
-        file.set_len(0)?;
-        file.rewind()?;
-        writeln!(file, "{}", std::process::id())?;
-        Ok(Self { _file: file })
+    }
+}
+
+/// Open the update's lock file at `path`, made if it is not there: never
+/// through a link, only a regular file, root's when this runs as root (one
+/// another user owns could be held or removed by them), and only its owner
+/// can read or write it.
+fn open_lock(path: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let file = match file {
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            bail!("{} is a link: remove it", path.display())
+        }
+        other => other.with_context(|| format!("opening {}", path.display()))?,
+    };
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    lock_file_fits(meta.is_file(), meta.uid(), root)
+        .map_err(|why| anyhow!("{} {why}: remove it", path.display()))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting the mode of {}", path.display()))?;
+    Ok(file)
+}
+
+/// Why a lock file that is a regular file or not (`regular`), owned by
+/// `uid`, is not one to lock, for an update that runs as root or not.
+fn lock_file_fits(regular: bool, uid: u32, root: bool) -> Result<(), String> {
+    if !regular {
+        return Err("is not a regular file".to_string());
+    }
+    if root && uid != 0 {
+        return Err(format!("is owned by uid {uid}, not root"));
+    }
+    Ok(())
+}
+
+/// Whether open `file` is the one at `path` still.
+fn is_at(file: &std::fs::File, path: &Path) -> anyhow::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let held = file.metadata()?;
+    Ok(match std::fs::symlink_metadata(path) {
+        Ok(there) => there.dev() == held.dev() && there.ino() == held.ino(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    })
+}
+
+/// What an update turned away says of lock file `file` at `path`: the pid of
+/// the update in it, when that process is there still.
+fn held_by(file: &mut std::fs::File, path: &Path) -> String {
+    let mut text = String::new();
+    let _ = file.read_to_string(&mut text);
+    match text.trim().parse::<u32>() {
+        Ok(pid) if pid > 0 && Path::new(&format!("/proc/{pid}")).exists() => {
+            format!("another lanting update runs (pid {pid})")
+        }
+        _ => format!(
+            "another process holds {}: an update runs, or something looks whether one does; \
+             try again",
+            path.display()
+        ),
     }
 }
 
@@ -633,55 +720,106 @@ fn install_dir() -> anyhow::Result<PathBuf> {
         .to_path_buf())
 }
 
-/// One line of the report: a component, the version it was, the release
-/// looked at, and what was done. Written out by `--check --json` as an
-/// object with `component`, `installed` and `latest` (null for `-`),
-/// `result` and `failed`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-struct Row {
-    #[serde(rename = "component")]
-    name: String,
-    #[serde(rename = "installed", serialize_with = "dash_as_null")]
-    from: String,
-    #[serde(rename = "latest", serialize_with = "dash_as_null")]
-    to: String,
-    result: String,
-    failed: bool,
+/// What became of a component, as `--check --json` writes it: one word that
+/// stays as it is, beside the row's text, which may change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    /// A newer release is out (`--check`).
+    Newer,
+    /// It runs the latest release, or the one asked for is not newer.
+    Current,
+    /// Put in place and restarted on it.
+    Updated,
+    /// Put in place, with nothing of it running to restart.
+    Installed,
+    /// Left as it is: `skip = true`, its binary not there, no repository or
+    /// release for it, or a release that needs a newer gateway.
+    Skipped,
+    /// It could not be checked or updated.
+    Failed,
+    /// Found, but not one `lanting update` updates until it is listed.
+    NotManaged,
+    /// A pack: updated by its own `setup.sh`, not by `lanting update`.
+    NotUpdated,
+    /// The list of components could not be read (`--check`).
+    NotRead,
+    /// A unit of an adapter left as it is, as what it runs cannot be told or
+    /// is not that adapter's binary.
+    LeftAlone,
 }
+
+/// One line of the report: a component, the version it was, the release
+/// looked at, what became of it and what was done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row {
+    name: String,
+    from: String,
+    to: String,
+    status: Status,
+    result: String,
+}
+
+/// The format of what `lanting update --check --json` prints.
+const CHECK_FORMAT: u32 = 1;
 
 /// `-`, which the table shows for nothing, as null.
-fn dash_as_null<S: serde::Serializer>(value: &str, to: S) -> Result<S::Ok, S::Error> {
-    match value {
-        "-" => to.serialize_none(),
-        value => to.serialize_str(value),
-    }
+fn or_null(value: &str) -> Option<&str> {
+    (value != "-").then_some(value)
 }
 
-/// What `lanting update --check --json` prints: the gateway's version, the
-/// release looked at as its tag (`v0.4.2`) and whether that is newer, then
-/// every row of the table, which starts with the gateway's.
+/// What `lanting update --check --json` prints: its format, the gateway's
+/// version, the release looked at as its tag (`v0.4.2`), whether that is
+/// newer and the gateway's status, then every row of the table, which
+/// starts with the gateway's.
 fn checked_json(rows: &[Row]) -> anyhow::Result<String> {
     let gateway = rows.first().context("no gateway row")?;
+    let components: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "component": row.name,
+                "installed": or_null(&row.from),
+                "latest": or_null(&row.to),
+                "status": row.status,
+                "result": row.result,
+                "failed": row.failed(),
+            })
+        })
+        .collect();
     Ok(serde_json::json!({
+        "format": CHECK_FORMAT,
         "gateway": {
-            "installed": gateway.from,
-            "latest": gateway.to,
+            "installed": or_null(&gateway.from),
+            "latest": or_null(&gateway.to),
             "newer": release::newer(&gateway.to, &gateway.from),
+            "status": gateway.status,
         },
-        "components": rows,
+        "components": components,
     })
     .to_string())
 }
 
 impl Row {
-    fn new(name: &str, from: &str, to: &str, result: &str) -> Self {
+    fn new(name: &str, from: &str, to: &str, status: Status, result: &str) -> Self {
         Self {
             name: name.to_string(),
             from: from.to_string(),
             to: to.to_string(),
+            status,
             result: result.to_string(),
-            failed: false,
         }
+    }
+
+    fn failed(&self) -> bool {
+        self.status == Status::Failed
+    }
+
+    /// This row, become `status` with `result`.
+    fn now(mut self, status: Status, result: impl Into<String>) -> Self {
+        self.status = status;
+        self.result = result.into();
+        self
     }
 }
 
@@ -773,7 +911,7 @@ pub async fn run(
     print!("{}", table(head, &rows));
     let failed: Vec<&str> = rows
         .iter()
-        .filter(|r| r.failed)
+        .filter(|r| r.failed())
         .map(|r| r.name.as_str())
         .collect();
     if !check && !failed.is_empty() {
@@ -838,8 +976,8 @@ async fn gateway(
                 .0
         }
     };
-    let stays = |result: &str, now: &str| Gateway {
-        row: Row::new("gateway", &current, &tag, result),
+    let stays = |status: Status, result: &str, now: &str| Gateway {
+        row: Row::new("gateway", &current, &tag, status, result),
         now: now.to_string(),
         listen: listen.clone(),
         updating: None,
@@ -848,17 +986,21 @@ async fn gateway(
         let (said, step) = if release::newer(&tag, &current) {
             (
                 format!("{tag} is out (this is {current}): `lanting update` installs it."),
-                stays("newer release out", tag.trim_start_matches('v')),
+                stays(
+                    Status::Newer,
+                    "newer release out",
+                    tag.trim_start_matches('v'),
+                ),
             )
         } else if asked {
             (
                 format!("{tag} is not newer than {current}."),
-                stays("current", &current),
+                stays(Status::Current, "current", &current),
             )
         } else {
             (
                 format!("Lanting {current} is the latest release."),
-                stays("current", &current),
+                stays(Status::Current, "current", &current),
             )
         };
         if !quiet {
@@ -868,7 +1010,7 @@ async fn gateway(
     }
     if !asked && !release::newer(&tag, &current) {
         println!("Lanting {current} is the latest release.");
-        return Ok(stays("current", &current));
+        return Ok(stays(Status::Current, "current", &current));
     }
     if release::newer(&current, &tag) && !downgrade {
         bail!(
@@ -876,12 +1018,9 @@ async fn gateway(
              migrated (--allow-downgrade to try, with a backup to restore)"
         );
     }
-    // Read before anything is downloaded: the gateway refuses it too.
-    let keep = if backup {
-        crate::backup::kept(&cfg)?
-    } else {
-        0
-    };
+    // Read before anything is downloaded, with --no-backup too: the new
+    // gateway would refuse to start on it.
+    let keep = crate::backup::kept(&cfg)?;
     if pid.is_none() {
         let other = gateway_process()
             .map(|pid| format!("pid {pid}"))
@@ -944,10 +1083,7 @@ async fn gateway(
         if let Err(e) = crate::backup::write_note(&output, &manifest, kind, Some(&tag)) {
             eprintln!("warning: {e:#}");
         }
-        // Only once this one is whole: the older ones are what is left
-        // otherwise.
-        let backups = output.parent().unwrap_or_else(|| Path::new("."));
-        for old in crate::backup::prune(backups, keep, &output) {
+        for old in crate::backup::prune_after(&output, &manifest, keep) {
             println!("Removed the older backup {}.", old.display());
         }
     }
@@ -957,15 +1093,15 @@ async fn gateway(
         dir.display()
     );
 
-    let moved = |result: &str| Gateway {
-        row: Row::new("gateway", &current, &tag, result),
+    let moved = |status: Status, result: &str| Gateway {
+        row: Row::new("gateway", &current, &tag, status, result),
         now: tag.clone(),
         listen: listen.clone(),
         updating: Some(updating),
     };
     if pid.is_none() {
         println!("No gateway runs as the systemd unit {UNIT}: start it to use {tag}.");
-        return Ok(moved("installed; not running"));
+        return Ok(moved(Status::Installed, "installed; not running"));
     }
     println!("Restarting the gateway…");
     let came_up = match restart_unit(UNIT) {
@@ -978,7 +1114,7 @@ async fn gateway(
     if came_up {
         println!("The gateway runs {tag}. Agents start on it as they are restarted.");
         println!("The release's lanting.service is not installed over yours.");
-        return Ok(moved("updated"));
+        return Ok(moved(Status::Updated, "updated"));
     }
     eprintln!("The gateway did not come up as {tag}; putting the previous binaries back.");
     if let Err(e) = restore(&dir, &swapped) {
@@ -2086,19 +2222,21 @@ async fn adapter_step(
     watch: Watch,
 ) -> Row {
     let recorded = adapter.version.clone();
-    let mut row = Row::new(&adapter.name, recorded.as_deref().unwrap_or("-"), "-", "");
-    let failed = |mut row: Row, why: String| {
-        row.result = format!("failed: {why}");
-        row.failed = true;
-        row
-    };
+    let mut row = Row::new(
+        &adapter.name,
+        recorded.as_deref().unwrap_or("-"),
+        "-",
+        Status::Skipped,
+        "",
+    );
+    let failed = |row: Row, why: String| row.now(Status::Failed, format!("failed: {why}"));
+    let skipped = |row: Row, why: String| row.now(Status::Skipped, format!("skipped: {why}"));
     if adapter.skip {
-        row.result = format!("skipped: skip = true in {COMPONENTS}");
-        return row;
+        return skipped(row, format!("skip = true in {COMPONENTS}"));
     }
     if !adapter.binary.exists() {
-        row.result = format!("skipped: {} is not there", adapter.binary.display());
-        return row;
+        let why = format!("{} is not there", adapter.binary.display());
+        return skipped(row, why);
     }
     let installed = if check {
         recorded.or_else(|| host.version(&adapter.binary, true))
@@ -2110,18 +2248,14 @@ async fn adapter_step(
         adapter.version = Some(v.clone());
     }
     let Some(name) = repo_name(&adapter.repo) else {
-        row.result = format!("skipped: no repo for it in {COMPONENTS}");
-        return row;
+        return skipped(row, format!("no repo for it in {COMPONENTS}"));
     };
     let repo = format!("{}/repos/{}", github.api, adapter.repo);
     let (tag, notes) = match latest(http, &format!("{repo}/releases/latest")).await {
         Ok(Some(found)) => found,
         Ok(None) => {
             return match exists(http, &repo).await {
-                Ok(true) => {
-                    row.result = "skipped: it has no release".to_string();
-                    row
-                }
+                Ok(true) => skipped(row, "it has no release".to_string()),
                 Ok(false) => failed(row, format!("repository {} not found", adapter.repo)),
                 Err(e) => failed(row, format!("{e:#}")),
             };
@@ -2130,26 +2264,16 @@ async fn adapter_step(
     };
     row.to.clone_from(&tag);
     match plan(installed.as_deref(), &tag, &notes, gateway) {
-        Plan::Current => {
-            row.result = "current".to_string();
-            return row;
-        }
-        Plan::Skip(why) => {
-            row.result = format!("skipped: {why}");
-            return row;
-        }
-        Plan::Install if check => {
-            row.result = "newer release out".to_string();
-            return row;
-        }
+        Plan::Current => return row.now(Status::Current, "current"),
+        Plan::Skip(why) => return skipped(row, why),
+        Plan::Install if check => return row.now(Status::Newer, "newer release out"),
         Plan::Install => {}
     }
     let Some(arch) = release::archive_for(std::env::consts::ARCH)
         .and_then(|a| a.strip_prefix("lanting-"))
         .and_then(|a| a.strip_suffix(".tar.gz"))
     else {
-        row.result = format!("skipped: no release for {}", std::env::consts::ARCH);
-        return row;
+        return skipped(row, format!("no release for {}", std::env::consts::ARCH));
     };
     let url = format!(
         "{}/{}/releases/download/{tag}/{name}-{arch}.tar.gz",
@@ -2174,9 +2298,15 @@ async fn adapter_step(
     {
         Ok((result, left)) => {
             adapter.version = Some(tag.trim_start_matches('v').to_string());
-            row.result = result;
             apart.extend(left);
-            row
+            // What `install` says starts with "updated" once a unit of it
+            // runs the new binary, with "installed" otherwise.
+            let status = if result.starts_with("updated") {
+                Status::Updated
+            } else {
+                Status::Installed
+            };
+            row.now(status, result)
         }
         Err(e) => failed(row, e),
     }
@@ -2281,6 +2411,7 @@ async fn update_components(
             "components.toml",
             "-",
             "-",
+            Status::NotRead,
             &format!("not read: {why}"),
         ));
     }
@@ -2301,7 +2432,13 @@ async fn update_components(
             .await,
         );
         for result in apart {
-            rows.push(Row::new(&adapter.name, "-", "-", &result));
+            rows.push(Row::new(
+                &adapter.name,
+                "-",
+                "-",
+                Status::LeftAlone,
+                &result,
+            ));
         }
     }
     for (adapter, why) in &gathered.unmanaged {
@@ -2309,19 +2446,27 @@ async fn update_components(
             &adapter.name,
             "-",
             "-",
+            Status::NotManaged,
             &format!("not managed: {why}"),
         ));
     }
     for pack in &gathered.list.packs {
-        let result = if pack.skip {
-            format!("skipped: skip = true in {COMPONENTS}")
+        let (status, result) = if pack.skip {
+            (
+                Status::Skipped,
+                format!("skipped: skip = true in {COMPONENTS}"),
+            )
         } else {
-            "not updated by lanting update: run its setup.sh".to_string()
+            (
+                Status::NotUpdated,
+                "not updated by lanting update: run its setup.sh".to_string(),
+            )
         };
         rows.push(Row::new(
             &pack.name,
             pack.version.as_deref().unwrap_or("-"),
             "-",
+            status,
             &result,
         ));
     }
@@ -2407,21 +2552,29 @@ mod tests {
 
     #[test]
     fn one_update_runs_at_a_time() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = tempfile::tempdir().unwrap();
         let first = Updating::take(dir.path()).unwrap();
-        let err = Updating::take(dir.path()).expect_err("held");
+        let started = Instant::now();
+        let err = Updating::take_within(dir.path(), Duration::from_millis(300)).expect_err("held");
+        assert!(started.elapsed() >= Duration::from_millis(300), "waited");
         let pid = std::process::id();
         assert!(err.to_string().contains(&format!("pid {pid}")), "{err}");
         drop(first);
         let again = Updating::take(dir.path()).expect("let go when dropped");
         drop(again);
         // The lock goes with whoever held it: a file left behind, as one
-        // killed mid-update leaves it, stops no update.
-        let path = dir.path().join(".lanting-update.lock");
-        assert!(path.is_file());
+        // killed mid-update leaves it, stops no update, and is made 0600.
+        let path = dir.path().join(LOCK_FILE);
         std::fs::write(&path, "4242\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let held = Updating::take(dir.path()).expect("a stale file");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{pid}\n"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         // Nor does another open file description take it while it is held.
         let other = std::fs::File::open(&path).unwrap();
         assert!(matches!(
@@ -2430,6 +2583,56 @@ mod tests {
         ));
         drop(held);
         other.try_lock().expect("free once dropped");
+        // Held by a process that is gone (pid_max is far below it): no pid
+        // is named.
+        std::fs::write(&path, "999999999\n").unwrap();
+        let err = Updating::take_within(dir.path(), Duration::ZERO).expect_err("held");
+        assert!(!err.to_string().contains("(pid"), "{err}");
+        assert!(err.to_string().contains("try again"), "{err}");
+        // A lock let go within the wait is taken: something that only
+        // looked whether an update runs does not turn one away.
+        let looker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(other);
+        });
+        let taken = Updating::take_within(dir.path(), Duration::from_secs(5));
+        looker.join().unwrap();
+        drop(taken.expect("taken once let go"));
+        // The lock file of 0.4.1 and before is not this one.
+        std::fs::write(dir.path().join(".lanting-update.lock"), "").unwrap();
+        drop(Updating::take(dir.path()).expect("the old file stops nothing"));
+        assert!(dir.path().join(".lanting-update.lock").exists(), "left");
+    }
+
+    #[test]
+    fn a_lock_file_is_a_regular_file_of_root_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join(LOCK_FILE)).unwrap();
+        let err = Updating::take(dir.path()).expect_err("a link");
+        assert!(err.to_string().contains("is a link"), "{err}");
+        std::fs::remove_file(dir.path().join(LOCK_FILE)).unwrap();
+        std::fs::create_dir(dir.path().join(LOCK_FILE)).unwrap();
+        assert!(Updating::take(dir.path()).is_err(), "a directory");
+
+        assert!(lock_file_fits(true, 0, true).is_ok());
+        assert!(lock_file_fits(true, 1000, false).is_ok());
+        let err = lock_file_fits(true, 1000, true).unwrap_err();
+        assert!(err.contains("uid 1000"), "{err}");
+        assert!(lock_file_fits(false, 0, true).is_err());
+    }
+
+    #[test]
+    fn a_lock_file_put_in_place_of_the_one_locked_is_not_taken_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOCK_FILE);
+        let file = open_lock(&path).unwrap();
+        assert!(is_at(&file, &path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!is_at(&file, &path).unwrap(), "removed");
+        std::fs::write(&path, "").unwrap();
+        assert!(!is_at(&file, &path).unwrap(), "another in its place");
     }
 
     #[test]
@@ -3033,23 +3236,47 @@ mod tests {
 
     #[test]
     fn the_check_is_written_as_json() {
-        let mut failed = Row::new("lanting-channel-lark", "0.2.9", "-", "failed: x");
-        failed.failed = true;
         let rows = [
-            Row::new("gateway", "0.4.1", "v0.4.2", "newer release out"),
-            failed,
-            Row::new("lanting-pack-browser", "-", "-", "not updated"),
+            Row::new(
+                "gateway",
+                "0.4.1",
+                "v0.4.2",
+                Status::Newer,
+                "newer release out",
+            ),
+            Row::new(
+                "lanting-channel-lark",
+                "0.2.9",
+                "-",
+                Status::Failed,
+                "failed: x",
+            ),
+            Row::new(
+                "lanting-pack-browser",
+                "-",
+                "-",
+                Status::NotUpdated,
+                "not updated",
+            ),
+            Row::new("components.toml", "-", "-", Status::NotRead, "not read: x"),
         ];
         let json: serde_json::Value = serde_json::from_str(&checked_json(&rows).unwrap()).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
-                "gateway": {"installed": "0.4.1", "latest": "v0.4.2", "newer": true},
+                "format": 1,
+                "gateway": {
+                    "installed": "0.4.1",
+                    "latest": "v0.4.2",
+                    "newer": true,
+                    "status": "newer",
+                },
                 "components": [
                     {
                         "component": "gateway",
                         "installed": "0.4.1",
                         "latest": "v0.4.2",
+                        "status": "newer",
                         "result": "newer release out",
                         "failed": false,
                     },
@@ -3057,6 +3284,7 @@ mod tests {
                         "component": "lanting-channel-lark",
                         "installed": "0.2.9",
                         "latest": null,
+                        "status": "failed",
                         "result": "failed: x",
                         "failed": true,
                     },
@@ -3064,25 +3292,63 @@ mod tests {
                         "component": "lanting-pack-browser",
                         "installed": null,
                         "latest": null,
+                        "status": "not_updated",
                         "result": "not updated",
+                        "failed": false,
+                    },
+                    {
+                        "component": "components.toml",
+                        "installed": null,
+                        "latest": null,
+                        "status": "not_read",
+                        "result": "not read: x",
                         "failed": false,
                     },
                 ],
             })
         );
-        let current = [Row::new("gateway", "0.4.2", "v0.4.2", "current")];
+        let current = [Row::new(
+            "gateway",
+            "0.4.2",
+            "v0.4.2",
+            Status::Current,
+            "current",
+        )];
         let json: serde_json::Value =
             serde_json::from_str(&checked_json(&current).unwrap()).unwrap();
         assert_eq!(json["gateway"]["newer"], false);
+        assert_eq!(json["gateway"]["status"], "current");
         assert_eq!(json["components"].as_array().unwrap().len(), 1);
         assert!(checked_json(&[]).is_err());
+        // The words stay as they are written.
+        let words = [
+            (Status::Newer, "newer"),
+            (Status::Current, "current"),
+            (Status::Updated, "updated"),
+            (Status::Installed, "installed"),
+            (Status::Skipped, "skipped"),
+            (Status::Failed, "failed"),
+            (Status::NotManaged, "not_managed"),
+            (Status::NotUpdated, "not_updated"),
+            (Status::NotRead, "not_read"),
+            (Status::LeftAlone, "left_alone"),
+        ];
+        for (status, word) in words {
+            assert_eq!(serde_json::to_value(status).unwrap(), word);
+        }
     }
 
     #[test]
     fn the_report_is_a_table() {
-        let mut failed = Row::new("lanting-channel-lark", "0.2.9", "v0.2.11", "failed: x");
-        failed.failed = true;
-        let rows = [Row::new("gateway", "0.2.11", "v0.2.12", "updated"), failed];
+        let failed = Row::new(
+            "lanting-channel-lark",
+            "0.2.9",
+            "v0.2.11",
+            Status::Failed,
+            "failed: x",
+        );
+        let updated = Row::new("gateway", "0.2.11", "v0.2.12", Status::Updated, "updated");
+        let rows = [updated, failed];
         assert_eq!(
             table(["component", "from", "to", "result"], &rows),
             "component             from    to       result\n\
@@ -3898,7 +4164,7 @@ mod tests {
                     r.from.as_str(),
                     r.to.as_str(),
                     r.result.as_str(),
-                    r.failed,
+                    r.failed(),
                 )
             })
             .collect();
@@ -3966,6 +4232,21 @@ mod tests {
                 ),
             ]
         );
+        let statuses: Vec<Status> = rows.iter().map(|r| r.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                Status::Updated,
+                Status::LeftAlone,
+                Status::Failed,
+                Status::Skipped,
+                Status::Skipped,
+                Status::Skipped,
+                Status::NotManaged,
+                Status::NotManaged,
+                Status::NotManaged,
+            ]
+        );
         assert_eq!(
             *fake.restarted.borrow(),
             vec!["test.service"],
@@ -3994,6 +4275,7 @@ mod tests {
         )
         .await;
         assert_eq!(rows[0].result, "current");
+        assert_eq!(rows[0].status, Status::Current);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
         // A list that cannot be read stops an update, not a check.
@@ -4005,5 +4287,6 @@ mod tests {
         )
         .await;
         assert!(rows[0].result.starts_with("not read: reading"), "{rows:?}");
+        assert_eq!(rows[0].status, Status::NotRead);
     }
 }
