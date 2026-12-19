@@ -435,15 +435,16 @@ pub async fn backup(install: &Install, output: &Path) -> anyhow::Result<Manifest
                     }
                     Ok(false) => {}
                     Err(e) => {
-                        eprintln!(
+                        crate::progress::warn(format!(
                             "warning: the database of agent {id} is not in the backup: {e:#}"
-                        );
+                        ));
                         incomplete.push(format!("agent {id}: database not copied ({e:#})"));
                         left_out.insert(entry);
                     }
                 }
             }
             agents.push(id);
+            crate::progress::beat();
         }
     }
 
@@ -530,6 +531,51 @@ pub fn kept(cfg: &CliConfig) -> anyhow::Result<u32> {
     Ok(kept)
 }
 
+/// The bytes of the databases `install` holds, as they are on disk with
+/// their write-ahead logs: the gateway's and each agent's. A backup copies
+/// each beside the archive while it is written.
+pub fn databases_bytes(install: &Install) -> u64 {
+    let size = |db: &Path| -> u64 {
+        ["", "-wal"]
+            .iter()
+            .map(|suffix| {
+                let mut name = db.as_os_str().to_os_string();
+                name.push(suffix);
+                fs::symlink_metadata(PathBuf::from(name))
+                    .ok()
+                    .filter(fs::Metadata::is_file)
+                    .map_or(0, |m| m.len())
+            })
+            .sum()
+    };
+    let mut total = size(&install.db);
+    if let Ok(agents) = fs::read_dir(&install.workspaces) {
+        for agent in agents.flatten() {
+            total += AGENT_DB_DIRS
+                .iter()
+                .map(|sub| size(&agent.path().join(sub).join("agent.db")))
+                .find(|n| *n > 0)
+                .unwrap_or(0);
+        }
+    }
+    total
+}
+
+/// The size of the newest backup in `dir`, as [`prune`] counts backups.
+pub fn newest_bytes(dir: &Path) -> Option<u64> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok().filter(fs::Metadata::is_file)?;
+            let name = entry.file_name().into_string().ok()?;
+            let stamp = lanting_core::backup::stamp_of(&name)?.to_string();
+            Some((stamp, name, meta.len()))
+        })
+        .max()
+        .map(|(_, _, bytes)| bytes)
+}
+
 /// The start of the name of a note being written.
 const NOTE_PARTIAL: &str = ".lanting-backup-note-";
 
@@ -570,10 +616,13 @@ pub fn write_note(
     file.as_file().sync_all()?;
     file.persist(&path)
         .with_context(|| format!("writing {}", path.display()))?;
-    // The rename, kept through a crash too.
-    File::open(dir)
-        .and_then(|d| d.sync_all())
-        .with_context(|| format!("writing {}", path.display()))?;
+    // The rename, kept through a crash too; the note is there either way.
+    if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+        crate::progress::warn(format!(
+            "warning: {} was written, but its directory could not be synced: {e}",
+            path.display()
+        ));
+    }
     Ok(())
 }
 
@@ -585,9 +634,9 @@ pub fn prune_after(just_made: &Path, manifest: &Manifest, keep: u32) -> Vec<Path
         return Vec::new();
     }
     if !manifest.incomplete.is_empty() {
-        eprintln!(
+        crate::progress::warn(
             "warning: no older backup is removed, as this one is incomplete (above): each may \
-             hold what this one does not"
+             hold what this one does not",
         );
         return Vec::new();
     }
@@ -611,23 +660,30 @@ pub fn prune(dir: &Path, keep: u32, just_made: &Path) -> Vec<PathBuf> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
-            eprintln!(
+            crate::progress::warn(format!(
                 "warning: older backups in {} not removed: {e}",
                 dir.display()
-            );
+            ));
             return Vec::new();
         }
     };
     let remove = |path: &Path| match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            eprintln!("warning: {} not removed: {e}", path.display());
+            crate::progress::warn(format!("warning: {} not removed: {e}", path.display()));
             false
         }
         _ => true,
     };
-    // Every name there, and whether it is a regular file.
+    // Every name there, and whether it is a regular file. A name that could
+    // not be read may be a backup's: no note is taken for one without it.
     let mut names: HashMap<String, Option<fs::Metadata>> = HashMap::new();
-    for entry in entries.flatten() {
+    let mut unread = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unread = true;
+            continue;
+        };
+        // Not a name any backup has.
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
@@ -670,7 +726,7 @@ pub fn prune(dir: &Path, keep: u32, just_made: &Path) -> Vec<PathBuf> {
             .is_some_and(|age| age >= NOTE_PARTIAL_AGE)
     };
     for (name, meta) in &names {
-        let Some(meta) = meta else {
+        let Some(meta) = meta.as_ref().filter(|_| !unread) else {
             continue;
         };
         let orphan = name.strip_suffix(".json").is_some_and(|archive| {
@@ -751,6 +807,9 @@ impl Walk<'_> {
             .collect::<io::Result<_>>()?;
         children.sort();
         for child in children {
+            if name == Path::new(AGENTS) {
+                crate::progress::beat();
+            }
             let path = base.join(&child);
             let entry = name.join(&child);
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -826,7 +885,7 @@ impl Walk<'_> {
             && opened.blocks().saturating_mul(512) < len / 2
             && has_hole(&file, len)?
         {
-            eprintln!("warning: {} is sparse, left out", entry.display());
+            crate::progress::warn(format!("warning: {} is sparse, left out", entry.display()));
             self.skipped
                 .borrow_mut()
                 .push(format!("{}: sparse, {len} bytes", entry.display()));

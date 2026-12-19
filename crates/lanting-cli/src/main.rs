@@ -23,6 +23,8 @@ mod model;
 #[cfg(target_os = "linux")]
 mod nested_ns;
 mod paths;
+#[cfg(unix)]
+mod progress;
 mod role;
 mod setup;
 mod start;
@@ -98,6 +100,20 @@ enum Command {
         /// Let `--version` name a release older than the gateway's.
         #[arg(long)]
         allow_downgrade: bool,
+        /// Run as the dashboard's run RUN_ID: as root, only a newer
+        /// `--version`, backed up first, with its state written as it goes
+        /// for the gateway to show (issue #501).
+        #[arg(
+            long,
+            hide = true,
+            value_name = "RUN_ID",
+            requires = "version",
+            conflicts_with_all = ["check", "json", "no_backup"]
+        )]
+        from_dashboard: Option<uuid::Uuid>,
+        /// With `--from-dashboard`, the user who started it.
+        #[arg(long, hide = true, value_name = "USER_ID", requires = "from_dashboard")]
+        started_by: Option<uuid::Uuid>,
     },
     /// Back up the gateway's and agents' databases, the agents' directories
     /// and config.toml to one archive; the gateway may keep running.
@@ -105,6 +121,14 @@ enum Command {
         /// The archive to write (default: `lanting-backup-<time>.tar.gz` here).
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
+        /// Run as the dashboard's run RUN_ID: as root, into the HOME of the
+        /// gateway's service, older backups removed after, with its state
+        /// written as it goes for the gateway to show (issue #501).
+        #[arg(long, hide = true, value_name = "RUN_ID", conflicts_with = "output")]
+        from_dashboard: Option<uuid::Uuid>,
+        /// With `--from-dashboard`, the user who started it.
+        #[arg(long, hide = true, value_name = "USER_ID", requires = "from_dashboard")]
+        started_by: Option<uuid::Uuid>,
     },
     /// Restore a backup onto this host. The gateway must be stopped; start
     /// it afterwards with the same LANTING_AGE_KEY.
@@ -644,6 +668,8 @@ fn main() -> anyhow::Result<()> {
             only,
             no_backup,
             allow_downgrade,
+            from_dashboard,
+            started_by,
         } => async_runtime()?.block_on(run_update(
             version,
             check,
@@ -651,8 +677,16 @@ fn main() -> anyhow::Result<()> {
             !no_backup,
             allow_downgrade,
             only.is_some(),
+            from_dashboard.map(|run_id| (run_id, started_by)),
         )),
-        Command::Backup { output } => async_runtime()?.block_on(run_backup(output)),
+        Command::Backup {
+            output,
+            from_dashboard,
+            started_by,
+        } => async_runtime()?.block_on(run_backup(
+            output,
+            from_dashboard.map(|run_id| (run_id, started_by)),
+        )),
         Command::Restore { archive, force } => run_restore(&archive, force),
         Command::Agent { action } => async_runtime()?.block_on(run_agent(action)),
         Command::Credential { action } => async_runtime()?.block_on(run_credential(action)),
@@ -794,8 +828,23 @@ async fn run_user(action: UserAction) -> anyhow::Result<()> {
     }
 }
 
+/// The dashboard's run, and who started it: `--from-dashboard` and
+/// `--started-by`.
+type FromDashboard = Option<(uuid::Uuid, Option<uuid::Uuid>)>;
+
 #[cfg(unix)]
-async fn run_backup(output: Option<std::path::PathBuf>) -> anyhow::Result<()> {
+fn started(from_dashboard: FromDashboard) -> Option<progress::Started> {
+    from_dashboard.map(|(run_id, started_by)| progress::Started { run_id, started_by })
+}
+
+#[cfg(unix)]
+async fn run_backup(
+    output: Option<std::path::PathBuf>,
+    from_dashboard: FromDashboard,
+) -> anyhow::Result<()> {
+    if let Some(started) = started(from_dashboard) {
+        return update::backup_from_dashboard(started).await;
+    }
     let install = backup::Install::from_config()?;
     let output = output.unwrap_or_else(|| {
         format!(
@@ -833,7 +882,10 @@ async fn run_backup(output: Option<std::path::PathBuf>) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-async fn run_backup(_output: Option<std::path::PathBuf>) -> anyhow::Result<()> {
+async fn run_backup(
+    _output: Option<std::path::PathBuf>,
+    _from_dashboard: FromDashboard,
+) -> anyhow::Result<()> {
     anyhow::bail!("lanting backup runs on the gateway's host")
 }
 
@@ -845,8 +897,18 @@ async fn run_update(
     backup: bool,
     downgrade: bool,
     only_gateway: bool,
+    from_dashboard: FromDashboard,
 ) -> anyhow::Result<()> {
-    update::run(version, check, json, backup, downgrade, only_gateway).await
+    update::run(
+        version,
+        check,
+        json,
+        backup,
+        downgrade,
+        only_gateway,
+        started(from_dashboard),
+    )
+    .await
 }
 
 #[cfg(not(unix))]
@@ -857,6 +919,7 @@ async fn run_update(
     _backup: bool,
     _downgrade: bool,
     _only_gateway: bool,
+    _from_dashboard: FromDashboard,
 ) -> anyhow::Result<()> {
     anyhow::bail!("lanting update runs on the gateway's host")
 }
@@ -1097,5 +1160,88 @@ mod tests {
             }
         ));
         assert!(Cli::try_parse_from(["lanting", "update", "--json"]).is_err());
+    }
+
+    #[test]
+    fn the_dashboard_s_runs_are_asked_for_whole() {
+        let run = "00000000-0000-0000-0000-000000000001";
+        let user = "00000000-0000-0000-0000-000000000002";
+        let cli = Cli::try_parse_from([
+            "lanting",
+            "update",
+            "--version",
+            "v0.4.2",
+            "--from-dashboard",
+            run,
+            "--started-by",
+            user,
+        ])
+        .expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                from_dashboard: Some(id),
+                started_by: Some(by),
+                ..
+            } if id == uuid::Uuid::from_u128(1) && by == uuid::Uuid::from_u128(2)
+        ));
+        for bad in [
+            &["lanting", "update", "--from-dashboard", run][..],
+            &[
+                "lanting",
+                "update",
+                "--version",
+                "v0.4.2",
+                "--from-dashboard",
+                "x",
+            ][..],
+            &[
+                "lanting",
+                "update",
+                "--version",
+                "v0.4.2",
+                "--from-dashboard",
+                run,
+                "--no-backup",
+            ][..],
+            &[
+                "lanting",
+                "update",
+                "--version",
+                "v0.4.2",
+                "--from-dashboard",
+                run,
+                "--check",
+            ][..],
+            &["lanting", "update", "--started-by", user][..],
+            &[
+                "lanting",
+                "backup",
+                "-o",
+                "x.tar.gz",
+                "--from-dashboard",
+                run,
+            ][..],
+            &["lanting", "backup", "--started-by", user][..],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+        let cli =
+            Cli::try_parse_from(["lanting", "backup", "--from-dashboard", run]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Backup {
+                from_dashboard: Some(_),
+                started_by: None,
+                output: None,
+            }
+        ));
+        // Not shown in help.
+        let help = Cli::command()
+            .find_subcommand_mut("update")
+            .expect("update")
+            .render_long_help()
+            .to_string();
+        assert!(!help.contains("from-dashboard"), "{help}");
     }
 }
