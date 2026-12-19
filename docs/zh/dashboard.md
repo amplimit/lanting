@@ -69,7 +69,9 @@ Dashboard 的 **settings** 页面可开启或关闭它并写入 config.toml（�
 
 网关的运维者可以在 Dashboard 中升级 Lanting 并备份（页面将在后续版本提供；网关已经提供下面的 API）。config.toml 中的 `update_from_dashboard = false` 关闭这一功能，`backups_kept`（默认 5）是保留的备份份数；两者都立即生效，无需重启。Dashboard 只显示这个开关，不能修改它。
 
-从 Dashboard 发起的升级就是替你运行 `sudo lanting update`：先备份（总是备份，备份到网关服务的 `HOME`），安装该版本，重启网关，再升级各渠道适配器（见[升级](install.md#upgrading)）。网关用 `systemd-run` 以临时单元 `lanting-update` 启动它，不在网关自己的服务之内，因为升级会重启那个服务；它的输出在 journal 中（`journalctl -t lanting-update`）。同一时间只运行一个：`lanting-update` 已加载，或服务器上的 `lanting update` 持有它的锁时，都不会启动新的。安装的版本是网关上次检查时找到的最新版本，它必须就是页面显示的那个，且比网关新：不能降级，也不能重装同一版本。从哪里下载由 `lanting update` 决定，而不是页面。运维者看到版本、Agent 会重启以及备份位置后确认一次即可，不需要再输入密码。
+谁是运维者，决定了谁能发起。未开启登录的单用户网关上，凡是从回环地址访问它的人都是运维者，而不带 `Origin` 头的请求（例如用 `curl` 访问 `listen`）不算其他站点的页面：因此 `update_from_dashboard` 开启时（默认如此），**服务器上的任何用户都可以发起一次备份，或升级到兰亭官方的最新版本**。有不可信的人能登录这台服务器时，请关闭它。设置了 `trust_header`（单点登录）时没有人是运维者，这些功能都不可用：请在服务器上升级。
+
+从 Dashboard 发起的升级就是替你运行 `sudo lanting update`：先备份（总是备份，备份到网关服务的 `HOME`），安装该版本，重启网关，再升级各渠道适配器（见[升级](install.md#upgrading)）。网关用 `systemd-run` 以临时单元 `lanting-update` 启动它，不在网关自己的服务之内，因为升级会重启那个服务；网关自己用的代理（`HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY` 和 `NO_PROXY`，大小写均可）也会传给它；它的输出在 journal 中（`journalctl -u lanting-update`）。同一时间只运行一个：`lanting-update` 已加载，或服务器上的 `lanting update` 持有它的锁时，都不会启动新的；systemd 说不清 `lanting-update` 是否已加载时也不会。安装的版本是网关上次检查时找到的最新版本，它必须就是页面显示的那个，且比网关新：不能降级，也不能重装同一版本。从哪里下载由 `lanting update` 决定，而不是页面。运维者看到版本、Agent 会重启以及备份位置后确认一次即可，不需要再输入密码。
 
 只有以下条件全部满足时 Dashboard 才能发起；否则会给出以下原因之一：
 
@@ -81,22 +83,24 @@ Dashboard 的 **settings** 页面可开启或关闭它并写入 config.toml（�
 | `no_systemd_run` | 服务器上有 `systemd-run` |
 | `old_systemd` | systemd 为 236 或更新 |
 | `no_cli` | 网关二进制文件旁有 `lanting` |
-| `cli_unsafe` | 该 `lanting` 及其目录属于 root，且其他人不可写 |
+| `cli_unsafe` | 该 `lanting` 及其目录属于 root，且其他人不可写；其路径中没有空白、引号、反斜杠、控制字符、`=`、`$` 或 `%` |
 | `no_release_for_arch` | Lanting 为这台机器发布了版本（x86_64 或 aarch64） |
 
-网关每天检查一次是否有新版本（`update_check = false` 关闭它），运维者要求时也会检查；距上次检查不到两分钟的检查直接返回上次的结果（GitHub 对未登录的地址每小时只响应 60 次）。运维者要求检查时，网关还会运行 `lanting update --check --json`，列出每个组件将会怎样。
+网关每天检查一次是否有新版本（`update_check = false` 关闭它），运维者要求时也会检查；距上次检查（包括每天的那次）不到两分钟的检查直接返回上次的结果（GitHub 对未登录的地址每小时只响应 60 次）。即使 `update_check = false`，运维者手动检查之后，`/auth/info` 的 `newer_release` 也会和每天检查之后一样有值。运维者要求检查时，网关还会用 `lanting update --check --json`（最长 90 秒）列出每个组件将会怎样：这一步在后台进行，响应不等它（完成之前 `components_pending: true`，之后再请求一次 `GET /settings/update`），且距上次组件检查不到两分钟时不再重复。`update_from_dashboard = false` 时完全不检查组件，响应中会说明原因。
 
-运行的进度读取自 `lanting` 写下的状态（网关数据目录下的 `update/state.json`）；网关自己不写。如果状态显示仍在运行，而它的单元、锁和进程都已不在，且状态 30 秒没有变化，就显示为 `interrupted`（被终止，或机器停机）。在写下状态之前就结束的运行（例如另一次升级持有锁而被拒绝）显示为在 `launch` 这一步失败，并附上 journal 的最后几行；这只保存在网关的内存中。
+运行的进度读取自 `lanting` 写下的状态（网关数据目录下的 `update/state.json`）；网关自己不写。如果状态显示仍在运行，而它的单元、锁和进程都已不在，且状态 30 秒没有变化，就显示为 `interrupted`（被终止，或机器停机）。systemd 说不清 `lanting-update` 的状况时，不会据此把任何运行判为中断或失败。在写下状态之前就结束的运行（例如另一次升级持有锁而被拒绝）显示为在 `launch` 这一步失败，并附上 journal 中单元 `lanting-update` 的最后几行（它的输出和 systemd 对它的记录，只保留纯文本）；这只保存在网关的内存中。`systemd-run` 在 40 秒内没有回应时，网关无法知道 systemd 是否已启动这次运行：它返回 `202`，运行中带有 `start_unknown`，并继续观察；一旦看到该单元或该运行的状态，就认为已启动；30 秒内两者都没有出现，就认为没有启动。
 
-备份列自网关服务的 `HOME`（按 install.sh 安装时是 `/root`），最新的在前：只列 `lanting backup` 和 `lanting update` 所用名称的文件，链接和其他文件不列；每份备份显示时间、大小、路径、由哪个版本生成以及缺少什么，这些来自它旁边的说明文件（说明文件出现之前的备份按文件名列出）。每份都附有在服务器上恢复它的命令，按网关自己的环境生成：停止网关；需要时装回生成它的那个版本（升级前的备份且生成它的版本与当前运行的不同，或由更新的版本生成的备份）；`lanting restore --force`；启动网关。**Dashboard 不能下载任何备份**：每份备份都包含所有人的聊天和文件。
+备份列自网关服务的 `HOME`（按 install.sh 安装时是 `/root`），最新的在前：只列 `lanting backup` 和 `lanting update` 所用名称的文件，链接和其他文件不列；每份备份显示时间、大小、路径、由哪个版本生成以及缺少什么，这些来自它旁边的说明文件（说明文件出现之前的备份按文件名列出）。每份都附有在服务器上恢复它的命令，按网关自己的环境生成：停止网关；需要时装回生成它的那个版本（升级前的备份且生成它的版本与当前运行的不同，或由更新的版本生成的备份），用的是该版本 tag 下的 install.sh，它只安装该版本自己的预编译包，否则报错；用 `lanting restore --force` 恢复，但只在 `lanting --version` 确认是该版本时才恢复（否则什么也不恢复，并说明原因）；启动网关。**Dashboard 不能下载任何备份**：每份备份都包含所有人的聊天和文件。
 
 | 请求 | 作用 |
 |---|---|
-| `GET /settings/update` | `{current, check: {auto, checked_at, latest, newer, notes, url, published_at, error, cached, components, components_at, components_error}, dashboard: {enabled, available, reason, reason_text}, run}` |
-| `POST /settings/update/check` | 立即检查；返回与 `GET` 相同，没有重新检查时 `cached: true` |
-| `POST /settings/update/start` | `{"release": "v0.4.2", "confirm": true}`：`202 {run}`；请求体不符为 400；关闭或此处不可用为 403；已有运行或版本不是网关找到的那个为 409 |
+| `GET /settings/update` | `{current, check: {auto, checked_at, latest, newer, notes, url, published_at, error, cached, components, components_at, components_error, components_pending}, dashboard: {enabled, available, reason, reason_text}, run}` |
+| `POST /settings/update/check` | 立即检查最新版本，并开始检查组件；返回与 `GET` 相同，没有重新检查版本时 `cached: true`，组件检查进行中时 `components_pending: true` |
+| `POST /settings/update/start` | `{"release": "v0.4.2", "confirm": true}`：`202 {run}`；请求体不符为 400；关闭或此处不可用为 403；已有运行或版本不是网关找到的那个为 409；`systemd-run` 失败，或 systemd 说不清是否已有运行时为 503 |
 | `GET /settings/update/run` | `{run}`，用于跟踪运行 |
 | `GET /settings/backups` | `{dir, keep, free_bytes, items: [{name, path, bytes, created_at, kind, for_release, made_by, incomplete, restore}]}` |
-| `POST /settings/backups` | `{"confirm": true}`：`202 {run}`，只做备份 |
+| `POST /settings/backups` | `{"confirm": true}`：`202 {run}`，只做备份；拒绝的情形与 `POST /settings/update/start` 相同 |
 
-`run` 是 `lanting` 写下的状态（`outcome`、`step`、`steps`、`backup`、`components`、`gateway_updated`、`error`、`log` 等），第一次运行之前为 `null`，另加 `effective`（`running`、`succeeded`、`failed`、`rolled_back` 或 `interrupted`）和 `active`（它的单元、锁或进程仍在）。只有运维者可以使用这些接口，并且只能从 Dashboard 自己的页面（或 `allowed_origins` 中的页面）发出，无论 Dashboard 是否要求登录。网关在发起运行时记入审计日志 `update.started` 和 `backup.started`，在运行结束时记入 `update.finished`（含结束方式、当时运行的版本、备份和组件）、`backup.made`（`trigger` 为 `update` 或 `dashboard`）和 `backup.failed`，每个运行只记一次，记在发起者名下。
+这些请求的请求体最多 8 KiB。`run` 是 `lanting` 写下的状态（`outcome`、`step`、`steps`、`backup`、`components`、`gateway_updated`、`error`、`log` 等），第一次运行之前为 `null`，另加 `effective`（`running`、`succeeded`、`failed`、`rolled_back` 或 `interrupted`）和 `active`（它的单元、锁或进程仍在）；处在 `launch` 这一步、启动情况未知的运行带有 `start_unknown`，说明原因。只有运维者可以使用这些接口，其他站点的页面不能发出，无论 Dashboard 是否要求登录（不来自任何页面的请求见上文）。
+
+网关在运行启动时记入审计日志 `update.started` 和 `backup.started`（`systemd-run` 没有回应时，则在看到运行已启动之后再记）；没有启动时记入 `update.start_failed`（`run_id`、`from`、`to`、`error`）和 `backup.start_failed`（`run_id`、`error`）；运行结束时记入 `update.finished`（含结束方式、当时运行的版本、备份和组件）、`backup.made`（`trigger` 为 `update` 或 `dashboard`）和 `backup.failed`，记在发起者名下。每个事件至多记一次：网关先把运行标为已审计，再记它的事件，所以网关若恰好在两者之间停止，这些事件会丢失，而不会重复记录。

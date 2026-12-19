@@ -1052,12 +1052,18 @@ fn management() -> Router<AppState> {
         )
         .route("/settings/login", get(api::login::settings))
         .route("/settings/update", get(api::update::get))
-        .route("/settings/update/check", post(api::update::check))
-        .route("/settings/update/start", post(api::update::start))
+        .route(
+            "/settings/update/check",
+            post(api::update::check).layer(few_bytes()),
+        )
+        .route(
+            "/settings/update/start",
+            post(api::update::start).layer(few_bytes()),
+        )
         .route("/settings/update/run", get(api::update::run))
         .route(
             "/settings/backups",
-            get(api::update::backups).post(api::update::back_up),
+            get(api::update::backups).merge(post(api::update::back_up).layer(few_bytes())),
         )
         .route("/settings/login/on", post(api::login::turn_on))
         .route("/settings/login/off", post(api::login::turn_off))

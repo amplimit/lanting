@@ -14,7 +14,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/amplimit/lanting/main/install.sh | bash   # prebuilt fast path
 #   ./install.sh                                        # in a clone → builds source
-#   LANTING_VERSION=v0.4.0 ./install.sh                    # pin a specific release
+#   LANTING_VERSION=v0.4.0 ./install.sh                    # that release's prebuilt binaries, or fail
 #   LANTING_FROM_SOURCE=1  ./install.sh                    # force a source build
 #   LANTING_PREBUILT=1     ./install.sh                    # force prebuilt even in a repo
 #   LANTING_PROFILE=debug  ./install.sh                    # faster source build (CI smoke)
@@ -80,12 +80,40 @@ if [ -f Cargo.toml ] && \
     in_repo=true
 fi
 
+# A pinned release is installed as published, or not at all: never built
+# from another source (the branch a clone gets, or the directory this runs
+# in), so that what is installed is the version asked for.
+pinned=false
+if [ -n "${LANTING_VERSION:-}" ]; then
+    pinned=true
+    case "$LANTING_VERSION" in
+        v[0-9]*) ;;
+        *) die "LANTING_VERSION must be a release's tag, such as v0.4.2; got '$LANTING_VERSION'" ;;
+    esac
+    case "$LANTING_VERSION" in
+        *[!A-Za-z0-9._-]*) die "LANTING_VERSION must be a release's tag, such as v0.4.2; got '$LANTING_VERSION'" ;;
+    esac
+    [ "${LANTING_FROM_SOURCE:-0}" != "1" ] \
+        || die "LANTING_VERSION installs that release's prebuilt binaries; it does not build from source (unset LANTING_FROM_SOURCE)"
+fi
+
 use_source=false
-if [ "${LANTING_FROM_SOURCE:-0}" = "1" ]; then
+if $pinned; then
+    use_source=false
+elif [ "${LANTING_FROM_SOURCE:-0}" = "1" ]; then
     use_source=true
 elif $in_repo && [ "${LANTING_PREBUILT:-0}" != "1" ]; then
     use_source=true
 fi
+
+# A prebuilt install that cannot go on: building from source instead, or
+# for a pinned release, failing.
+prebuilt_unavailable() {
+    if $pinned; then
+        die "$1: cannot install ${LANTING_VERSION} (a pinned release is installed only from its prebuilt binaries)"
+    fi
+    warn "$1; building from source"
+}
 
 # Map `uname -m` → the Rust target triple we publish prebuilt artifacts for.
 prebuilt_triple() {
@@ -97,10 +125,11 @@ prebuilt_triple() {
 }
 
 # Download + verify + extract the prebuilt tarball into $1 (a staging dir).
-# Returns non-zero (without dying) so the caller can fall back to source.
+# Returns non-zero (without dying) so the caller can fall back to source,
+# unless a release is pinned: then it dies.
 try_prebuilt() {
     local stage="$1" triple asset base url
-    triple="$(prebuilt_triple)" || { warn "no prebuilt for $(uname -m); building from source"; return 1; }
+    triple="$(prebuilt_triple)" || { prebuilt_unavailable "no prebuilt for $(uname -m)"; return 1; }
 
     # Prebuilt needs only curl + tar + sha256sum. Pull curl if a fresh box
     # lacks it (cheap — not the build-essential toolchain).
@@ -108,7 +137,7 @@ try_prebuilt() {
         if command -v apt-get >/dev/null 2>&1; then
             apt_install curl ca-certificates
         else
-            warn "curl not found and apt unavailable; building from source"; return 1
+            prebuilt_unavailable "curl not found and apt unavailable"; return 1
         fi
     fi
 
@@ -122,10 +151,10 @@ try_prebuilt() {
 
     log "downloading prebuilt: ${url}"
     if ! curl -fSL --proto '=https' --tlsv1.2 -o "${stage}/${asset}" "${url}"; then
-        warn "no release asset at ${url}; building from source"; return 1
+        prebuilt_unavailable "no release asset at ${url}"; return 1
     fi
     if ! curl -fSL --proto '=https' --tlsv1.2 -o "${stage}/${asset}.sha256" "${url}.sha256"; then
-        warn "checksum file missing for ${asset}; building from source"; return 1
+        prebuilt_unavailable "checksum file missing for ${asset}"; return 1
     fi
 
     log "verifying checksum"
@@ -149,6 +178,7 @@ if ! $use_source; then
     if try_prebuilt "$STAGE"; then
         ARTIFACT_DIR="$STAGE"
     else
+        $pinned && die "cannot install ${LANTING_VERSION} from its prebuilt binaries"
         use_source=true
     fi
 fi

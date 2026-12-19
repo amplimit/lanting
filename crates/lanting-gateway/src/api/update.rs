@@ -4,7 +4,8 @@
 //!   newer release and what would become of each component, whether the
 //!   dashboard can start a run here (and why not), and the latest run.
 //! - `POST /settings/update/check`: look again now (a look a moment after
-//!   the last is answered with it, `cached: true`).
+//!   the last is answered with it, `cached: true`), and check the components
+//!   in the background (`components_pending: true` until that is done).
 //! - `POST /settings/update/start` `{"release": "vX.Y.Z", "confirm": true}`:
 //!   back up, then install the release the gateway found, which must be the
 //!   one the page showed.
@@ -89,6 +90,7 @@ async fn overview(state: &AppState, cached: bool) -> Value {
             "components": components.rows,
             "components_at": components.at,
             "components_error": components.error,
+            "components_pending": components.pending,
         },
         "dashboard": {
             "enabled": upgrade.settings.dashboard_may_start(),
@@ -106,7 +108,8 @@ pub async fn get(State(state): State<AppState>, user: AuthedUser) -> Result<Json
     Ok(Json(overview(&state, false).await))
 }
 
-/// `POST /settings/update/check`: as `GET /settings/update`, having looked.
+/// `POST /settings/update/check`: as `GET /settings/update`, having looked
+/// for the latest release; the components are checked meanwhile.
 pub async fn check(
     State(state): State<AppState>,
     user: AuthedUser,
@@ -507,5 +510,82 @@ mod tests {
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path} {body}");
         }
+
+        // A body as large as anyone may send before signing in, and no more.
+        let padded = format!("{{\"confirm\": true{}}}", " ".repeat(9 * 1024));
+        for path in ["/settings/backups", "/settings/update/start"] {
+            use tower::ServiceExt as _;
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(padded.clone()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let said = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&said).contains("length limit"),
+                "{path}: {}",
+                String::from_utf8_lossy(&said)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_components_are_checked_only_where_a_run_may_start() {
+        let root = tempfile::tempdir().unwrap();
+        let script = Arc::new(server("inactive"));
+        let state = gateway_with(root.path(), Arc::clone(&script)).await;
+        let ran_lanting = || {
+            script
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(program, _)| program.ends_with("/lanting"))
+        };
+        state.upgrade.settings.reload(
+            &crate::config::GatewayConfig::from_toml("update_from_dashboard = false").unwrap(),
+        );
+        let Json(answer) = check(State(state.clone()), operator(&state, true), headers(None))
+            .await
+            .expect("checked");
+        assert_eq!(
+            answer["check"]["cached"], true,
+            "the release found a moment ago"
+        );
+        assert_eq!(answer["check"]["components"], json!([]));
+        assert_eq!(answer["check"]["components_pending"], false);
+        assert!(
+            answer["check"]["components_error"]
+                .as_str()
+                .unwrap()
+                .contains("update_from_dashboard = false")
+        );
+        tokio::task::yield_now().await;
+        assert!(!ran_lanting(), "nothing run as root while switched off");
+
+        state.upgrade.settings.reload(
+            &crate::config::GatewayConfig::from_toml("update_from_dashboard = true").unwrap(),
+        );
+        let Json(answer) = check(State(state.clone()), operator(&state, true), headers(None))
+            .await
+            .expect("checked");
+        assert_eq!(answer["check"]["components_pending"], true, "{answer}");
+        for _ in 0..200 {
+            if !state.upgrade.components().pending {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(ran_lanting());
+        let Json(answer) = get(State(state.clone()), operator(&state, true))
+            .await
+            .expect("read");
+        assert_eq!(answer["check"]["components_pending"], false);
+        assert!(answer["check"]["components_at"].is_string());
     }
 }
