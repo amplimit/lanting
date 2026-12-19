@@ -422,6 +422,15 @@ mod tests {
             "lanting update runs on the server"
         );
         drop(holder);
+        // A lock that cannot be read says nothing either way.
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", &lock).unwrap();
+        assert_eq!(
+            status(&state, operator(&state, true), same, asking("v999.0.0")).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cannot tell whether lanting update runs"
+        );
+        std::fs::remove_file(&lock).unwrap();
 
         state.upgrade.settings.reload(
             &crate::config::GatewayConfig::from_toml("update_from_dashboard = false").unwrap(),

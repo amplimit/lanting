@@ -38,8 +38,10 @@ const LOCK_FILE: &str = ".lanting-update.flock";
 /// How long `systemctl` and `journalctl` may take.
 const COMMAND_WITHIN: Duration = Duration::from_secs(15);
 
-/// How long `systemd-run` may take: longer than the 25 seconds it waits for
-/// systemd itself, so that it says how it went rather than being cut off.
+/// How long `systemd-run` may take. With `--no-block` it answers once
+/// systemd has queued the unit's start, but asking systemd may itself take
+/// the 25 seconds it waits for an answer: longer than that, so that it says
+/// how it went rather than being cut off.
 const LAUNCH_WITHIN: Duration = Duration::from_secs(40);
 
 /// How long after `systemd-run` gave no answer the run's unit may stay away,
@@ -91,9 +93,11 @@ const NOTE_MAX: u64 = 64 * 1024;
 /// The most backups listed.
 const BACKUPS_LISTED: usize = 200;
 
-/// systemd from which `systemd-run --collect` is there, and from which
-/// `--service-type=exec` is, which makes `systemd-run` fail when the
-/// program cannot be run instead of after.
+/// systemd from which `systemd-run --collect` is there (`--no-block` is from
+/// 220), and from which `--service-type=exec` is, with which the unit is
+/// active only once the program runs. `systemd-run --no-block` waits for
+/// neither: a program that cannot be run is told by its unit going away
+/// with no state of the run, and by the journal.
 const SYSTEMD_COLLECT: u32 = 236;
 const SYSTEMD_EXEC: u32 = 240;
 
@@ -517,6 +521,9 @@ pub fn launch_args(
     args.extend(
         [
             "--collect",
+            // Answer once the start is queued, without waiting for it: how
+            // the run goes is read from its unit and its state.
+            "--no-block",
             "--quiet",
             "--no-ask-password",
             "-p",
@@ -550,13 +557,66 @@ pub fn launch_args(
     args
 }
 
-/// Whether a unit whose `ActiveState` is `state` runs, or is starting or
-/// stopping.
-fn unit_up(state: &str) -> bool {
-    matches!(
-        state,
-        "active" | "activating" | "deactivating" | "reloading"
-    )
+/// How [`RUN_UNIT`] is, as `systemctl show -p LoadState -p ActiveState -p
+/// Job` prints it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunUnit {
+    /// `LoadState=loaded`.
+    loaded: bool,
+    active: String,
+    /// A job of it is queued or runs: its start, say.
+    job: bool,
+}
+
+impl RunUnit {
+    /// Whether the unit is there: loaded, or with a job. A unit that ended
+    /// is gone (`--collect` unloads it), as is one never started.
+    fn there(&self) -> bool {
+        self.loaded || self.job
+    }
+
+    /// Whether its process was started: with no `ExecStartPre=`, the unit
+    /// leaves `inactive` only once systemd has forked it.
+    fn up(&self) -> bool {
+        matches!(
+            self.active.as_str(),
+            "active" | "activating" | "deactivating" | "reloading"
+        )
+    }
+}
+
+/// [`RunUnit`] in what `systemctl show` printed, whatever the order of its
+/// lines; `None` without a `LoadState`. `Job` is printed only, or only with
+/// a value, while there is one.
+fn read_unit(printed: &str) -> Option<RunUnit> {
+    let mut load = None;
+    let mut active = String::new();
+    let mut job = false;
+    for line in printed.lines() {
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match name.trim() {
+            "LoadState" => load = Some(value.to_string()),
+            "ActiveState" => active = value.to_string(),
+            "Job" => job = !value.is_empty() && value != "0",
+            _ => {}
+        }
+    }
+    let load = load.filter(|load| !load.is_empty())?;
+    Some(RunUnit {
+        loaded: load == "loaded",
+        active,
+        job,
+    })
+}
+
+/// Whether what `systemd-run` said, failing, is that asking systemd timed
+/// out: systemd may have queued the start all the same.
+fn timed_out(said: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    said.contains("timed out") || said.contains("etimedout")
 }
 
 /// Whether `lanting` holds the update's lock in `dir`: the lock is taken and
@@ -714,6 +774,21 @@ struct ComponentsKept {
     at: Option<tokio::time::Instant>,
 }
 
+/// The check of the components that runs: let go of, the check is no longer
+/// pending, also when its task stopped half way (it panicked, say), which
+/// is then said.
+struct ComponentsPending<'a>(&'a RwLock<ComponentsKept>);
+
+impl Drop for ComponentsPending<'_> {
+    fn drop(&mut self) {
+        let mut kept = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if kept.shown.pending {
+            kept.shown.pending = false;
+            kept.shown.error = Some("the check of the components stopped before it ended".into());
+        }
+    }
+}
+
 /// `text` without what a terminal or a page would take for more than text:
 /// control characters (line breaks kept, tabs made spaces), terminal escape
 /// sequences, and the marks that turn text around.
@@ -734,7 +809,11 @@ fn plain(text: &str) -> String {
             }
             '\n' => out.push('\n'),
             '\t' => out.push(' '),
-            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => {}
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -763,8 +842,9 @@ enum Begun {
     Yes,
     /// `systemd-run` said it was not.
     No,
-    /// `systemd-run` gave no answer, as this says: until the unit or the
-    /// run's state is seen, or for [`UNSURE_SETTLE`] is not, it is not known.
+    /// `systemd-run` gave no answer, or said that asking systemd timed out,
+    /// as this says: until the unit or the run's state is seen, or for
+    /// [`UNSURE_SETTLE`] is not, it is not known.
     Unknown(String),
 }
 
@@ -1089,18 +1169,64 @@ fn free_space(path: &Path) -> Option<u64> {
     Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
-/// The runs audited, as kept in `path`.
-fn read_audited(path: &Path) -> Vec<String> {
+/// What of a run is audited, in the order it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Noted {
+    /// Its `*.start_failed`, and nothing since: should its state turn up
+    /// after all, its start and its end are recorded then.
+    StartFailed,
+    /// Its `*.started`, recorded after its `*.start_failed`.
+    StartedLate,
+    /// Its end: nothing more is recorded of it.
+    Ended,
+}
+
+impl Noted {
+    /// The word after the run in the file; an end has none.
+    fn word(self) -> Option<&'static str> {
+        match self {
+            Self::StartFailed => Some("start_failed"),
+            Self::StartedLate => Some("started_late"),
+            Self::Ended => None,
+        }
+    }
+
+    fn read(word: Option<&str>) -> Self {
+        match word {
+            Some("start_failed") => Self::StartFailed,
+            Some("started_late") => Self::StartedLate,
+            _ => Self::Ended,
+        }
+    }
+}
+
+/// The runs audited, as kept in `path`: one a line, the run and what of it,
+/// a run alone for its end.
+fn read_audited(path: &Path) -> Vec<(String, Noted)> {
     read_small(path, STATE_MAX)
-        .map(|text| text.lines().map(str::to_string).collect())
+        .map(|text| {
+            text.lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| {
+                    let mut words = line.split_whitespace();
+                    let run = words.next().unwrap_or_default().to_string();
+                    (run, Noted::read(words.next()))
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 
-/// Keep `runs` in `path`, whole or not at all.
-fn write_audited(path: &Path, runs: &[String]) -> std::io::Result<()> {
-    let mut text = runs.join("\n");
-    text.push('\n');
-    write_whole(path, &text)
+/// Keep `runs` in `path`, whole or not at all, as `owner`'s.
+fn write_audited(path: &Path, runs: &[(String, Noted)], owner: u32) -> std::io::Result<()> {
+    let text: String = runs
+        .iter()
+        .map(|(run, noted)| match noted.word() {
+            Some(word) => format!("{run} {word}\n"),
+            None => format!("{run}\n"),
+        })
+        .collect();
+    write_whole(path, &text, owner)
 }
 
 /// `env` as systemd's `EnvironmentFile=` reads it: one `NAME="value"` a
@@ -1124,10 +1250,14 @@ fn env_file_text(env: &[(String, String)]) -> String {
 }
 
 /// Write `text` to `path`, root's alone (0600) and whole or not at all:
-/// written to a new file in its directory (made 0700 if it is not there)
-/// and renamed over it.
-fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+/// written to a new file in its directory and renamed over it. The
+/// directory is made 0700 if it is not there; there already, it is opened
+/// without following a link, must be `owner`'s (root's), and is made 0700
+/// through the open directory, in which the file is then written.
+fn write_whole(path: &Path, text: &str, owner: u32) -> std::io::Result<()> {
     use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::io::AsRawFd as _;
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::other("no directory"))?;
@@ -1135,11 +1265,35 @@ fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
         .file_name()
         .ok_or_else(|| std::io::Error::other("no file name"))?
         .to_string_lossy();
-    if !dir.exists() {
-        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-            .create(dir)?;
+    match std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dir)
+    {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
     }
-    let temporary = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => {
+                std::io::Error::other(format!("{} is not a directory", dir.display()))
+            }
+            _ => e,
+        })?;
+    let meta = open.metadata()?;
+    if meta.uid() != owner {
+        return Err(std::io::Error::other(format!(
+            "{} is owned by uid {}, not root",
+            dir.display(),
+            meta.uid()
+        )));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        open.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    }
+    // The directory checked, reached through it.
+    let within = PathBuf::from(format!("/proc/self/fd/{}", open.as_raw_fd()));
+    let temporary = within.join(format!(".{name}.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&temporary);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -1150,7 +1304,7 @@ fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     let written = file
         .write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
-        .and_then(|()| std::fs::rename(&temporary, path));
+        .and_then(|()| std::fs::rename(&temporary, within.join(&*name)));
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
@@ -1175,8 +1329,9 @@ pub struct Upgrade {
     components: RwLock<ComponentsKept>,
     /// One look for audit events at a time.
     reconciling: tokio::sync::Mutex<()>,
-    /// The runs audited: `None` until read from their file.
-    audited: Mutex<Option<Vec<String>>>,
+    /// The runs audited, and what of each: `None` until read from their
+    /// file.
+    audited: Mutex<Option<Vec<(String, Noted)>>>,
 }
 
 impl Upgrade {
@@ -1210,20 +1365,38 @@ impl Upgrade {
             .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    /// Whether [`RUN_UNIT`] runs, or is starting or stopping; `None` when
-    /// systemd could not be asked or did not say. A host without systemd
-    /// has no such unit.
-    async fn run_unit_up(&self) -> Option<bool> {
+    /// How [`RUN_UNIT`] is; `None` when systemd could not be asked or did
+    /// not say. A host without systemd has no such unit.
+    async fn run_unit(&self) -> Option<RunUnit> {
         if self.host.systemd_run.is_none() {
-            return Some(false);
+            return Some(RunUnit {
+                loaded: false,
+                active: "inactive".into(),
+                job: false,
+            });
         }
-        let state = self
+        let printed = self
             .printed(
                 "systemctl",
-                &["show", "-p", "ActiveState", "--value", RUN_UNIT],
+                &[
+                    "show",
+                    "-p",
+                    "LoadState",
+                    "-p",
+                    "ActiveState",
+                    "-p",
+                    "Job",
+                    RUN_UNIT,
+                ],
             )
             .await?;
-        (!state.is_empty()).then(|| unit_up(&state))
+        read_unit(&printed)
+    }
+
+    /// Whether [`RUN_UNIT`] is there (loaded, or with a job queued); `None`
+    /// when that cannot be told.
+    async fn run_unit_there(&self) -> Option<bool> {
+        self.run_unit().await.map(|unit| unit.there())
     }
 
     async fn facts(&self) -> Facts {
@@ -1282,27 +1455,29 @@ impl Upgrade {
 
     /// Refuses another run while one goes, or while that cannot be told.
     async fn idle_now(&self) -> Result<(), ApiError> {
-        match self.run_unit_up().await {
-            Some(false) => {}
-            Some(true) => {
-                return Err(ApiError::Conflict(format!(
-                    "an update or a backup started from the dashboard runs (its unit {RUN_UNIT} \
-                     is loaded)"
-                )));
-            }
-            None => {
-                return Err(ApiError::Unavailable(format!(
-                    "cannot tell whether an update or a backup from the dashboard runs: systemctl \
-                     did not say how {RUN_UNIT} is"
-                )));
-            }
+        let Some(unit) = self.run_unit().await else {
+            return Err(ApiError::Unavailable(format!(
+                "cannot tell whether an update or a backup from the dashboard runs: systemctl did \
+                 not say how {RUN_UNIT} is"
+            )));
+        };
+        if unit.there() {
+            let how = if unit.job {
+                format!("{}, with a job queued", unit.active)
+            } else {
+                unit.active
+            };
+            return Err(ApiError::Conflict(format!(
+                "an update or a backup started from the dashboard runs (its unit {RUN_UNIT} is \
+                 there: {how})"
+            )));
         }
         match self.lock() {
             Ok(false) => Ok(()),
             Ok(true) => Err(ApiError::Conflict(
                 "lanting update runs on the server".into(),
             )),
-            Err(e) => Err(ApiError::Conflict(format!(
+            Err(e) => Err(ApiError::Unavailable(format!(
                 "cannot tell whether lanting update runs: {e}"
             ))),
         }
@@ -1397,8 +1572,14 @@ impl Upgrade {
                         "an update or a backup started from the dashboard runs: {said}"
                     )));
                 }
-                launch.failed = Some(format!("systemd-run failed: {said}"));
-                Begun::No
+                if timed_out(&said) {
+                    // systemd may have queued it before the answer was
+                    // given up on.
+                    Begun::Unknown(format!("systemd-run failed: {said}"))
+                } else {
+                    launch.failed = Some(format!("systemd-run failed: {said}"));
+                    Begun::No
+                }
             }
             Ok(output) => Begun::Unknown(format!("systemd-run ended with {}", output.status)),
             Err(e) => Begun::Unknown(format!("systemd-run gave no answer: {e}")),
@@ -1407,14 +1588,17 @@ impl Upgrade {
             warn!(run = %run_id, error = %why, "not known whether a run from the dashboard started");
             // systemd may have started it all the same.
             let state_is_its = self.read_state().is_some_and(|s| of_run(&s, run_id));
-            if state_is_its || self.run_unit_up().await == Some(true) {
+            if state_is_its || self.run_unit_there().await == Some(true) {
                 launch.begun = Begun::Yes;
             }
         }
         if let Some(why) = &launch.failed {
             warn!(error = %why, "could not start a run from the dashboard");
-            // It did not start: this is its only audit event.
-            self.note_audited(&run_id.to_string(), false);
+            // It did not start: this is its only audit event, unless its
+            // state turns up after all (see `reconcile`).
+            self.note_audited(&run_id.to_string(), Noted::StartFailed);
+            // systemd queued nothing to read what it was to be given.
+            self.remove_env_file();
             let (action, details) = launch.start_failed(why);
             crate::audit::record_user_action(db, user, action, details).await;
             let why = why.clone();
@@ -1423,7 +1607,12 @@ impl Upgrade {
         }
         if launch.begun == Begun::Yes {
             info!(run = %run_id, op = ?launch.op, to = ?launch.to, "started from the dashboard");
-            let (action, details) = self.started_event(&launch);
+            let (action, details) = self.started_event(
+                launch.op,
+                &run_id.to_string(),
+                launch.from.as_deref(),
+                launch.to.as_deref(),
+            );
             crate::audit::record_user_action(db, user, action, details).await;
             launch.started_noted = true;
         }
@@ -1448,20 +1637,74 @@ impl Upgrade {
         }
         let path =
             path.ok_or_else(|| std::io::Error::other("the gateway has no data directory"))?;
-        write_whole(&path, &env_file_text(env))?;
+        write_whole(&path, &env_file_text(env), self.host.owner)?;
         Ok(Some(path))
     }
 
-    /// `update.started` or `backup.started`, for `launch`.
-    fn started_event(&self, launch: &Launch) -> (&'static str, Value) {
+    /// The run this gateway started last while it may still have to read
+    /// the file of what it is given: not failed, and its state not there.
+    fn launch_to_read(&self) -> Option<Uuid> {
+        let run = self
+            .launched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|launch| launch.failed.is_none())
+            .map(|launch| launch.run_id)?;
+        (!self.read_state().is_some_and(|s| of_run(&s, run))).then_some(run)
+    }
+
+    /// Remove the file of what a run is given once no run is still to read
+    /// it: the unit of the run this gateway started last is up (systemd
+    /// reads the file before it forks the run's process, and only then is
+    /// the unit activating or active), or the run has written its state,
+    /// did not begin, or ended before it wrote one, or there is none (a
+    /// gateway started again). A run being started meanwhile, which writes
+    /// the file, leaves it be.
+    async fn drop_env_file(&self) {
+        let waiting = self.launch_to_read();
+        let up = match waiting {
+            Some(_) => self.run_unit().await.is_some_and(|unit| unit.up()),
+            None => false,
+        };
+        let Ok(_one) = self.launching.try_lock() else {
+            return;
+        };
+        // Looked at again where no run starts: one started meanwhile is to
+        // read it still.
+        let now = self.launch_to_read();
+        if now.is_some() && (now != waiting || !up) {
+            return;
+        }
+        self.remove_env_file();
+    }
+
+    /// Remove the file of what a run is given, if it is there.
+    fn remove_env_file(&self) {
+        if let Some(path) = self.host.env_path()
+            && let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(path = %path.display(), error = %e, "could not remove what a run was given");
+        }
+    }
+
+    /// `update.started` or `backup.started`, for run `run_id` doing `op`,
+    /// from release `from` to `to`.
+    fn started_event(
+        &self,
+        op: Op,
+        run_id: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> (&'static str, Value) {
         let backup_dir = self
             .host
             .home
             .as_deref()
             .map(|h| h.to_string_lossy().into_owned());
         let keep = self.settings.backups_kept();
-        let run_id = launch.run_id.to_string();
-        match launch.op {
+        match op {
             Op::Backup => (
                 "backup.started",
                 json!({ "run_id": run_id, "backup_dir": backup_dir, "keep": keep }),
@@ -1469,28 +1712,21 @@ impl Upgrade {
             Op::Update | Op::Unknown => (
                 "update.started",
                 json!({
-                    "run_id": run_id, "from": launch.from, "to": launch.to,
+                    "run_id": run_id, "from": from, "to": to,
                     "backup_dir": backup_dir, "keep": keep,
                 }),
             ),
         }
     }
 
-    /// Put `launch` back as the run this gateway started, if that is still
-    /// it.
-    fn keep_launch(&self, launch: &Launch) {
-        let mut kept = self.launched.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(kept) = kept.as_mut().filter(|k| k.run_id == launch.run_id) {
-            *kept = launch.clone();
-        }
-    }
-
     /// The run this gateway started last, brought up to date given whether
-    /// its unit is up (`unit`): begun once its unit or its state is seen;
+    /// its unit is there (`unit`): begun once its unit or its state is seen;
     /// failed once its unit has been gone a moment with no state of it. What
-    /// cannot be told (`unit` is `None`) decides nothing.
+    /// cannot be told (`unit` is `None`) decides nothing. What is found is
+    /// put in the run kept while that is still the one looked at, and only
+    /// that: its `*.started` noted meanwhile stays noted.
     async fn launch_now(&self, unit: Option<bool>) -> Option<Launch> {
-        let mut launch = self
+        let launch = self
             .launched
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1501,11 +1737,11 @@ impl Upgrade {
         // Read after the unit was asked of: a run that wrote its state and
         // ended meanwhile is seen.
         let state_is_its = self.read_state().is_some_and(|s| of_run(&s, launch.run_id));
-        if state_is_its || unit == Some(true) {
-            launch.begun = Begun::Yes;
-        } else if unit == Some(false) && launch.at.elapsed() >= launch.settle() {
+        let begun = state_is_its || unit == Some(true);
+        let mut failed = None;
+        if !begun && unit == Some(false) && launch.at.elapsed() >= launch.settle() {
             let said = self.journal(&launch).await;
-            launch.failed = Some(match (&launch.begun, said) {
+            failed = Some(match (&launch.begun, said) {
                 (Begun::Unknown(why), Some(said)) => {
                     format!("{why}, and the run did not begin: {said}")
                 }
@@ -1518,13 +1754,22 @@ impl Upgrade {
                 }
             });
         }
-        self.keep_launch(&launch);
-        Some(launch)
+        let mut kept = self.launched.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = kept.as_mut()?;
+        if now.run_id == launch.run_id && now.failed.is_none() {
+            if begun {
+                now.begun = Begun::Yes;
+            } else if failed.is_some() && now.begun == launch.begun {
+                // Not if it was seen begun meanwhile: looked at again.
+                now.failed = failed;
+            }
+        }
+        Some(now.clone())
     }
 
     /// The latest run as it is now.
     async fn seen(&self) -> Seen {
-        let unit = self.run_unit_up().await;
+        let unit = self.run_unit_there().await;
         let launch = self.launch_now(unit).await;
         let state = self.read_state();
         match (launch, state) {
@@ -1621,6 +1866,7 @@ impl Upgrade {
 
     /// Run `lanting update --check --json` and keep what it says.
     async fn check_components(&self) {
+        let _pending = ComponentsPending(&self.components);
         let found = match self.host.cli() {
             Cli::At(cli) => {
                 let args = ["update", "--check", "--json"].map(String::from);
@@ -1702,24 +1948,41 @@ impl Upgrade {
         }
     }
 
-    /// Note `run_id` audited: whether it was not before. `persist` keeps it
-    /// in the file too, so a restarted gateway does not audit it again.
-    fn note_audited(&self, run_id: &str, persist: bool) -> bool {
+    /// Note `noted` of run `run_id`: whether nothing of it as far on was
+    /// noted before.
+    fn note_audited(&self, run_id: &str, noted: Noted) -> bool {
+        self.mark_audited(run_id, noted, |was| was.is_none_or(|was| was < noted))
+    }
+
+    /// Note `noted` of run `run_id` if what was noted of it before (`None`:
+    /// nothing) is as `may` says; whether it was. It is kept in the file
+    /// too, so a gateway started again does not record it again.
+    fn mark_audited(
+        &self,
+        run_id: &str,
+        noted: Noted,
+        may: impl Fn(Option<Noted>) -> bool,
+    ) -> bool {
         let mut audited = self.audited.lock().unwrap_or_else(PoisonError::into_inner);
         let path = self.host.audited_path();
         let runs =
             audited.get_or_insert_with(|| path.as_deref().map(read_audited).unwrap_or_default());
-        if runs.iter().any(|r| r == run_id) {
+        let at = runs.iter().position(|(run, _)| run == run_id);
+        if !may(at.map(|at| runs[at].1)) {
             return false;
         }
-        runs.push(run_id.to_string());
-        if runs.len() > AUDITED_KEPT {
-            let over = runs.len() - AUDITED_KEPT;
-            runs.drain(..over);
+        match at {
+            Some(at) => runs[at].1 = noted,
+            None => {
+                runs.push((run_id.to_string(), noted));
+                if runs.len() > AUDITED_KEPT {
+                    let over = runs.len() - AUDITED_KEPT;
+                    runs.drain(..over);
+                }
+            }
         }
-        if persist
-            && let Some(path) = path
-            && let Err(e) = write_audited(&path, runs)
+        if let Some(path) = path
+            && let Err(e) = write_audited(&path, runs, self.host.owner)
         {
             warn!(
                 path = %path.display(),
@@ -1736,19 +1999,25 @@ impl Upgrade {
         let _one = self.reconciling.lock().await;
         let seen = self.seen().await;
         self.note_begun(db, &seen).await;
+        self.drop_env_file().await;
         match seen {
             Seen::Nothing => false,
             Seen::Launch { launch, .. } => {
                 let Some(error) = &launch.failed else {
                     return true;
                 };
-                if self.note_audited(&launch.run_id.to_string(), true) {
+                // Not known to have begun: it did not, unless its state
+                // turns up after all.
+                let begun = launch.begun == Begun::Yes;
+                let noted = if begun {
+                    Noted::Ended
+                } else {
+                    Noted::StartFailed
+                };
+                if self.note_audited(&launch.run_id.to_string(), noted) {
                     let seconds = (chrono::Utc::now() - launch.started_at).num_seconds();
                     let (action, details) = match launch.op {
-                        // Not known to have started, and gone: it did not.
-                        _ if matches!(launch.begun, Begun::Unknown(_)) => {
-                            launch.start_failed(error)
-                        }
+                        _ if !begun => launch.start_failed(error),
                         Op::Backup => (
                             "backup.failed",
                             json!({
@@ -1773,10 +2042,31 @@ impl Upgrade {
             Seen::Run {
                 state, effective, ..
             } => {
+                // Taken for not started, it began all the same: its start is
+                // recorded now, once, and its end when it ends.
+                let late = self.mark_audited(&state.run_id, Noted::StartedLate, |was| {
+                    was == Some(Noted::StartFailed)
+                });
+                if late {
+                    info!(run = %state.run_id, "a run taken for not started began after all");
+                    let user = who(db, state.started_by.as_deref(), fallback).await;
+                    let (action, mut details) = self.started_event(
+                        state.op,
+                        &state.run_id,
+                        state.from.as_deref(),
+                        state.to.as_deref(),
+                    );
+                    let corrects = match state.op {
+                        Op::Backup => "backup.start_failed",
+                        Op::Update | Op::Unknown => "update.start_failed",
+                    };
+                    details["corrects"] = json!(corrects);
+                    crate::audit::record_user_action(db, user, action, details).await;
+                }
                 if effective == Effective::Running {
                     return true;
                 }
-                if self.note_audited(&state.run_id, true) {
+                if self.note_audited(&state.run_id, Noted::Ended) {
                     let user = who(db, state.started_by.as_deref(), fallback).await;
                     for (action, details) in finished_events(&state, effective) {
                         crate::audit::record_user_action(db, user, action, details).await;
@@ -1791,27 +2081,36 @@ impl Upgrade {
     /// started once it is known to have begun, when that was not known as it
     /// started; and let go of that run once its state is there, `seen`.
     async fn note_begun(&self, db: &SqlitePool, seen: &Seen) {
-        let Some(mut launch) = self
-            .launched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-        else {
-            return;
+        // Read, noted and put back at once: whoever looks meanwhile sees it
+        // noted, and nothing puts back that it is not.
+        let begun = {
+            let mut kept = self.launched.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.as_mut()
+                .filter(|launch| launch.begun == Begun::Yes && !launch.started_noted)
+                .map(|launch| {
+                    launch.started_noted = true;
+                    launch.clone()
+                })
         };
-        if launch.begun == Begun::Yes && !launch.started_noted {
-            launch.started_noted = true;
-            self.keep_launch(&launch);
+        if let Some(launch) = begun {
             info!(run = %launch.run_id, "a run from the dashboard started after all");
-            let (action, details) = self.started_event(&launch);
+            let (action, details) = self.started_event(
+                launch.op,
+                &launch.run_id.to_string(),
+                launch.from.as_deref(),
+                launch.to.as_deref(),
+            );
             crate::audit::record_user_action(db, launch.started_by, action, details).await;
         }
-        let state_is_its = matches!(seen, Seen::Run { state, .. } if of_run(state, launch.run_id));
-        if state_is_its && launch.started_noted {
-            let mut kept = self.launched.lock().unwrap_or_else(PoisonError::into_inner);
-            if kept.as_ref().is_some_and(|k| k.run_id == launch.run_id) {
-                *kept = None;
-            }
+        // Its state there, the run is followed by it: a run taken for not
+        // started is then recorded from its state.
+        let mut kept = self.launched.lock().unwrap_or_else(PoisonError::into_inner);
+        let done = kept.as_ref().is_some_and(|launch| {
+            (launch.started_noted || launch.failed.is_some())
+                && matches!(seen, Seen::Run { state, .. } if of_run(state, launch.run_id))
+        });
+        if done {
+            *kept = None;
         }
     }
 
@@ -2139,6 +2438,7 @@ pub(crate) mod tests {
                 "--description=Lanting update to v0.4.2, from the dashboard",
                 "--service-type=exec",
                 "--collect",
+                "--no-block",
                 "--quiet",
                 "--no-ask-password",
                 "-p",
@@ -2161,6 +2461,7 @@ pub(crate) mod tests {
                 "--unit=lanting-update",
                 "--description=Lanting backup, from the dashboard",
                 "--collect",
+                "--no-block",
                 "--quiet",
                 "--no-ask-password",
                 "-p",
@@ -2215,6 +2516,7 @@ pub(crate) mod tests {
         assert_eq!(
             args[at - 4..at],
             [
+                "-p",
                 "TimeoutStopSec=60",
                 "-p",
                 "EnvironmentFile=/var/lib/lanting/update/env"
@@ -2266,12 +2568,53 @@ pub(crate) mod tests {
         assert_eq!(upgrade.env_file(&[]).unwrap(), None);
         assert!(!path.exists());
         assert_eq!(upgrade.env_file(&[]).unwrap(), None);
+
+        // A directory there already is made root's alone.
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(upgrade.env_file(&env).unwrap().is_some());
+        assert_eq!(
+            std::fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
+            0o700
+        );
+        // Nor is the file written through a link in its place, nor in a
+        // directory of someone else's.
+        let linked = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let other = on_host(linked.path(), Arc::new(server("inactive")));
+        std::os::unix::fs::symlink(
+            elsewhere.path(),
+            linked
+                .path()
+                .join("data")
+                .join(lanting_core::upgrade::STATE_DIR),
+        )
+        .unwrap();
+        assert!(other.env_file(&env).is_err());
+        assert!(
+            std::fs::read_dir(elsewhere.path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        let foreign = Upgrade::new(
+            Arc::new(Settings::from_config(&GatewayConfig::default())),
+            Host {
+                owner: uid_of(dir.path()) + 1,
+                ..upgrade.host.clone()
+            },
+            Arc::new(server("inactive")),
+        );
+        assert!(foreign.env_file(&env).is_err());
     }
 
     #[test]
     fn what_a_run_printed_is_shown_as_plain_text() {
         assert_eq!(
-            tail(b"ok \x1b[1;31mred\x1b[0m\r\nline\xe2\x80\xae two\x07\tend\n\n"),
+            tail(b"ok \x1b[1;31mred\x1b[0m\r\nline\xe2\x80\xae\xd8\x9c two\x07\tend\n\n"),
             "ok red\nline two end"
         );
         let long = "x".repeat(3000);
@@ -2384,13 +2727,27 @@ pub(crate) mod tests {
     }
 
     /// What `program` answers on such a server, where `lanting-update` is
-    /// `unit` (`None`: systemctl cannot say).
+    /// `unit` (`None`: systemctl cannot say): `inactive` is a unit not
+    /// there, another word one loaded in that state, and what holds `=` is
+    /// what `systemctl show` prints.
     fn on_server(program: &str, args: &str, unit: Option<&str>) -> (i32, String, String) {
         match (program, args) {
             ("systemctl", "show -p MainPID --value lanting") => (0, "4242\n".into(), String::new()),
             ("systemctl", "--version") => (0, "systemd 255 (255.4)\n".into(), String::new()),
-            ("systemctl", "show -p ActiveState --value lanting-update") => match unit {
-                Some(unit) => (0, format!("{unit}\n"), String::new()),
+            ("systemctl", "show -p LoadState -p ActiveState -p Job lanting-update") => match unit {
+                Some(printed) if printed.contains('=') => {
+                    (0, format!("{printed}\n"), String::new())
+                }
+                Some("inactive") => (
+                    0,
+                    "LoadState=not-found\nActiveState=inactive\n".into(),
+                    String::new(),
+                ),
+                Some(state) => (
+                    0,
+                    format!("LoadState=loaded\nActiveState={state}\n"),
+                    String::new(),
+                ),
                 None => (1, String::new(), "Failed to connect to bus".into()),
             },
             ("systemd-run", _) => (0, String::new(), String::new()),
@@ -2469,7 +2826,7 @@ pub(crate) mod tests {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_none_or(|runs| !runs.contains(&run_id)),
+                .is_none_or(|runs| !runs.iter().any(|(run, _)| *run == run_id)),
             "its end is still to be audited"
         );
 
@@ -2679,6 +3036,280 @@ pub(crate) mod tests {
         assert_eq!(
             refused.into_response().status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn the_run_s_unit_is_read_as_systemctl_shows_it() {
+        let there = |printed: &str| read_unit(printed).map(|unit| unit.there());
+        assert_eq!(
+            there("LoadState=not-found\nActiveState=inactive"),
+            Some(false)
+        );
+        assert_eq!(
+            there("ActiveState=inactive\nLoadState=not-found\nJob="),
+            Some(false)
+        );
+        assert_eq!(
+            there("LoadState=loaded\nActiveState=inactive"),
+            Some(true),
+            "not unloaded yet"
+        );
+        assert_eq!(
+            there("Job=812\nLoadState=not-found\nActiveState=inactive"),
+            Some(true),
+            "its start queued"
+        );
+        assert_eq!(there("LoadState=not-found\nJob=0"), Some(false));
+        assert_eq!(there("LoadState=masked\nActiveState=inactive"), Some(false));
+        assert_eq!(there(""), None);
+        assert_eq!(there("ActiveState=active"), None, "no LoadState");
+
+        assert!(timed_out(
+            "Failed to start transient service unit: Connection timed out"
+        ));
+        assert!(timed_out(
+            "Failed to start transient service unit: ETIMEDOUT"
+        ));
+        assert!(timed_out(
+            "Activation of org.freedesktop.systemd1 timed out"
+        ));
+        assert!(!timed_out(
+            "Failed to start transient service unit: Cannot set property TimeoutStopSec, or \
+             unknown property."
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_unit_there_is_not_taken_for_a_failed_start() {
+        let (app, bootstrap) = crate::auth::tests::state_with(false).await;
+        let db = app.db.clone();
+        let root = tempfile::tempdir().unwrap();
+        let unit: Unit = Arc::new(Mutex::new(Some("inactive")));
+        let upgrade = Arc::new(on_host(
+            root.path(),
+            Arc::new(changing(Arc::clone(&unit), false, 0, "")),
+        ));
+        let view = upgrade
+            .start(Job::Backup, bootstrap, &db, bootstrap)
+            .await
+            .expect("started");
+        let run_id = view["run_id"].as_str().unwrap().to_string();
+        // What the run is given stays until it has read it.
+        let env = upgrade.host.env_path().unwrap();
+        std::fs::create_dir_all(env.parent().unwrap()).unwrap();
+        std::fs::write(&env, "HTTPS_PROXY=\"http://proxy.example:3128\"\n").unwrap();
+        for there in [
+            "LoadState=loaded\nActiveState=inactive\nJob=812",
+            "LoadState=loaded\nActiveState=inactive",
+            "LoadState=not-found\nActiveState=inactive\nJob=812",
+            "activating",
+        ] {
+            let up = there == "activating";
+            *unit.lock().unwrap() = Some(there);
+            launched_ago(&upgrade, 60);
+            assert!(upgrade.reconcile(&db, bootstrap).await, "{there}");
+            assert_eq!(
+                upgrade.run().await.unwrap()["effective"],
+                "running",
+                "{there}"
+            );
+            let refused = upgrade
+                .start(Job::Backup, bootstrap, &db, bootstrap)
+                .await
+                .expect_err("one at a time");
+            assert_eq!(
+                refused.into_response().status(),
+                axum::http::StatusCode::CONFLICT,
+                "{there}"
+            );
+            // Read by systemd only as it starts the run's process.
+            assert_eq!(env.exists(), !up, "{there}");
+        }
+        assert!(audited_for(&db, "backup.failed", &run_id).await.is_empty());
+
+        // Gone, with no state of it: it ended before it wrote one.
+        std::fs::write(&env, "HTTPS_PROXY=\"http://proxy.example:3128\"\n").unwrap();
+        *unit.lock().unwrap() = Some("inactive");
+        assert!(!upgrade.reconcile(&db, bootstrap).await);
+        assert_eq!(audited_for(&db, "backup.started", &run_id).await.len(), 1);
+        assert_eq!(audited_for(&db, "backup.failed", &run_id).await.len(), 1);
+        assert!(!env.exists(), "removed once nothing is to read it");
+    }
+
+    #[tokio::test]
+    async fn a_start_systemd_run_timed_out_on_is_not_known() {
+        let (app, bootstrap) = crate::auth::tests::state_with(false).await;
+        let db = app.db.clone();
+        let root = tempfile::tempdir().unwrap();
+        let unit: Unit = Arc::new(Mutex::new(Some("inactive")));
+        let script = changing(
+            Arc::clone(&unit),
+            false,
+            1,
+            "Failed to start transient service unit: Connection timed out",
+        );
+        let upgrade = Arc::new(on_host(root.path(), Arc::new(script)));
+        let view = upgrade
+            .start(update_to("v999.0.0"), bootstrap, &db, bootstrap)
+            .await
+            .expect("not taken for refused");
+        let run_id = view["run_id"].as_str().unwrap().to_string();
+        assert_eq!(view["effective"], "running");
+        assert!(
+            view["start_unknown"]
+                .as_str()
+                .unwrap()
+                .contains("Connection timed out"),
+            "{view}"
+        );
+        assert!(
+            audited_for(&db, "update.start_failed", &run_id)
+                .await
+                .is_empty()
+        );
+        assert!(audited_for(&db, "update.started", &run_id).await.is_empty());
+        assert!(upgrade.reconcile(&db, bootstrap).await, "looked for still");
+
+        // systemd had queued it.
+        *unit.lock().unwrap() = Some("LoadState=loaded\nActiveState=inactive\nJob=97");
+        assert!(upgrade.reconcile(&db, bootstrap).await);
+        assert_eq!(audited_for(&db, "update.started", &run_id).await.len(), 1);
+        assert_eq!(upgrade.run().await.unwrap().get("start_unknown"), None);
+        assert!(
+            audited_for(&db, "update.start_failed", &run_id)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_taken_for_not_started_that_began_is_audited_whole() {
+        let (app, bootstrap) = crate::auth::tests::state_with(false).await;
+        let db = app.db.clone();
+        let refusing = |root: &Path| {
+            let unit: Unit = Arc::new(Mutex::new(Some("inactive")));
+            let script = changing(
+                Arc::clone(&unit),
+                false,
+                1,
+                "Failed to start transient service unit: Transport endpoint is not connected",
+            );
+            (Arc::new(on_host(root, Arc::new(script))), unit)
+        };
+        let begun = |run_id: &str| {
+            let mut state = State::new(run_id, Op::Update, Some(&bootstrap.to_string()), &at(5), 1);
+            state.from = Some(CURRENT.into());
+            state.to = Some("v999.0.0".into());
+            state.updated_at = at(0);
+            state
+        };
+
+        // Seen by the gateway that started it.
+        let root = tempfile::tempdir().unwrap();
+        let (upgrade, unit) = refusing(root.path());
+        let refused = upgrade
+            .start(update_to("v999.0.0"), bootstrap, &db, bootstrap)
+            .await
+            .expect_err("taken for not started");
+        assert_eq!(
+            refused.into_response().status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let run_id = upgrade.run().await.unwrap()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            audited_for(&db, "update.start_failed", &run_id).await.len(),
+            1
+        );
+        let mut state = begun(&run_id);
+        write_state(&upgrade, &state);
+        *unit.lock().unwrap() = Some("active");
+        assert!(upgrade.reconcile(&db, bootstrap).await, "it runs");
+        assert!(upgrade.reconcile(&db, bootstrap).await);
+        let started = audited_for(&db, "update.started", &run_id).await;
+        assert_eq!(started.len(), 1, "{started:?}");
+        assert_eq!(started[0]["corrects"], "update.start_failed");
+        assert_eq!(started[0]["to"], "v999.0.0");
+        assert!(
+            upgrade.launched.lock().unwrap().is_none(),
+            "followed by its state"
+        );
+        assert_eq!(upgrade.run().await.unwrap()["effective"], "running");
+        state.finish(Outcome::Succeeded, &at(0), None);
+        write_state(&upgrade, &state);
+        *unit.lock().unwrap() = Some("inactive");
+        assert!(!upgrade.reconcile(&db, bootstrap).await);
+        assert!(!upgrade.reconcile(&db, bootstrap).await);
+        let restarted = on_host(root.path(), Arc::new(server("inactive")));
+        assert!(!restarted.reconcile(&db, bootstrap).await);
+        assert_eq!(audited_for(&db, "update.started", &run_id).await.len(), 1);
+        let finished = audited_for(&db, "update.finished", &run_id).await;
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        assert_eq!(finished[0]["outcome"], "succeeded");
+        assert_eq!(
+            audited_for(&db, "update.start_failed", &run_id).await.len(),
+            1
+        );
+
+        // Seen only by the gateway the update started again.
+        let root = tempfile::tempdir().unwrap();
+        let (upgrade, _) = refusing(root.path());
+        upgrade
+            .start(update_to("v999.0.0"), bootstrap, &db, bootstrap)
+            .await
+            .expect_err("taken for not started");
+        let run_id = upgrade.run().await.unwrap()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut state = begun(&run_id);
+        state.finish(Outcome::Succeeded, &at(0), None);
+        write_state(&upgrade, &state);
+        let restarted = on_host(root.path(), Arc::new(server("inactive")));
+        assert!(!restarted.reconcile(&db, bootstrap).await);
+        assert!(!restarted.reconcile(&db, bootstrap).await);
+        let started = audited_for(&db, "update.started", &run_id).await;
+        assert_eq!(started.len(), 1, "{started:?}");
+        assert_eq!(started[0]["corrects"], "update.start_failed");
+        let finished = audited_for(&db, "update.finished", &run_id).await;
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        assert_eq!(finished[0]["outcome"], "succeeded");
+    }
+
+    #[tokio::test]
+    async fn a_check_of_the_components_that_stops_half_way_is_not_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let script = Arc::new(Script::answering(|program, _| {
+            if program == "lanting" {
+                panic!("the check stops half way");
+            }
+            (1, String::new(), String::new())
+        }));
+        let upgrade = Arc::new(on_host(root.path(), script));
+        upgrade.checks.note(Ok(crate::update_check::Latest {
+            tag: "v0.4.2".into(),
+            notes: String::new(),
+            url: None,
+            published_at: None,
+        }));
+        upgrade.check(&reqwest::Client::new()).await;
+        for _ in 0..200 {
+            if !upgrade.components().pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let components = upgrade.components();
+        assert!(!components.pending);
+        assert!(
+            components
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("stopped before it ended")),
+            "{components:?}"
         );
     }
 
