@@ -91,7 +91,7 @@ async fn overview(state: &AppState, cached: bool) -> Value {
             "components_error": components.error,
         },
         "dashboard": {
-            "enabled": upgrade.settings.from_dashboard(),
+            "enabled": upgrade.settings.dashboard_may_start(),
             "available": available.is_ok(),
             "reason": available.as_ref().err(),
             "reason_text": available.as_ref().err().map(|r| r.says()),
@@ -145,7 +145,7 @@ pub async fn start(
         )));
     }
     let upgrade = &state.upgrade;
-    if !upgrade.settings.from_dashboard() {
+    if !upgrade.settings.dashboard_may_start() {
         return Err(ApiError::Forbidden(
             crate::upgrade::Reason::Disabled.says().into(),
         ));

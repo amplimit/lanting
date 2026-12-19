@@ -102,7 +102,7 @@ impl Settings {
     }
 
     #[must_use]
-    pub fn from_dashboard(&self) -> bool {
+    pub fn dashboard_may_start(&self) -> bool {
         self.from_dashboard.load(Ordering::Relaxed)
     }
 
@@ -1013,7 +1013,7 @@ impl Upgrade {
     }
 
     async fn facts(&self) -> Facts {
-        let enabled = self.settings.from_dashboard();
+        let enabled = self.settings.dashboard_may_start();
         let root = self.host.root;
         // Nothing is asked of systemd when it would not matter.
         let (unit_pid, systemd) = if enabled && root {
@@ -1549,7 +1549,7 @@ pub(crate) mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::process::ExitStatusExt as _;
 
     /// What each program answers: `(exit code, stdout, stderr)` by the

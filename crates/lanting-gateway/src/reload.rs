@@ -694,7 +694,7 @@ mod tests {
     fn updating_from_the_dashboard_applies_in_place() {
         let old = GatewayConfig::default();
         let handles = ReloadHandles::from_config(&old);
-        assert!(handles.upgrade.from_dashboard());
+        assert!(handles.upgrade.dashboard_may_start());
         assert_eq!(handles.upgrade.backups_kept(), 5);
         let new = GatewayConfig::from_toml(
             "update_from_dashboard = false\nbackups_kept = 3\nupdate_check = false\n",
@@ -707,7 +707,7 @@ mod tests {
         assert_eq!(plan.hot_paths, ["backups_kept", "update_from_dashboard"]);
         assert_eq!(plan.restart_paths, ["update_check"], "the daily look");
         handles.apply_hot(&new, &plan.hot_paths);
-        assert!(!handles.upgrade.from_dashboard());
+        assert!(!handles.upgrade.dashboard_may_start());
         assert_eq!(handles.upgrade.backups_kept(), 3);
         assert!(handles.upgrade.auto_check, "as the gateway started");
     }
