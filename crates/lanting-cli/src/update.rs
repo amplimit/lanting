@@ -279,31 +279,50 @@ fn unpack(archive: &[u8], to: &Path, required: &[&str]) -> anyhow::Result<Vec<St
     Ok(names)
 }
 
-/// `dir`'s mark that an update runs there, removed when it ends.
+/// The lock an update holds on `dir`: `flock` on its `.lanting-update.lock`,
+/// so it goes with the process however that ends (killed, or the machine
+/// stopped), and no file left behind stops the next update. The file holds
+/// the pid of the update that took it, for the one turned away to name.
+/// It stays when the lock goes: removed, an update that opened it just
+/// before could lock it while another locks a new file in its place.
 #[derive(Debug)]
-struct Updating(PathBuf);
+struct Updating {
+    /// Held, not read: closing it lets the lock go.
+    _file: std::fs::File,
+}
 
 impl Updating {
     fn take(dir: &Path) -> anyhow::Result<Self> {
-        let path = dir.join(".lanting-update.lock");
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => Ok(Self(path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!(
-                "another lanting update runs ({} is there; remove it if none does)",
-                path.display()
-            ),
-            Err(e) => Err(e).with_context(|| format!("writing {}", path.display())),
-        }
-    }
-}
+        use std::io::{Seek as _, Write as _};
+        use std::os::unix::fs::OpenOptionsExt as _;
 
-impl Drop for Updating {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let path = dir.join(".lanting-update.lock");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let mut pid = String::new();
+                let _ = file.read_to_string(&mut pid);
+                match pid.trim() {
+                    "" => bail!("another lanting update runs (it holds {})", path.display()),
+                    pid => bail!("another lanting update runs (pid {pid})"),
+                }
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("locking {}", path.display()));
+            }
+        }
+        file.set_len(0)?;
+        file.rewind()?;
+        writeln!(file, "{}", std::process::id())?;
+        Ok(Self { _file: file })
     }
 }
 
@@ -615,14 +634,43 @@ fn install_dir() -> anyhow::Result<PathBuf> {
 }
 
 /// One line of the report: a component, the version it was, the release
-/// looked at, and what was done.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// looked at, and what was done. Written out by `--check --json` as an
+/// object with `component`, `installed` and `latest` (null for `-`),
+/// `result` and `failed`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct Row {
+    #[serde(rename = "component")]
     name: String,
+    #[serde(rename = "installed", serialize_with = "dash_as_null")]
     from: String,
+    #[serde(rename = "latest", serialize_with = "dash_as_null")]
     to: String,
     result: String,
     failed: bool,
+}
+
+/// `-`, which the table shows for nothing, as null.
+fn dash_as_null<S: serde::Serializer>(value: &str, to: S) -> Result<S::Ok, S::Error> {
+    match value {
+        "-" => to.serialize_none(),
+        value => to.serialize_str(value),
+    }
+}
+
+/// What `lanting update --check --json` prints: the gateway's version, the
+/// release looked at as its tag (`v0.4.2`) and whether that is newer, then
+/// every row of the table, which starts with the gateway's.
+fn checked_json(rows: &[Row]) -> anyhow::Result<String> {
+    let gateway = rows.first().context("no gateway row")?;
+    Ok(serde_json::json!({
+        "gateway": {
+            "installed": gateway.from,
+            "latest": gateway.to,
+            "newer": release::newer(&gateway.to, &gateway.from),
+        },
+        "components": rows,
+    })
+    .to_string())
 }
 
 impl Row {
@@ -650,17 +698,20 @@ struct Gateway {
 
 /// `lanting update`: install release `version` of the gateway (the latest
 /// when `None`), then, unless `only_gateway`, the latest release of each
-/// channel adapter; with `check` only say which are out. With `backup`,
-/// the installation is backed up first: the new gateway migrates its
-/// databases, which the old binaries put back may not open. A release
-/// older than the gateway's needs `downgrade`.
+/// channel adapter; with `check` only say which are out, with `json` as
+/// [`checked_json`] alone. With `backup`, the installation is backed up
+/// first: the new gateway migrates its databases, which the old binaries
+/// put back may not open. A release older than the gateway's needs
+/// `downgrade`.
 pub async fn run(
     version: Option<String>,
     check: bool,
+    json: bool,
     backup: bool,
     downgrade: bool,
     only_gateway: bool,
 ) -> anyhow::Result<()> {
+    let json = check && json;
     let http = client()?;
     // The adapters' list is read first: a bad one stops the update before
     // the gateway's.
@@ -676,9 +727,13 @@ pub async fn run(
             check,
         )?)
     };
-    let gateway = gateway(&http, version, check, backup, downgrade).await;
+    let gateway = gateway(&http, version, check, json, backup, downgrade).await;
     let Some(gathered) = gathered else {
-        return gateway.map(|_| ());
+        let gateway = gateway?;
+        if json {
+            println!("{}", checked_json(&[gateway.row])?);
+        }
+        return Ok(());
     };
     let gateway = gateway.inspect_err(|_| {
         eprintln!("The channel adapters were not updated, as the gateway was not.");
@@ -705,6 +760,10 @@ pub async fn run(
         )
         .await,
     );
+    if json {
+        println!("{}", checked_json(&rows)?);
+        return Ok(());
+    }
     let head = if check {
         ["component", "installed", "latest", "result"]
     } else {
@@ -723,11 +782,12 @@ pub async fn run(
     Ok(())
 }
 
-/// The gateway's step of [`run`].
+/// The gateway's step of [`run`]; with `quiet`, `check` says nothing.
 async fn gateway(
     http: &reqwest::Client,
     version: Option<String>,
     check: bool,
+    quiet: bool,
     backup: bool,
     downgrade: bool,
 ) -> anyhow::Result<Gateway> {
@@ -785,16 +845,26 @@ async fn gateway(
         updating: None,
     };
     if check {
-        return Ok(if release::newer(&tag, &current) {
-            println!("{tag} is out (this is {current}): `lanting update` installs it.");
-            stays("newer release out", tag.trim_start_matches('v'))
+        let (said, step) = if release::newer(&tag, &current) {
+            (
+                format!("{tag} is out (this is {current}): `lanting update` installs it."),
+                stays("newer release out", tag.trim_start_matches('v')),
+            )
         } else if asked {
-            println!("{tag} is not newer than {current}.");
-            stays("current", &current)
+            (
+                format!("{tag} is not newer than {current}."),
+                stays("current", &current),
+            )
         } else {
-            println!("Lanting {current} is the latest release.");
-            stays("current", &current)
-        });
+            (
+                format!("Lanting {current} is the latest release."),
+                stays("current", &current),
+            )
+        };
+        if !quiet {
+            println!("{said}");
+        }
+        return Ok(step);
     }
     if !asked && !release::newer(&tag, &current) {
         println!("Lanting {current} is the latest release.");
@@ -806,6 +876,12 @@ async fn gateway(
              migrated (--allow-downgrade to try, with a backup to restore)"
         );
     }
+    // Read before anything is downloaded: the gateway refuses it too.
+    let keep = if backup {
+        crate::backup::kept(&cfg)?
+    } else {
+        0
+    };
     if pid.is_none() {
         let other = gateway_process()
             .map(|pid| format!("pid {pid}"))
@@ -857,10 +933,23 @@ async fn gateway(
                 "lanting-backup-before-{tag}-{}.tar.gz",
                 chrono::Utc::now().format("%Y%m%d-%H%M%S")
             ));
-        crate::backup::backup(&install, &output)
+        let manifest = crate::backup::backup(&install, &output)
             .await
             .context("backing up first (--no-backup skips it)")?;
+        for note in &manifest.incomplete {
+            println!("not in the backup: {note}");
+        }
         println!("Backed up to {}.", output.display());
+        let kind = lanting_core::backup::Kind::BeforeUpdate;
+        if let Err(e) = crate::backup::write_note(&output, &manifest, kind, Some(&tag)) {
+            eprintln!("warning: {e:#}");
+        }
+        // Only once this one is whole: the older ones are what is left
+        // otherwise.
+        let backups = output.parent().unwrap_or_else(|| Path::new("."));
+        for old in crate::backup::prune(backups, keep, &output) {
+            println!("Removed the older backup {}.", old.display());
+        }
     }
     let swapped = swap(&dir, stage.path(), &names, false)?;
     println!(
@@ -2320,9 +2409,27 @@ mod tests {
     fn one_update_runs_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
         let first = Updating::take(dir.path()).unwrap();
-        assert!(Updating::take(dir.path()).is_err());
+        let err = Updating::take(dir.path()).expect_err("held");
+        let pid = std::process::id();
+        assert!(err.to_string().contains(&format!("pid {pid}")), "{err}");
         drop(first);
-        assert!(Updating::take(dir.path()).is_ok());
+        let again = Updating::take(dir.path()).expect("let go when dropped");
+        drop(again);
+        // The lock goes with whoever held it: a file left behind, as one
+        // killed mid-update leaves it, stops no update.
+        let path = dir.path().join(".lanting-update.lock");
+        assert!(path.is_file());
+        std::fs::write(&path, "4242\n").unwrap();
+        let held = Updating::take(dir.path()).expect("a stale file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{pid}\n"));
+        // Nor does another open file description take it while it is held.
+        let other = std::fs::File::open(&path).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        other.try_lock().expect("free once dropped");
     }
 
     #[test]
@@ -2922,6 +3029,53 @@ mod tests {
         for bad in ["", "amplimit", "a/b/c", "../x", "a/..", "a/b?c"] {
             assert_eq!(repo_name(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_check_is_written_as_json() {
+        let mut failed = Row::new("lanting-channel-lark", "0.2.9", "-", "failed: x");
+        failed.failed = true;
+        let rows = [
+            Row::new("gateway", "0.4.1", "v0.4.2", "newer release out"),
+            failed,
+            Row::new("lanting-pack-browser", "-", "-", "not updated"),
+        ];
+        let json: serde_json::Value = serde_json::from_str(&checked_json(&rows).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "gateway": {"installed": "0.4.1", "latest": "v0.4.2", "newer": true},
+                "components": [
+                    {
+                        "component": "gateway",
+                        "installed": "0.4.1",
+                        "latest": "v0.4.2",
+                        "result": "newer release out",
+                        "failed": false,
+                    },
+                    {
+                        "component": "lanting-channel-lark",
+                        "installed": "0.2.9",
+                        "latest": null,
+                        "result": "failed: x",
+                        "failed": true,
+                    },
+                    {
+                        "component": "lanting-pack-browser",
+                        "installed": null,
+                        "latest": null,
+                        "result": "not updated",
+                        "failed": false,
+                    },
+                ],
+            })
+        );
+        let current = [Row::new("gateway", "0.4.2", "v0.4.2", "current")];
+        let json: serde_json::Value =
+            serde_json::from_str(&checked_json(&current).unwrap()).unwrap();
+        assert_eq!(json["gateway"]["newer"], false);
+        assert_eq!(json["components"].as_array().unwrap().len(), 1);
+        assert!(checked_json(&[]).is_err());
     }
 
     #[test]

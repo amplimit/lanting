@@ -21,6 +21,10 @@ pub struct GatewayConfig {
     /// Whether the gateway looks once a day for a newer release, to show in
     /// the dashboard (issue #236). On by default.
     pub update_check: bool,
+    /// How many backups `lanting update` keeps where it writes them, those
+    /// `lanting backup` wrote there counted with them (issue #501); 0 keeps
+    /// them all.
+    pub backups_kept: u32,
     /// Path to the gateway's `SQLite` database file. Per locked scope, no
     /// other datastore is supported. Created on first run with WAL + foreign
     /// keys.
@@ -1297,6 +1301,7 @@ impl Default for GatewayConfig {
             dashboard_listen: "127.0.0.1:3000".into(),
             metrics_listen: String::new(),
             update_check: true,
+            backups_kept: lanting_core::backup::KEPT,
             db_path: default_data_dir().join("lanting.db"),
             agent_socket_path: default_data_dir().join("agent.sock"),
             workspace_root: default_data_dir().join("agents"),
@@ -1439,6 +1444,7 @@ impl GatewayConfig {
                 .map_err(anyhow::Error::msg)?;
         }
         parsed.validate_search()?;
+        lanting_core::backup::check_kept(parsed.backups_kept).map_err(anyhow::Error::msg)?;
         if !matches!(
             parsed.network.default_egress.as_str(),
             "off" | "allowlist" | "all"
@@ -1743,6 +1749,16 @@ mod tests {
         assert!(parsed.bindings.is_empty());
         assert_eq!(parsed.trust_header.header, "X-User-ID");
         assert_eq!(parsed.trust_header.match_user_id, None);
+    }
+
+    #[test]
+    fn backups_kept_is_at_most_a_hundred() {
+        assert_eq!(GatewayConfig::from_toml("").unwrap().backups_kept, 5);
+        let cfg = GatewayConfig::from_toml("backups_kept = 0").unwrap();
+        assert_eq!(cfg.backups_kept, 0);
+        let err = GatewayConfig::from_toml("backups_kept = 101").unwrap_err();
+        assert!(err.to_string().contains("backups_kept"), "{err}");
+        assert!(GatewayConfig::from_toml("backups_kept = -1").is_err());
     }
 
     #[test]

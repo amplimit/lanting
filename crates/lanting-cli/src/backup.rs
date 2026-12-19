@@ -522,6 +522,112 @@ pub async fn backup(install: &Install, output: &Path) -> anyhow::Result<Manifest
     Ok(manifest)
 }
 
+/// How many backups `lanting update` keeps where it writes them, as `cfg`
+/// sets it.
+pub fn kept(cfg: &CliConfig) -> anyhow::Result<u32> {
+    let kept = cfg.backups_kept.unwrap_or(lanting_core::backup::KEPT);
+    lanting_core::backup::check_kept(kept).map_err(anyhow::Error::msg)?;
+    Ok(kept)
+}
+
+/// Write the note of backup `archive`, which `manifest` describes, beside
+/// it ([`lanting_core::backup::note_path`]): only this user reads it, and it
+/// is whole or not there, as the dashboard reads it while a backup may be
+/// written.
+pub fn write_note(
+    archive: &Path,
+    manifest: &Manifest,
+    kind: lanting_core::backup::Kind,
+    for_release: Option<&str>,
+) -> anyhow::Result<()> {
+    let note = lanting_core::backup::Note {
+        format: lanting_core::backup::NOTE_FORMAT,
+        lanting_version: manifest.lanting_version.clone(),
+        created_at: manifest.created_at.clone(),
+        agents: manifest.agents.len(),
+        incomplete: manifest.incomplete.clone(),
+        kind,
+        for_release: for_release.map(str::to_string),
+    };
+    let path = lanting_core::backup::note_path(archive);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // A temporary file is made 0600.
+    let mut file = tempfile::Builder::new()
+        .prefix(".lanting-backup-note-")
+        .tempfile_in(dir)
+        .with_context(|| format!("writing {}", path.display()))?;
+    serde_json::to_writer_pretty(&mut file, &note)?;
+    file.as_file().sync_all()?;
+    file.persist(&path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Remove the backups in `dir` beyond the newest `keep`, each with its note;
+/// `just_made` is kept whatever its time. Backups are the regular files
+/// named as [`lanting_core::backup::stamp_of`] reads, newest by the time in
+/// their name: a link, a directory or a file named otherwise is not
+/// touched. 0 removes none. A backup that cannot be removed is warned of
+/// and stays. What was removed.
+pub fn prune(dir: &Path, keep: u32, just_made: &Path) -> Vec<PathBuf> {
+    if keep == 0 {
+        return Vec::new();
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            eprintln!(
+                "warning: older backups in {} not removed: {e}",
+                dir.display()
+            );
+            return Vec::new();
+        }
+    };
+    let made = |name: &str| just_made.file_name() == Some(std::ffi::OsStr::new(name));
+    let mut found: Vec<(String, String)> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let stamp = lanting_core::backup::stamp_of(&name)?.to_string();
+            Some((stamp, name))
+        })
+        .collect();
+    // Newest first.
+    found.sort();
+    found.reverse();
+    let mut left = keep as usize;
+    if found.iter().any(|(_, name)| made(name)) {
+        left -= 1;
+    }
+    let mut removed = Vec::new();
+    for (_, name) in found {
+        if made(&name) {
+            continue;
+        }
+        if left > 0 {
+            left -= 1;
+            continue;
+        }
+        let path = dir.join(&name);
+        if let Err(e) = fs::remove_file(&path) {
+            eprintln!("warning: {} not removed: {e}", path.display());
+            continue;
+        }
+        let note = lanting_core::backup::note_path(&path);
+        if let Err(e) = fs::remove_file(&note)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("warning: {} not removed: {e}", note.display());
+        }
+        removed.push(path);
+    }
+    removed
+}
+
 /// Open directory `path` itself, never what a link there names.
 fn open_dir(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -1289,5 +1395,135 @@ mod tests {
         let mut out = Vec::new();
         shrunk.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"short\0\0\0");
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_newest_backups_are_kept_with_their_notes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let at = |name: &str| dir.path().join(name);
+        let backups = [
+            "lanting-backup-20261201-000000.tar.gz",
+            "lanting-backup-before-v0.4.1-20261202-000000.tar.gz",
+            "lanting-backup-20261203-000000.tar.gz",
+            "lanting-backup-before-v0.4.2-20261204-000000.tar.gz",
+        ];
+        for name in backups {
+            fs::write(at(name), "archive").unwrap();
+            fs::write(lanting_core::backup::note_path(&at(name)), "{}").unwrap();
+        }
+        // Not backups, or not files: never removed.
+        let others = [
+            "lanting-backup-20261101-000000.tar.gz.partial",
+            "lanting-backup-20261102-000000.tar.gz.json",
+            "my-lanting-backup-20261103-000000.tar.gz",
+            "notes.txt",
+        ];
+        for name in others {
+            fs::write(at(name), "other").unwrap();
+        }
+        fs::create_dir(at("lanting-backup-20261104-000000.tar.gz")).unwrap();
+        let elsewhere = tempfile::tempdir().expect("dir");
+        let target = elsewhere
+            .path()
+            .join("lanting-backup-20261105-000000.tar.gz");
+        fs::write(&target, "not here").unwrap();
+        std::os::unix::fs::symlink(&target, at("lanting-backup-20261106-000000.tar.gz")).unwrap();
+
+        let before = names(dir.path());
+        assert!(
+            prune(dir.path(), 0, &at(backups[3])).is_empty(),
+            "0 keeps all"
+        );
+        assert_eq!(names(dir.path()), before);
+
+        let removed = prune(dir.path(), 2, &at(backups[3]));
+        assert_eq!(removed, [at(backups[1]), at(backups[0])]);
+        for &name in &backups[..2] {
+            assert!(!at(name).exists());
+            assert!(!lanting_core::backup::note_path(&at(name)).exists());
+        }
+        for &name in &backups[2..] {
+            assert!(at(name).is_file());
+            assert!(lanting_core::backup::note_path(&at(name)).is_file());
+        }
+        for name in others {
+            assert!(at(name).is_file(), "{name}");
+        }
+        assert!(at("lanting-backup-20261104-000000.tar.gz").is_dir());
+        assert!(fs::symlink_metadata(at("lanting-backup-20261106-000000.tar.gz")).is_ok());
+        assert!(target.is_file(), "a link is not followed");
+
+        // The one just made stays, older than the rest though it is (a
+        // clock set back), and counts among those kept.
+        let made = at("lanting-backup-20261001-000000.tar.gz");
+        fs::write(&made, "archive").unwrap();
+        let removed = prune(dir.path(), 2, &made);
+        assert_eq!(removed, [at(backups[2])]);
+        assert!(made.is_file());
+        assert!(at(backups[3]).is_file());
+        assert_eq!(prune(dir.path(), 1, &made), [at(backups[3])]);
+        assert!(made.is_file());
+        assert!(prune(dir.path(), 1, &made).is_empty());
+    }
+
+    #[test]
+    fn a_note_is_written_beside_its_backup() {
+        let dir = tempfile::tempdir().expect("dir");
+        let archive = dir.path().join("lanting-backup-20261219-101500.tar.gz");
+        let manifest = Manifest {
+            format: FORMAT,
+            lanting_version: "0.4.1".into(),
+            created_at: "2026-12-19T10:15:00+00:00".into(),
+            agents: vec!["a1".into(), "a2".into()],
+            gateway_schema: 1,
+            agent_schema: 1,
+            incomplete: vec!["agent a2: database not copied".into()],
+            key: String::new(),
+        };
+        let kind = lanting_core::backup::Kind::BeforeUpdate;
+        write_note(&archive, &manifest, kind, Some("v0.4.2")).expect("note");
+        let path = lanting_core::backup::note_path(&archive);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let note: lanting_core::backup::Note =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(note.agents, 2);
+        assert_eq!(note.kind, kind);
+        assert_eq!(note.for_release.as_deref(), Some("v0.4.2"));
+        assert_eq!(note.incomplete, manifest.incomplete);
+        assert_eq!(note.created_at, manifest.created_at);
+        // Written again whole; no temporary file is left.
+        let manual = lanting_core::backup::Kind::Manual;
+        write_note(&archive, &manifest, manual, None).expect("again");
+        let note: lanting_core::backup::Note =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!((note.kind, note.for_release), (manual, None));
+        assert_eq!(
+            names(dir.path()),
+            ["lanting-backup-20261219-101500.tar.gz.json"]
+        );
+    }
+
+    #[test]
+    fn more_than_a_hundred_backups_kept_is_a_mistake() {
+        let set = |kept: Option<u32>| CliConfig {
+            backups_kept: kept,
+            ..CliConfig::default()
+        };
+        assert_eq!(kept(&set(None)).unwrap(), 5);
+        assert_eq!(kept(&set(Some(0))).unwrap(), 0);
+        assert_eq!(kept(&set(Some(100))).unwrap(), 100);
+        assert!(kept(&set(Some(101))).is_err());
+        let cfg: CliConfig = toml::from_str("backups_kept = 3\n").unwrap();
+        assert_eq!(kept(&cfg).unwrap(), 3);
     }
 }
