@@ -12,6 +12,11 @@ authors.workspace = true
 name = "lanting-gateway"
 path = "src/main.rs"
 
+[features]
+# End-to-end tests: the latest release is asked for at
+# LANTING_TEST_RELEASES instead of GitHub. No installed build has it.
+e2e = []
+
 [dependencies]
 lanting-core.workspace = true
 lanting-proto.workspace = true

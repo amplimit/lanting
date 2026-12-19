@@ -45,7 +45,7 @@ Lanting is a self-hosted server that runs a gateway and per-user agents. Identit
 curl -fsSL https://raw.githubusercontent.com/amplimit/lanting/main/install.sh | bash
 ```
 
-This fetches a statically-linked `lanting` binary from [Releases](https://github.com/amplimit/lanting/releases) (verified by SHA-256), creates the `lanting-wakecheck` sandbox user, and runs `lanting setup`. Pin a version with `LANTING_VERSION=v0.1.1`, or force a source build with `LANTING_FROM_SOURCE=1`.
+This fetches a statically-linked `lanting` binary from [Releases](https://github.com/amplimit/lanting/releases) (verified by SHA-256), creates the `lanting-wakecheck` sandbox user, and runs `lanting setup`. Pin a release with `LANTING_VERSION=v0.1.1` (its prebuilt binaries only: install.sh fails rather than build anything else), or force a source build of `main` with `LANTING_FROM_SOURCE=1`.
 
 Then configure and start. Agent isolation (namespaces + cgroup v2) needs the gateway to run as root, either from a root shell or under the [systemd unit](docs/en/install.md#run-under-systemd); without it the gateway refuses to start rather than run agents unisolated. `lanting doctor` reports what is missing (cgroup slice, network tools, Landlock).
 
