@@ -310,6 +310,14 @@ run() {
     local started=$SECONDS
 
     log "installing $A with the reference unit"
+    # GitHub's runner image leaves /usr/local/bin writable by everyone
+    # (0777); the gateway rightly runs no lanting from such a directory as
+    # root (cli_unsafe). A server's is root's alone.
+    if [ -n "$(find /usr/local/bin -maxdepth 0 -perm /022)" ]; then
+        log "  /usr/local/bin is $(stat -c '%a %U' /usr/local/bin): made 0755, as on a server"
+        chown root:root /usr/local/bin
+        chmod 0755 /usr/local/bin
+    fi
     for bin in "${BINS[@]}"; do
         install -m 0755 -o root -g root "$OUT/a/$bin" "/usr/local/bin/$bin"
     done
