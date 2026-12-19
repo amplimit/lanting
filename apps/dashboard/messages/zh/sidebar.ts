@@ -51,6 +51,7 @@ const sidebar = {
   source: "源代码",
   differentReleases: "版本不一致：请刷新页面。",
   newerRelease: "{version} 已发布：在服务器上运行 <code>lanting update</code> 即可安装。",
+  newerReleaseOperator: "{version} 已发布：<link>在设置中升级</link>。",
 } as const satisfies Dictionary["sidebar"];
 
 export default sidebar;

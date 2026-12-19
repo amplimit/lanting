@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { useTranslations } from "use-intl";
 import { LoginSetting } from "@/components/LoginSetting";
+import { UpdateSetting } from "@/components/UpdateSetting";
 import {
   DREAMING_EVERY,
   api,
@@ -75,6 +76,7 @@ export default function SettingsPage() {
       )}
       <ProtectAll />
       <DreamingDefaults />
+      <UpdateSetting />
     </div>
   );
 }

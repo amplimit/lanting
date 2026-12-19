@@ -26,7 +26,24 @@ const ACTION_PREFIXES = [
   "memory.",
   "skill.",
   "team_credential.",
+  "update.",
+  "backup.",
 ];
+
+/** The events said in words beside their name, by the key of the words. */
+const DESCRIBED = {
+  "update.started": "actions.update.started",
+  "update.finished": "actions.update.finished",
+  "update.start_failed": "actions.update.start_failed",
+  "backup.started": "actions.backup.started",
+  "backup.made": "actions.backup.made",
+  "backup.failed": "actions.backup.failed",
+  "backup.start_failed": "actions.backup.start_failed",
+} as const;
+
+function described(action: string): (typeof DESCRIBED)[keyof typeof DESCRIBED] | null {
+  return Object.hasOwn(DESCRIBED, action) ? DESCRIBED[action as keyof typeof DESCRIBED] : null;
+}
 
 export default function TeamAuditPage() {
   const id = useSearchParams().get("id") ?? "";
@@ -145,63 +162,71 @@ function TeamAudit({ id }: { id: string }) {
         </p>
       ) : (
         <ul className="grid gap-2">
-          {entries.map((e) => (
-            <li key={e.id} className="card px-4 py-3">
-              <div className="flex items-center justify-between gap-3">
-                <div>
+          {entries.map((e) => {
+            const words = described(e.action);
+            return (
+              <li key={e.id} className="card px-4 py-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <span
+                      className="font-mono text-sm"
+                      style={{ color: "var(--color-purple)" }}
+                    >
+                      {e.action}
+                    </span>
+                    {words && (
+                      <span className="ml-3 text-sm" style={{ color: "var(--color-text)" }}>
+                        {t(words)}
+                      </span>
+                    )}
+                    <span
+                      className="ml-3 text-xs"
+                      style={{ color: "var(--color-body)" }}
+                    >
+                      {e.agent_id
+                        ? t("byAgent", { user: e.user_id.slice(0, 8), agent: e.agent_id.slice(0, 8) })
+                        : t("by", { user: e.user_id.slice(0, 8) })}
+                    </span>
+                  </div>
                   <span
-                    className="font-mono text-sm"
-                    style={{ color: "var(--color-purple)" }}
-                  >
-                    {e.action}
-                  </span>
-                  <span
-                    className="ml-3 text-xs"
+                    className="text-xs font-mono"
                     style={{ color: "var(--color-body)" }}
                   >
-                    {e.agent_id
-                      ? t("byAgent", { user: e.user_id.slice(0, 8), agent: e.agent_id.slice(0, 8) })
-                      : t("by", { user: e.user_id.slice(0, 8) })}
+                    {format.dateTime(new Date(e.created_at), {
+                      timeZone: "UTC",
+                      year: "numeric",
+                      month: "short",
+                      day: "2-digit",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                      second: "2-digit",
+                      hourCycle: "h23",
+                    })}
                   </span>
                 </div>
-                <span
-                  className="text-xs font-mono"
-                  style={{ color: "var(--color-body)" }}
-                >
-                  {format.dateTime(new Date(e.created_at), {
-                    timeZone: "UTC",
-                    year: "numeric",
-                    month: "short",
-                    day: "2-digit",
-                    hour: "2-digit",
-                    minute: "2-digit",
-                    second: "2-digit",
-                    hourCycle: "h23",
-                  })}
-                </span>
-              </div>
-              {Object.keys(e.details).length > 0 && (
-                <details className="mt-2">
-                  <summary
-                    className="cursor-pointer text-xs"
-                    style={{ color: "var(--color-body)" }}
-                  >
-                    {t("details")}
-                  </summary>
-                  <pre
-                    className="mt-1 overflow-x-auto text-xs leading-relaxed"
-                    style={{
-                      background: "var(--color-neutral-wash)",
-                      padding: "8px",
-                      borderRadius: "4px",
-                    }}
-                  >
-                    {JSON.stringify(e.details, null, 2)}
-                  </pre>
-                </details>
-              )}
-            </li>
-          ))}
+                {Object.keys(e.details).length > 0 && (
+                  <details className="mt-2">
+                    <summary
+                      className="cursor-pointer text-xs"
+                      style={{ color: "var(--color-body)" }}
+                    >
+                      {t("details")}
+                    </summary>
+                    <pre
+                      className="mt-1 overflow-x-auto text-xs leading-relaxed"
+                      style={{
+                        background: "var(--color-neutral-wash)",
+                        padding: "8px",
+                        borderRadius: "4px",
+                      }}
+                    >
+                      {JSON.stringify(e.details, null, 2)}
+                    </pre>
+                  </details>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
 

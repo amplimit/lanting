@@ -1340,6 +1340,165 @@ export type BrowseView = {
   editable: boolean;
 };
 
+/** What became of a component in an update, or would (issue #501). */
+export type ComponentStatus =
+  | "newer"
+  | "current"
+  | "updated"
+  | "installed"
+  | "skipped"
+  | "failed"
+  | "not_managed"
+  | "not_updated"
+  | "not_read"
+  | "left_alone"
+  | "unknown";
+
+/** A component as `lanting update --check --json` says it would become. */
+export type ComponentCheck = {
+  component: string;
+  installed: string | null;
+  latest: string | null;
+  status: ComponentStatus;
+  /** What the table of `lanting update --check` says. */
+  result: string;
+  failed: boolean;
+};
+
+/** Why the dashboard cannot start an update or a backup here. */
+export type UpdateReason =
+  | "disabled"
+  | "not_root"
+  | "not_systemd_unit"
+  | "no_systemd_run"
+  | "old_systemd"
+  | "no_cli"
+  | "cli_unsafe"
+  | "no_release_for_arch";
+
+export type RunStepId =
+  | "launch"
+  | "preflight"
+  | "download"
+  | "verify"
+  | "backup"
+  | "prune"
+  | "install"
+  | "restart"
+  | "wait"
+  | "rollback"
+  | "adapters"
+  | "done"
+  | "unknown";
+
+export type RunStep = {
+  id: RunStepId;
+  status: "running" | "done" | "failed" | "skipped" | "unknown";
+  started_at: string | null;
+  finished_at: string | null;
+  /** What came of it, in a line. */
+  detail: string | null;
+};
+
+/** An update or a backup started from the dashboard, as `lanting` writes it. */
+export type UpdateRun = {
+  format: number;
+  run_id: string;
+  op: "update" | "backup" | "unknown";
+  /** The user who started it, by id. */
+  started_by: string | null;
+  started_at: string;
+  updated_at: string;
+  /** The version the gateway was, and the release asked for (a tag). */
+  from: string | null;
+  to: string | null;
+  outcome: "running" | "succeeded" | "failed" | "rolled_back" | "unknown";
+  /** The gateway runs the release asked for, whatever came of the rest. */
+  gateway_updated: boolean;
+  /** The step it is at, or stopped at; `launch` before it began. */
+  step: RunStepId;
+  steps: RunStep[];
+  backup: {
+    path: string;
+    bytes: number;
+    agents: number;
+    incomplete: string[];
+    pruned: string[];
+    kept_all_because_incomplete: boolean;
+  } | null;
+  components: { component: string; from: string | null; to: string | null; status: ComponentStatus; result: string }[];
+  error: string | null;
+  pid: number;
+  /** The last lines it said. */
+  log: string[];
+  effective: "running" | "succeeded" | "failed" | "rolled_back" | "interrupted";
+  /** Its unit, lock or process is there. */
+  active: boolean;
+  /** Not known yet whether systemd started it, and why. */
+  start_unknown?: string;
+};
+
+/** `GET /settings/update`. */
+export type UpdateView = {
+  /** The gateway's version, without a `v`. */
+  current: string;
+  check: {
+    /** The gateway looks once a day. */
+    auto: boolean;
+    checked_at: string | null;
+    /** The latest release, as its tag. */
+    latest: string | null;
+    newer: boolean;
+    /** Markdown, from GitHub. */
+    notes: string | null;
+    url: string | null;
+    published_at: string | null;
+    error: string | null;
+    /** The look asked for was answered with the last, of under 2 minutes ago. */
+    cached: boolean;
+    components: ComponentCheck[];
+    components_at: string | null;
+    components_error: string | null;
+    /** The components are being checked: ask again. */
+    components_pending: boolean;
+  };
+  dashboard: {
+    /** `update_from_dashboard`. */
+    enabled: boolean;
+    available: boolean;
+    reason: UpdateReason | null;
+    reason_text: string | null;
+  };
+  run: UpdateRun | null;
+};
+
+/** A backup in the `HOME` of the gateway's service. */
+export type BackupItem = {
+  name: string;
+  path: string;
+  bytes: number;
+  created_at: string | null;
+  kind: "before_update" | "manual" | "unknown";
+  /** The release installed after it. */
+  for_release: string | null;
+  /** The version of the `lanting` that made it. */
+  made_by: string | null;
+  /** What is not in it; null without a note to say. */
+  incomplete: string[] | null;
+  /** Shell commands that restore it on the server, one a line. */
+  restore: string[];
+};
+
+/** `GET /settings/backups`. */
+export type BackupsView = {
+  dir: string | null;
+  /** `backups_kept`; 0 keeps every one. */
+  keep: number;
+  free_bytes: number | null;
+  /** Newest first. */
+  items: BackupItem[];
+};
+
 /** Where a file of agent `agentId`'s workspace is fetched or downloaded. */
 export function workspaceFileUrl(agentId: string, path: string): string {
   return `${BASE}/agents/${agentId}/workspace/file?path=${encodeURIComponent(path)}`;
@@ -1622,6 +1781,21 @@ export const api = {
         method: "PUT",
         body: JSON.stringify({ protect }),
       }),
+  },
+  /** Updating Lanting and backing it up (issue #501): the operator's. */
+  update: {
+    get: () => request<UpdateView>("/settings/update"),
+    check: () => request<UpdateView>("/settings/update/check", { method: "POST" }),
+    /** `release` exactly as `check.latest`: 409 when it is not that any more. */
+    start: (release: string) =>
+      request<{ run: UpdateRun }>("/settings/update/start", {
+        method: "POST",
+        body: JSON.stringify({ release, confirm: true }),
+      }),
+    run: () => request<{ run: UpdateRun | null }>("/settings/update/run"),
+    backups: () => request<BackupsView>("/settings/backups"),
+    backUp: () =>
+      request<{ run: UpdateRun }>("/settings/backups", { method: "POST", body: JSON.stringify({ confirm: true }) }),
   },
   /** The language the caller reads the dashboard in; null for the browser's. */
   setLanguage: (language: "en" | "zh" | null) =>

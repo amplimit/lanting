@@ -20,6 +20,10 @@ export type Question = {
   danger?: boolean;
   /** Typed exactly, this lets the action go: the name of what goes. */
   typeToConfirm?: string;
+  /** Ticked, this lets the action go: what the person says they saw. */
+  checkToConfirm?: string;
+  /** Its body is long: the dialog is wider. */
+  wide?: boolean;
 };
 
 type Asking = { question: Question; answer: (ok: boolean) => void; key: number };
@@ -71,23 +75,24 @@ function ConfirmDialog({ question, onAnswer }: { question: Question; onAnswer: (
   const action = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const [typed, setTyped] = useState("");
-  const { title, body, danger, typeToConfirm } = question;
-  const ready = typeToConfirm === undefined || typed === typeToConfirm;
+  const [ticked, setTicked] = useState(false);
+  const { title, body, danger, typeToConfirm, checkToConfirm, wide } = question;
+  const ready = (typeToConfirm === undefined || typed === typeToConfirm) && (checkToConfirm === undefined || ticked);
   useEffect(() => {
     const d = dialog.current;
     // Focus goes back where it was once the question is answered.
     const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (d && !d.open) d.showModal();
-    (typeToConfirm !== undefined ? input : danger ? cancel : action).current?.focus();
+    (typeToConfirm !== undefined ? input : danger || checkToConfirm !== undefined ? cancel : action).current?.focus();
     return () => {
       if (d?.open) d.close();
       before?.focus();
     };
-  }, [danger, typeToConfirm]);
+  }, [danger, typeToConfirm, checkToConfirm]);
   return (
     <dialog
       ref={dialog}
-      className="sheet confirm"
+      className={wide ? "sheet confirm confirm-wide" : "sheet confirm"}
       aria-labelledby="confirm-title"
       aria-describedby={body ? "confirm-body" : undefined}
       // Escape: as Cancel.
@@ -131,6 +136,17 @@ function ConfirmDialog({ question, onAnswer }: { question: Question; onAnswer: (
                 spellCheck={false}
                 onChange={(e) => setTyped(e.target.value)}
               />
+            </label>
+          )}
+          {checkToConfirm !== undefined && (
+            <label className="mt-4 flex items-start gap-2 text-sm" style={{ color: "var(--color-heading)" }}>
+              <input
+                type="checkbox"
+                className="mt-1 shrink-0"
+                checked={ticked}
+                onChange={(e) => setTicked(e.target.checked)}
+              />
+              <span>{checkToConfirm}</span>
             </label>
           )}
         </div>

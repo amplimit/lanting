@@ -50,6 +50,7 @@ const sidebar = {
   source: "source",
   differentReleases: "Different releases: reload the page.",
   newerRelease: "{version} is out: <code>lanting update</code> on the server installs it.",
+  newerReleaseOperator: "{version} is out: <link>update from the settings</link>.",
 } as const;
 
 export default sidebar;
