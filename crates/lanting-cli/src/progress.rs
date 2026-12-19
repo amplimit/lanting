@@ -248,17 +248,28 @@ fn open_dir(path: &Path) -> anyhow::Result<File> {
     let dir = path
         .parent()
         .context("the state's path names no directory")?;
+    let data = dir
+        .parent()
+        .context("the state's directory is in no directory")?;
+    let update = dir
+        .file_name()
+        .context("the state's directory has no name")?;
+    // The data directory is opened once, and what is checked of it is the
+    // one its `update` is made and opened in.
+    let data_open = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(data)
+        .with_context(|| format!("opening {}", data.display()))?;
     // SAFETY: geteuid has no preconditions and cannot fail.
     let root = unsafe { libc::geteuid() } == 0;
     if root {
-        let data = dir
-            .parent()
-            .context("the state's directory is in no directory")?;
-        let meta = fs::metadata(data).with_context(|| format!("reading {}", data.display()))?;
+        let meta = data_open.metadata()?;
         data_dir_fits(meta.mode(), meta.uid())
             .map_err(|why| anyhow!("{} {why}", data.display()))?;
     }
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
+    let at = within(&data_open, update);
+    match fs::DirBuilder::new().mode(0o700).create(&at) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
             return Err(e).with_context(|| format!("making {}", dir.display()));
         }
@@ -267,7 +278,7 @@ fn open_dir(path: &Path) -> anyhow::Result<File> {
     let open = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(dir);
+        .open(&at);
     let open = match open {
         Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
             bail!("{} is not a directory", dir.display())

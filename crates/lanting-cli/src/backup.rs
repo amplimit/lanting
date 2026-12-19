@@ -579,7 +579,10 @@ pub fn contents_bytes(install: &Install) -> u64 {
     db + tree_bytes(&install.workspaces) + tree_bytes(&install.shared())
 }
 
-/// The bytes of the regular files under `root`, never through a link.
+/// The bytes of the regular files under `root` as a backup takes them,
+/// never through a link: the blocks a file has on disk, at most its length,
+/// and nothing of one a backup leaves out as sparse (an agent could make
+/// one of a terabyte, and no update would find room for it).
 fn tree_bytes(root: &Path) -> u64 {
     let mut total = 0;
     let mut dirs = vec![root.to_path_buf()];
@@ -588,17 +591,40 @@ fn tree_bytes(root: &Path) -> u64 {
             continue;
         };
         for entry in entries.flatten() {
+            // A walk of every agent's files can take a while.
+            crate::progress::beat();
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
             if kind.is_dir() {
                 dirs.push(entry.path());
-            } else if kind.is_file() {
-                total += entry.metadata().map_or(0, |m| m.len());
+            } else if kind.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total += archived_bytes(&entry.path(), &meta);
             }
         }
     }
     total
+}
+
+/// The bytes of regular file `path`, `meta` as it is, that a backup holds:
+/// none of one [`Walk`] leaves out as sparse, else what it has on disk, at
+/// most its length.
+fn archived_bytes(path: &Path, meta: &fs::Metadata) -> u64 {
+    let (len, on_disk) = (meta.len(), meta.blocks().saturating_mul(512));
+    if len >= SPARSE_BYTES && on_disk < len / 2 {
+        let sparse = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .and_then(|file| has_hole(&file, len))
+            .unwrap_or(false);
+        if sparse {
+            return 0;
+        }
+    }
+    len.min(on_disk)
 }
 
 /// The size of the newest backup in `dir`, as [`prune`] counts backups.

@@ -1453,7 +1453,11 @@ fn backed_up(
         ));
         progress::skip(
             StepId::Prune,
-            "this backup is incomplete: no older one is removed",
+            if keep == 0 {
+                "backups_kept = 0: no older backup is removed"
+            } else {
+                "this backup is incomplete: no older one is removed"
+            },
         );
         return;
     }
@@ -3901,6 +3905,12 @@ mod tests {
         let big = host.path().join("big");
         std::fs::write(&big, vec![0; 4096]).unwrap();
         std::os::unix::fs::symlink(&big, install.workspaces.join("a2/workspace/big")).unwrap();
+        assert_eq!(crate::backup::contents_bytes(&install), 1161);
+        // A sparse file a backup leaves out counts for nothing, however
+        // long it says it is.
+        let sparse = std::fs::File::create(install.workspaces.join("a2/workspace/huge")).unwrap();
+        sparse.set_len(16 * 1024 * MIB).unwrap();
+        drop(sparse);
         assert_eq!(crate::backup::contents_bytes(&install), 1161);
         let backups = host.path().join("home");
         std::fs::create_dir(&backups).unwrap();
