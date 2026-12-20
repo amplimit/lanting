@@ -7,7 +7,7 @@
  * while the update restarts the gateway.
  */
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { Check, ChevronRight, Copy, ExternalLink, Minus, X } from "lucide-react";
 import { useFormatter, useTranslations } from "use-intl";
 import { confirmed } from "@/components/Confirm";
@@ -190,29 +190,26 @@ export function UpdateSetting() {
   // restarted the gateway leaves no components checked (the gateway keeps
   // them in memory only), so they are not shown from before the update but
   // checked again.
-  const finish = useCallback(
-    (ended: UpdateRun | null) => {
-      void loadBackups();
-      const restarted = ended !== null && ended.op === "update" && changedServer(ended);
-      if (restarted) {
-        setView((v) => v && { ...v, check: { ...v.check, components: [], components_at: null, components_error: null } });
-      }
-      api.update.get().then(
-        (v) => {
-          setView(v);
-          if (restarted && v.dashboard.enabled && v.check.components_at === null && !v.check.components_pending) {
-            setChecking(true);
-            api.update
-              .check()
-              .then(setView, () => {})
-              .finally(() => setChecking(false));
-          }
-        },
-        () => {},
-      );
-    },
-    [loadBackups],
-  );
+  const finish = useEffectEvent((ended: UpdateRun | null) => {
+    void loadBackups();
+    const restarted = ended !== null && ended.op === "update" && changedServer(ended);
+    if (restarted) {
+      setView((v) => v && { ...v, check: { ...v.check, components: [], components_at: null, components_error: null } });
+    }
+    api.update.get().then(
+      (v) => {
+        setView(v);
+        if (restarted && v.dashboard.enabled && v.check.components_at === null && !v.check.components_pending) {
+          setChecking(true);
+          api.update
+            .check()
+            .then(setView, () => {})
+            .finally(() => setChecking(false));
+        }
+      },
+      () => {},
+    );
+  });
 
   // A run that goes is asked after every 2 s. The update restarts the
   // gateway: from `install` on a request that fails is the restart, and the
@@ -259,7 +256,7 @@ export function UpdateSetting() {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [following, again, finish]);
+  }, [following, again]);
 
   async function check() {
     setChecking(true);
