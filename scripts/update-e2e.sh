@@ -7,22 +7,28 @@
 #                 again with the patch version one higher as version B,
 #                 both with the `e2e` feature of lanting-cli and
 #                 lanting-gateway (which reads LANTING_TEST_RELEASES). Then
-#                 releases B and C (B's binaries with a lanting-gateway that
-#                 exits at once) as GitHub serves them, under <dir>/releases.
-#   run <dir>     as root, on a machine to throw away: installs A with the
-#                 reference unit, serves <dir>/releases on 127.0.0.1, and
-#                 through the gateway's `listen` (where loopback is the
-#                 operator):
+#                 releases B and C as GitHub serves them, under
+#                 <dir>/releases. C has a lanting-gateway that exits at once,
+#                 and B's other binaries with a byte added at the end (they
+#                 still run), so that each differs from B's.
+#   run <dir>     as root, on a machine to throw away: only with CI=true or
+#                 LANTING_E2E_THROWAWAY=1, and never where
+#                 /etc/lanting/lanting.env is or the unit lanting is loaded,
+#                 as it overwrites Lanting's key, binaries, config, data and
+#                 backups. Installs A with the reference unit, serves
+#                 <dir>/releases on 127.0.0.1, and through the gateway's
+#                 `listen` (where loopback is the operator):
 #                 - checks: release B is found, newer, and so says
 #                   `lanting update --check --json`;
 #                 - refuses a release it did not find (409) and one of two
 #                   starts sent together (409);
-#                 - updates to B: succeeded, B answers, the backup and its
-#                   note are in /root, the audit log has update.started,
-#                   backup.made and update.finished, the unit lanting-update
-#                   is gone;
+#                 - updates to B: succeeded, B answers, each binary in
+#                   /usr/local/bin is B's, the backup and its note are in
+#                   /root, the audit log has update.started, backup.made and
+#                   update.finished, the unit lanting-update is gone;
 #                 - updates to C, whose gateway does not start: rolled back,
-#                   B answers, update.finished says rolled_back;
+#                   B answers, each binary is B's again, the audit log has
+#                   backup.made and update.finished (rolled_back);
 #                 - with backups_kept = 2 (hot-reloaded), three backups leave
 #                   the newest two, the others removed with their notes;
 #                 - with update_from_dashboard = false, start and backup are
@@ -138,10 +144,26 @@ build() {
     git -C "$ROOT_DIR" checkout -- Cargo.toml Cargo.lock
     trap - EXIT
 
+    # C: a gateway that exits at once, and B's other binaries each with a
+    # byte added after the end of the ELF file (which the loader does not
+    # read), so that a rollback that left any of C's in place shows.
     mkdir -p "$out/c"
-    cp "$out/b/lanting" "$out/b/lanting-runtime" "$out/b/lanting-init" "$out/c/"
     printf '#!/bin/sh\nexit 1\n' >"$out/c/lanting-gateway"
     chmod 0755 "$out/c/lanting-gateway"
+    for bin in lanting lanting-runtime lanting-init; do
+        install -m 0755 "$out/b/$bin" "$out/c/$bin"
+        printf '\n' >>"$out/c/$bin"
+        ! cmp -s "$out/b/$bin" "$out/c/$bin" || die "$out/c/$bin is the same as B's"
+    done
+    [ "$("$out/c/lanting" --version)" = "lanting $b" ] \
+        || die "C's lanting does not run as B's: $("$out/c/lanting" --version 2>&1 || true)"
+    [ "$("$out/c/lanting-runtime" --version)" = "$("$out/b/lanting-runtime" --version)" ] \
+        || die "C's lanting-runtime does not run as B's: $("$out/c/lanting-runtime" --version 2>&1 || true)"
+    local init_b init_c
+    init_b="$("$out/b/lanting-init" 2>&1 || printf ' (exit %s)' "$?")"
+    init_c="$("$out/c/lanting-init" 2>&1 || printf ' (exit %s)' "$?")"
+    [ "$init_c" = "$init_b" ] || die "C's lanting-init does not run as B's: $init_c, not $init_b"
+    log "C's lanting, lanting-runtime and lanting-init differ from B's and run as they do"
 
     local downloads="$out/releases/amplimit/lanting/releases/download"
     package "$out/b" "$downloads/v$b"
@@ -190,11 +212,38 @@ serve_latest() {
 }
 
 wait_healthy() {
-    for _ in $(seq 1 120); do
+    local deadline=$((SECONDS + 120))
+    while [ "$SECONDS" -lt "$deadline" ]; do
         curl -fs --max-time 5 -o /dev/null "$GATEWAY_URL/healthz" && return 0
         sleep 1
     done
     die "the gateway did not answer /healthz within 120 s"
+}
+
+# Each binary in /usr/local/bin must be release B's (as in $OUT/b), and
+# lanting say it is B; $1 says when.
+installed_b() {
+    local when=$1 bin
+    for bin in "${BINS[@]}"; do
+        cmp -s "$OUT/b/$bin" "/usr/local/bin/$bin" || die "/usr/local/bin/$bin is not B's $when"
+    done
+    [ "$(/usr/local/bin/lanting --version)" = "lanting $B" ] \
+        || die "/usr/local/bin/lanting says $(/usr/local/bin/lanting --version) $when, not lanting $B"
+}
+
+# run overwrites Lanting's key, binaries, config, data and backups: only on a
+# machine to throw away, said so, where Lanting is not set up.
+throwaway() {
+    local doing="run installs Lanting as root over /usr/local/bin, /etc/lanting/lanting.env (its key), root's config and data, and removes backups in /root"
+    if [ "${CI:-}" != true ] && [ "${LANTING_E2E_THROWAWAY:-}" != 1 ]; then
+        die "$doing: only on a machine to throw away, with CI=true or LANTING_E2E_THROWAWAY=1"
+    fi
+    [ ! -e /etc/lanting/lanting.env ] \
+        || die "/etc/lanting/lanting.env is there, so Lanting is set up here; $doing"
+    local state
+    state="$(systemctl show -p LoadState --value lanting.service 2>/dev/null || true)"
+    [ "$state" = not-found ] \
+        || die "the unit lanting is ${state:-unknown to systemctl}, so Lanting is set up here; $doing"
 }
 
 # The version /auth/info answers with, once the gateway answers.
@@ -206,8 +255,8 @@ answering() {
 # Follow GET /settings/update/run until run $1 ends; its last state in BODY.
 # The gateway restarts meanwhile: requests that fail are waited out.
 follow() {
-    local run_id=$1 seen="" now
-    for _ in $(seq 1 300); do
+    local run_id=$1 seen="" now deadline=$((SECONDS + 600))
+    while [ "$SECONDS" -lt "$deadline" ]; do
         api GET /settings/update/run
         if [ "$CODE" = 200 ] && [ "$(jq -r '.run.run_id // empty' <<<"$BODY")" = "$run_id" ]; then
             now="$(jq -r '"\(.run.effective) at \(.run.step)"' <<<"$BODY")"
@@ -299,6 +348,7 @@ on_exit() {
 
 run() {
     OUT="$(cd "$1" && pwd)"
+    throwaway
     [ "$(id -u)" = 0 ] || die "run as root"
     [ -d /run/systemd/system ] || die "systemd does not run here"
     command -v jq >/dev/null 2>&1 || die "jq is required"
@@ -411,7 +461,8 @@ run() {
     local backup_b
     backup_b="$(jq -r '.run.backup.path // empty' <<<"$BODY")"
     [ "$(answering)" = "$B" ] || die "the gateway does not answer as $B after the update"
-    ok "updated to $B in $((SECONDS - update_started)) s; the gateway answers as $B"
+    installed_b "after the update to v$B"
+    ok "updated to $B in $((SECONDS - update_started)) s; the gateway answers as $B, and ${BINS[*]} are B's"
 
     case "$backup_b" in
         /root/lanting-backup-before-v"$B"-*.tar.gz) ;;
@@ -448,11 +499,21 @@ run() {
     follow "$run_c"
     holds '.run.effective == "rolled_back"' "the update to v$C was not rolled back"
     holds '.run.gateway_updated == false' "the run says the gateway runs v$C"
+    local backup_c
+    backup_c="$(jq -r '.run.backup.path // empty' <<<"$BODY")"
     [ "$(answering)" = "$B" ] || die "the gateway does not answer as $B after the rollback"
-    ok "the update to $C rolled back in $((SECONDS - update_started)) s; $B answers again"
+    installed_b "after the rollback from v$C"
+    ok "the update to $C rolled back in $((SECONDS - update_started)) s; $B answers again, and ${BINS[*]} are B's again"
+    case "$backup_c" in
+        /root/lanting-backup-before-v"$C"-*.tar.gz) ;;
+        *) die "the backup before the update to v$C is $backup_c, not /root/lanting-backup-before-v$C-*.tar.gz" ;;
+    esac
+    [ -f "$backup_c" ] || die "$backup_c is not there"
+    audited backup.made "$run_c"
+    holds ".details.trigger == \"update\" and .details.path == \"$backup_c\"" "backup.made does not name the update's backup"
     audited update.finished "$run_c"
     holds '.details.outcome == "rolled_back"' "update.finished does not say rolled_back"
-    ok "audited: update.finished (rolled_back)"
+    ok "audited: backup.made ($backup_c), update.finished (rolled_back)"
     unit_gone
 
     # --- backups kept --------------------------------------------------------------
@@ -465,6 +526,8 @@ run() {
     done
     holds '.keep == 2' "backups_kept = 2 was not hot-reloaded"
     holds '.dir == "/root"' "the backups are not looked for in /root"
+    holds "(.items | length) == 2 and ([.items[].path] | sort) == ([\"$backup_b\", \"$backup_c\"] | sort)" \
+        "the backups there are not the two made before the updates"
     local before
     before="$(jq -r '[.items[].path] | join(" ")' <<<"$BODY")"
     log "  backups there: $before"

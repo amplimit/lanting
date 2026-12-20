@@ -143,6 +143,21 @@ jobs:
             || { echo "::error::$bin does not carry the dashboard"; exit 1; }
           echo "ok: dashboard embedded"
 
+      - name: verify no binary is built with the e2e feature
+        # Only a build with the `e2e` feature (update-e2e.yml's) reads
+        # LANTING_TEST_RELEASES, a server to look for releases on in place
+        # of GitHub; a release must not.
+        run: |
+          for bin in lanting lanting-gateway lanting-runtime lanting-init; do
+            path="target/${{ matrix.target }}/release/$bin"
+            [ -f "$path" ] || { echo "::error::$path was not built"; exit 1; }
+            if grep -qa LANTING_TEST_RELEASES "$path"; then
+              echo "::error::$path holds LANTING_TEST_RELEASES: built with the e2e feature"
+              exit 1
+            fi
+            echo "ok: $bin has no LANTING_TEST_RELEASES"
+          done
+
       - name: third-party notices
         # THIRD-PARTY-NOTICES.txt: the licences of the crates these binaries
         # are built from, by cargo-about (contrib/notices/about.toml, whose

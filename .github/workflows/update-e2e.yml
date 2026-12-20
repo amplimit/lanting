@@ -5,7 +5,8 @@ name: update-e2e
 # rolls back from one that does not start, and backs up, keeping as many
 # backups as backups_kept says. GitHub's releases are stood in for on
 # 127.0.0.1 through LANTING_TEST_RELEASES, which only a build with the `e2e`
-# feature reads; release.yml and install.sh build without it.
+# feature reads; release.yml and install.sh build without it, and release.yml
+# checks that none of its binaries holds the name.
 #
 # Runs when what it tests changes, every night, and by hand.
 
@@ -13,15 +14,27 @@ on:
   push:
     branches: [main, 'release/**']
     paths:
+      - crates/lanting-cli/src/main.rs
+      - crates/lanting-cli/src/paths.rs
       - crates/lanting-cli/src/update.rs
       - crates/lanting-cli/src/backup.rs
       - crates/lanting-cli/src/progress.rs
+      - crates/lanting-gateway/src/main.rs
+      - crates/lanting-gateway/src/config.rs
+      - crates/lanting-gateway/src/reload.rs
+      - crates/lanting-gateway/src/audit.rs
       - crates/lanting-gateway/src/upgrade.rs
+      - crates/lanting-gateway/src/api/audit.rs
       - crates/lanting-gateway/src/api/update.rs
       - crates/lanting-gateway/src/update_check.rs
+      - crates/lanting-db/src/repo/audit.rs
       - crates/lanting-core/src/upgrade.rs
       - crates/lanting-core/src/backup.rs
       - crates/lanting-core/src/release.rs
+      - Cargo.toml
+      - Cargo.lock
+      - crates/*/Cargo.toml
+      - rust-toolchain.toml
       - contrib/systemd/lanting.service
       - install.sh
       - scripts/update-e2e.sh
@@ -29,15 +42,27 @@ on:
   pull_request:
     branches: [main, 'release/**']
     paths:
+      - crates/lanting-cli/src/main.rs
+      - crates/lanting-cli/src/paths.rs
       - crates/lanting-cli/src/update.rs
       - crates/lanting-cli/src/backup.rs
       - crates/lanting-cli/src/progress.rs
+      - crates/lanting-gateway/src/main.rs
+      - crates/lanting-gateway/src/config.rs
+      - crates/lanting-gateway/src/reload.rs
+      - crates/lanting-gateway/src/audit.rs
       - crates/lanting-gateway/src/upgrade.rs
+      - crates/lanting-gateway/src/api/audit.rs
       - crates/lanting-gateway/src/api/update.rs
       - crates/lanting-gateway/src/update_check.rs
+      - crates/lanting-db/src/repo/audit.rs
       - crates/lanting-core/src/upgrade.rs
       - crates/lanting-core/src/backup.rs
       - crates/lanting-core/src/release.rs
+      - Cargo.toml
+      - Cargo.lock
+      - crates/*/Cargo.toml
+      - rust-toolchain.toml
       - contrib/systemd/lanting.service
       - install.sh
       - scripts/update-e2e.sh
@@ -60,6 +85,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
@@ -72,4 +99,6 @@ jobs:
           # No debug info: smaller binaries to archive and faster links.
           CARGO_PROFILE_DEV_DEBUG: '0'
       - name: update, roll back and back up through the gateway's API
-        run: sudo ./scripts/update-e2e.sh run "$RUNNER_TEMP/update-e2e"
+        # The script runs only where CI=true (or LANTING_E2E_THROWAWAY=1):
+        # sudo is told to keep CI.
+        run: sudo --preserve-env=CI ./scripts/update-e2e.sh run "$RUNNER_TEMP/update-e2e"
