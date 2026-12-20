@@ -26,7 +26,6 @@ import {
 } from "@/lib/api";
 
 const muted = { color: "var(--color-body)" };
-const said = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const code = (chunks: React.ReactNode) => <code className="font-mono">{chunks}</code>;
 
 const DASHBOARD_VERSION = process.env.NEXT_PUBLIC_DASHBOARD_VERSION ?? "unknown";
@@ -35,14 +34,36 @@ const RUN_EVERY_MS = 2000;
 const COMPONENTS_EVERY_MS = 3000;
 /** How long a gateway that does not answer is waited for: it may be restarting. */
 const PATIENCE_MS = 15 * 60 * 1000;
+/** How long "looked less than 2 minutes ago" stays said. */
+const CACHED_SAID_MS = 30_000;
+/** A run that ended longer ago than this is shown in a line, to open. */
+const ENDED_LONG_AGO_MS = 24 * 60 * 60 * 1000;
 /** The steps of each kind of run, in order, for those still to come. */
 const UPDATE_STEPS: RunStepId[] = ["preflight", "download", "verify", "backup", "prune", "install", "restart", "wait", "adapters"];
 const BACKUP_STEPS: RunStepId[] = ["preflight", "backup", "prune"];
-/** In these the gateway is restarted: a request may fail. */
-const RESTARTING: RunStepId[] = ["restart", "wait"];
+/**
+ * From `install` on, the CLI restarts the gateway within milliseconds of
+ * saying so, so the page mostly sees `install` last: a request that fails
+ * from then on is the restart.
+ */
+const RESTARTING: RunStepId[] = ["install", "restart", "wait", "rollback"];
+/** Once one of these is reached, the programs on the server may have changed. */
+const CHANGING: RunStepId[] = ["install", "restart", "wait", "rollback", "adapters"];
 
 /** Something of the run goes on: it is followed. */
 const going = (run: UpdateRun | null): boolean => run !== null && (run.effective === "running" || run.active);
+
+/** The run reached a step that changes what is installed on the server. */
+const changedServer = (run: UpdateRun): boolean =>
+  CHANGING.includes(run.step) || run.steps.some((s) => CHANGING.includes(s.id));
+
+/** A version as the page shows it: with a `v`, as the release tags are. */
+function tagged(version: string): string {
+  return /^\d/.test(version) ? `v${version}` : version;
+}
+
+/** A version without its `v`, to compare. */
+const plain = (version: string): string => version.replace(/^v/, "");
 
 function size(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -61,15 +82,34 @@ function useNow(every: number): number {
   return now;
 }
 
+/**
+ * What went wrong with a request: what the gateway said, or in the
+ * dashboard's words when it said nothing (no connection, no answer in time).
+ */
+function useSaid(): (e: unknown) => string {
+  const t = useTranslations("settings.update");
+  const errors = useTranslations("errors");
+  return useCallback(
+    (e: unknown) => {
+      if (e instanceof ApiError) return e.message;
+      if (e instanceof DOMException && (e.name === "TimeoutError" || e.name === "AbortError")) return t("timedOut");
+      if (e instanceof TypeError) return errors("unreachable");
+      return e instanceof Error ? e.message : String(e);
+    },
+    [t, errors],
+  );
+}
+
 /** Whom a run's `started_by` names: the reader, or someone of `/people`. */
 type Who = { me: string | null; names: Record<string, string> };
 
-/** Why a run is not heard of now. */
-type Lost = { kind: "restarting" } | { kind: "unreachable"; why: string } | { kind: "gaveUp" };
+/** Why a run is not heard of now; `why` is what the gateway answered, if it did. */
+type Lost = { kind: "restarting" } | { kind: "unreachable"; why: string | null } | { kind: "gaveUp" };
 
 /** The update and backups parts of `/settings`. */
 export function UpdateSetting() {
   const t = useTranslations("settings");
+  const said = useSaid();
   const [view, setView] = useState<UpdateView | null>(null);
   const [denied, setDenied] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -79,11 +119,12 @@ export function UpdateSetting() {
   const [who, setWho] = useState<Who>({ me: null, names: {} });
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
-  const [cached, setCached] = useState(false);
+  const [cachedAt, setCachedAt] = useState<number | null>(null);
   const [starting, setStarting] = useState<"update" | "backup" | null>(null);
   const [startError, setStartError] = useState<{ op: "update" | "backup"; text: string } | null>(null);
   const [lost, setLost] = useState<Lost | null>(null);
   const [again, setAgain] = useState(0);
+  const [focusRun, setFocusRun] = useState<string | null>(null);
 
   const loadBackups = useCallback(
     () =>
@@ -94,12 +135,13 @@ export function UpdateSetting() {
         },
         (e: unknown) => setBackupsError(said(e)),
       ),
-    [],
+    [said],
   );
 
-  useEffect(() => {
+  const load = useCallback(() => {
     api.update.get().then(
       (v) => {
+        setError(null);
         setView(v);
         setRun(v.run);
         void loadBackups();
@@ -114,7 +156,11 @@ export function UpdateSetting() {
         else setError(said(e));
       },
     );
-  }, [loadBackups]);
+  }, [loadBackups, said]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
 
   // Opened from the sidebar's word of a newer release: the part is shown
   // once it is there.
@@ -133,8 +179,43 @@ export function UpdateSetting() {
     return () => clearInterval(id);
   }, [pending]);
 
+  // "Looked a moment ago" is true for a moment only.
+  useEffect(() => {
+    if (cachedAt === null) return;
+    const id = setTimeout(() => setCachedAt(null), CACHED_SAID_MS);
+    return () => clearTimeout(id);
+  }, [cachedAt]);
+
+  // A run that ended here: what it changed is shown. An update that may have
+  // restarted the gateway leaves no components checked (the gateway keeps
+  // them in memory only), so they are not shown from before the update but
+  // checked again.
+  const finish = useCallback(
+    (ended: UpdateRun | null) => {
+      void loadBackups();
+      const restarted = ended !== null && ended.op === "update" && changedServer(ended);
+      if (restarted) {
+        setView((v) => v && { ...v, check: { ...v.check, components: [], components_at: null, components_error: null } });
+      }
+      api.update.get().then(
+        (v) => {
+          setView(v);
+          if (restarted && v.dashboard.enabled && v.check.components_at === null && !v.check.components_pending) {
+            setChecking(true);
+            api.update
+              .check()
+              .then(setView, () => {})
+              .finally(() => setChecking(false));
+          }
+        },
+        () => {},
+      );
+    },
+    [loadBackups],
+  );
+
   // A run that goes is asked after every 2 s. The update restarts the
-  // gateway: from then on a request that fails is the restart, and the
+  // gateway: from `install` on a request that fails is the restart, and the
   // page waits for it, up to 15 minutes without an answer.
   const following = going(run);
   const step = useRef<RunStepId | null>(null);
@@ -153,7 +234,10 @@ export function UpdateSetting() {
         failingSince = null;
         setLost(null);
         setRun(now);
-        if (!going(now)) return;
+        if (!going(now)) {
+          finish(now);
+          return;
+        }
       } catch (e) {
         if (stopped) return;
         const at = Date.now();
@@ -165,7 +249,7 @@ export function UpdateSetting() {
         setLost(
           step.current !== null && RESTARTING.includes(step.current)
             ? { kind: "restarting" }
-            : { kind: "unreachable", why: said(e) },
+            : { kind: "unreachable", why: e instanceof ApiError ? e.message : null },
         );
       }
       timer = setTimeout(() => void tick(), RUN_EVERY_MS);
@@ -175,17 +259,7 @@ export function UpdateSetting() {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [following, again]);
-
-  // A run that ended here: what it changed is shown.
-  const wasFollowing = useRef(following);
-  useEffect(() => {
-    if (wasFollowing.current && !following) {
-      api.update.get().then(setView, () => {});
-      void loadBackups();
-    }
-    wasFollowing.current = following;
-  }, [following, loadBackups]);
+  }, [following, again, finish]);
 
   async function check() {
     setChecking(true);
@@ -193,7 +267,7 @@ export function UpdateSetting() {
     try {
       const v = await api.update.check();
       setView(v);
-      setCached(v.check.cached);
+      setCachedAt(v.check.cached ? Date.now() : null);
     } catch (e) {
       setCheckError(said(e));
     } finally {
@@ -208,7 +282,7 @@ export function UpdateSetting() {
     const ok = await confirmed(
       op === "update"
         ? {
-            title: t("update.start.title", { version: release ?? "" }),
+            title: t("update.start.title", { version: tagged(release ?? "") }),
             body: <UpdateQuestion view={view} backups={backups} />,
             action: t("update.start.action"),
             checkToConfirm: t("update.start.check"),
@@ -228,6 +302,7 @@ export function UpdateSetting() {
     try {
       const started = op === "update" && release ? await api.update.start(release) : await api.update.backUp();
       setRun(started.run);
+      setFocusRun(started.run.run_id);
     } catch (e) {
       const text =
         e instanceof ApiError && e.status === 409 ? t("update.start.conflict", { why: said(e) }) : said(e);
@@ -243,9 +318,24 @@ export function UpdateSetting() {
   if (denied) return null;
   if (!view) {
     return error ? (
-      <p className="mt-6 text-sm" role="alert" style={{ color: "var(--color-danger)" }}>
-        {error}
-      </p>
+      <section id="update" className="mt-6 card px-4 py-4" aria-labelledby="update-title">
+        <h2 id="update-title" className="display-h3">
+          {t("update.title")}
+        </h2>
+        <p className="mt-2 text-sm wrap-anywhere" role="alert" style={{ color: "var(--color-danger)" }}>
+          {t("update.loadFailed", { why: error })}
+        </p>
+        <button
+          type="button"
+          className="btn-ghost mt-3"
+          onClick={() => {
+            setError(null);
+            load();
+          }}
+        >
+          {t("update.retry")}
+        </button>
+      </section>
     ) : null;
   }
   const { check: looked, dashboard } = view;
@@ -253,6 +343,10 @@ export function UpdateSetting() {
   const why = dashboard.reason ? t(`update.start.reason.${dashboard.reason}`) : (dashboard.reason_text ?? "");
   const updateRun = run && run.op !== "backup" ? run : null;
   const backupRun = run && run.op === "backup" ? run : null;
+  const askAgain = () => {
+    setLost(null);
+    setAgain((n) => n + 1);
+  };
   return (
     <>
       <section id="update" className="mt-6 card px-4 py-4" aria-labelledby="update-title">
@@ -262,7 +356,7 @@ export function UpdateSetting() {
           </h2>
           {looked.latest &&
             (looked.newer ? (
-              <span className="pill pill-newer">{t("update.newer", { version: looked.latest })}</span>
+              <span className="pill pill-newer">{t("update.newer", { version: tagged(looked.latest) })}</span>
             ) : (
               <span className="pill pill-running">{t("update.upToDate")}</span>
             ))}
@@ -279,7 +373,7 @@ export function UpdateSetting() {
               {checkError}
             </p>
           )}
-          {cached && !checking && (
+          {cachedAt !== null && !checking && (
             <p className="mt-2" style={muted}>
               {t("update.cached")}
             </p>
@@ -295,7 +389,9 @@ export function UpdateSetting() {
               disabled={busy || !dashboard.available}
               onClick={() => void begin("update")}
             >
-              {starting === "update" ? t("update.start.starting") : t("update.start.button", { version: looked.latest })}
+              {starting === "update"
+                ? t("update.start.starting")
+                : t("update.start.button", { version: tagged(looked.latest) })}
             </button>
           )}
           <button type="button" className="btn-ghost inline-flex items-center gap-2" disabled={checking} onClick={() => void check()}>
@@ -323,13 +419,12 @@ export function UpdateSetting() {
         {updateRun && (
           <RunPanel
             run={updateRun}
+            current={view.current}
             who={who}
             lost={following ? lost : null}
             backups={backups}
-            onAskAgain={() => {
-              setLost(null);
-              setAgain((n) => n + 1);
-            }}
+            focus={focusRun}
+            onAskAgain={askAgain}
           />
         )}
       </section>
@@ -376,13 +471,12 @@ export function UpdateSetting() {
         {backupRun && (
           <RunPanel
             run={backupRun}
+            current={view.current}
             who={who}
             lost={following ? lost : null}
             backups={backups}
-            onAskAgain={() => {
-              setLost(null);
-              setAgain((n) => n + 1);
-            }}
+            focus={focusRun}
+            onAskAgain={askAgain}
           />
         )}
         {backupsError && (
@@ -417,7 +511,7 @@ function Version({ view }: { view: UpdateView }) {
   const at = looked.checked_at ? new Date(looked.checked_at) : null;
   return (
     <p className="mt-2 text-sm" style={muted}>
-      {t.rich("runs", { version: view.current, code })}
+      {t.rich("runs", { version: tagged(view.current), code })}
       {gap}
       {at ? (
         <time dateTime={looked.checked_at ?? undefined} title={format.dateTime(at, { dateStyle: "medium", timeStyle: "short" })}>
@@ -442,7 +536,7 @@ function Notes({ view }: { view: UpdateView }) {
       <Fold
         head={
           <span className="text-sm font-medium" style={{ color: "var(--color-heading)" }}>
-            {t("notes", { version: latest ?? "" })}
+            {t("notes", { version: tagged(latest ?? "") })}
             {published_at && (
               <span className="ml-2 text-xs font-normal" style={muted}>
                 {t("published", { when: format.dateTime(new Date(published_at), { dateStyle: "medium" }) })}
@@ -558,10 +652,10 @@ function ComponentTable({ rows }: { rows: ComponentCheck[] }) {
               {row.component}
             </th>
             <td data-label={t("installed")} className="font-mono tabular">
-              {row.installed ?? "–"}
+              {row.installed ? tagged(row.installed) : "–"}
             </td>
             <td data-label={t("latest")} className="font-mono tabular">
-              {row.latest ?? "–"}
+              {row.latest ? tagged(row.latest) : "–"}
             </td>
             <td data-label={t("result")}>
               <span>
@@ -585,16 +679,14 @@ function UpdateQuestion({ view, backups }: { view: UpdateView; backups: BackupsV
   const t = useTranslations("settings");
   return (
     <ul className="question-list">
-      <li>{t("update.start.from", { from: view.current, to: view.check.latest ?? "" })}</li>
+      <li>{t("update.start.from", { from: tagged(view.current), to: tagged(view.check.latest ?? "") })}</li>
       <li>{t("update.start.restart")}</li>
       <li>
         <BackupWhere backups={backups} />
       </li>
-      {backups && (
-        <li>
-          <Keeping backups={backups} />
-        </li>
-      )}
+      <li>
+        <Keeping backups={backups} />
+      </li>
       <li>{t("update.start.page")}</li>
     </ul>
   );
@@ -606,33 +698,38 @@ function BackupQuestion({ backups }: { backups: BackupsView | null }) {
   return (
     <ul className="question-list">
       <li>{t("backups.question")}</li>
-      {backups?.dir && (
-        <li>
-          {backups.free_bytes !== null
-            ? t.rich("backups.questionTo", { dir: backups.dir, free: size(backups.free_bytes), code })
-            : t.rich("backups.questionToNoFree", { dir: backups.dir, code })}
-        </li>
+      {backups === null ? (
+        <li>{t("backups.questionToUnknown")}</li>
+      ) : (
+        backups.dir && (
+          <li>
+            {backups.free_bytes !== null
+              ? t.rich("backups.questionTo", { dir: backups.dir, free: size(backups.free_bytes), code })
+              : t.rich("backups.questionToNoFree", { dir: backups.dir, code })}
+          </li>
+        )
       )}
-      {backups && (
-        <li>
-          <Keeping backups={backups} />
-        </li>
-      )}
+      <li>
+        <Keeping backups={backups} />
+      </li>
     </ul>
   );
 }
 
+/** Where the backup before an update goes; not known while the backups could not be listed. */
 function BackupWhere({ backups }: { backups: BackupsView | null }) {
   const t = useTranslations("settings.update.start");
-  if (!backups?.dir) return <>{t("backupHome")}</>;
+  if (backups === null) return <>{t("backupUnknown")}</>;
+  if (!backups.dir) return <>{t("backupHome")}</>;
   return backups.free_bytes !== null
     ? t.rich("backupTo", { dir: backups.dir, free: size(backups.free_bytes), code })
     : t.rich("backupToNoFree", { dir: backups.dir, code });
 }
 
 /** Which backups the next one may remove: those beyond the newest `keep`, itself among them. */
-function Keeping({ backups }: { backups: BackupsView }) {
+function Keeping({ backups }: { backups: BackupsView | null }) {
   const t = useTranslations("settings.keeping");
+  if (backups === null) return t.rich("unknown", { code });
   if (backups.keep === 0) return t.rich("all", { code });
   const removed = backups.items.slice(Math.max(backups.keep - 1, 0));
   if (removed.length === 0) return <>{t("room", { keep: backups.keep })}</>;
@@ -648,21 +745,7 @@ function Keeping({ backups }: { backups: BackupsView }) {
 }
 
 function Spinner() {
-  return (
-    <span
-      aria-hidden="true"
-      className="shrink-0"
-      style={{
-        width: 12,
-        height: 12,
-        border: "1.5px solid color-mix(in srgb, currentColor 40%, transparent)",
-        borderTopColor: "currentColor",
-        borderRadius: "50%",
-        display: "inline-block",
-        animation: "lanting-spin 0.7s linear infinite",
-      }}
-    />
-  );
+  return <span aria-hidden="true" className="spinner" />;
 }
 
 /** A part that opens and closes, under a head that says what it holds. */
@@ -756,7 +839,7 @@ function Backup({ item }: { item: BackupItem }) {
   const kind =
     item.kind === "before_update"
       ? item.for_release
-        ? t("kind.before_update", { version: item.for_release })
+        ? t("kind.before_update", { version: tagged(item.for_release) })
         : t("kind.before_update_no_version")
       : t(`kind.${item.kind}`);
   return (
@@ -770,7 +853,7 @@ function Backup({ item }: { item: BackupItem }) {
         </div>
         <span className="text-xs tabular" style={muted}>
           {size(item.bytes)}
-          {item.made_by && <> · {t("madeBy", { version: item.made_by })}</>}
+          {item.made_by && <> · {t("madeBy", { version: tagged(item.made_by) })}</>}
         </span>
       </div>
       <div className="mt-1.5 flex items-start gap-1">
@@ -809,12 +892,18 @@ function Backup({ item }: { item: BackupItem }) {
   );
 }
 
-/** How many seconds a step took, or has taken by `now`. */
+/**
+ * How many seconds a step took, or has taken by `now`. A step that runs is
+ * timed by the browser's clock against the server's: when they disagree so
+ * far that it would be negative, nothing is said.
+ */
 function seconds(step: RunStep, now: number): number | null {
   if (!step.started_at) return null;
   const end = step.finished_at ? new Date(step.finished_at).getTime() : step.status === "running" ? now : null;
   if (end === null) return null;
-  return Math.max(0, Math.round((end - new Date(step.started_at).getTime()) / 1000));
+  const spent = Math.round((end - new Date(step.started_at).getTime()) / 1000);
+  if (Number.isNaN(spent) || spent < 0) return null;
+  return spent;
 }
 
 const STATE_PILL: Record<UpdateRun["effective"], string> = {
@@ -828,26 +917,38 @@ const STATE_PILL: Record<UpdateRun["effective"], string> = {
 /** A run: who started it and when, how it goes or how it ended, its steps and what it said. */
 function RunPanel({
   run,
+  current,
   who,
   lost,
   backups,
+  focus,
   onAskAgain,
 }: {
   run: UpdateRun;
+  /** The version the gateway runs. */
+  current: string;
   who: Who;
   lost: Lost | null;
   backups: BackupsView | null;
+  /** The run just started here: its heading takes the focus. */
+  focus: string | null;
   onAskAgain: () => void;
 }) {
   const t = useTranslations("settings.run");
   const format = useFormatter();
   const live = going(run);
   const now = useNow(live ? 1000 : 60_000);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const detailsId = useId();
+  const [opened, setOpened] = useState(false);
+  useEffect(() => {
+    if (focus === run.run_id) heading.current?.focus();
+  }, [focus, run.run_id]);
   const title =
     run.op === "backup"
       ? t("backupTitle")
       : run.to
-        ? t("updateTitle", { version: run.to })
+        ? t("updateTitle", { version: tagged(run.to) })
         : t("updateTitleNoVersion");
   const by = run.started_by
     ? run.started_by === who.me
@@ -855,10 +956,13 @@ function RunPanel({
       : (who.names[run.started_by] ?? t("user", { id: run.started_by.slice(0, 8) }))
     : null;
   const when = format.relativeTime(new Date(run.started_at), now);
+  // Ended over a day ago: a line, opened on asking.
+  const longAgo = !live && now - new Date(run.updated_at).getTime() > ENDED_LONG_AGO_MS;
+  const shown = !longAgo || opened;
   return (
     <div className="run-panel mt-5 pt-4">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <h3 className="text-sm font-semibold" style={{ color: "var(--color-heading)" }}>
+        <h3 ref={heading} tabIndex={-1} className="run-title text-sm font-semibold" style={{ color: "var(--color-heading)" }}>
           {title}
         </h3>
         <span className={STATE_PILL[run.effective]}>
@@ -868,39 +972,54 @@ function RunPanel({
         <span className="text-xs" style={muted} title={format.dateTime(new Date(run.started_at), { dateStyle: "medium", timeStyle: "medium" })}>
           {by ? t("by", { who: by, when }) : t("byUnknown", { when })}
         </span>
-      </div>
-      <div role="status" aria-live="polite" className="text-sm">
-        {live && <Going run={run} lost={lost} onAskAgain={onAskAgain} />}
-      </div>
-      {!live && <Ended run={run} backups={backups} />}
-      <div className="mt-3">
-        {live ? (
-          <Steps run={run} now={now} />
-        ) : (
-          <Fold head={<span className="text-xs font-medium">{t("steps")}</span>}>
-            <Steps run={run} now={now} />
-          </Fold>
+        {longAgo && (
+          <button
+            type="button"
+            aria-expanded={opened}
+            aria-controls={detailsId}
+            onClick={() => setOpened(!opened)}
+            className="inline-flex items-center gap-1 rounded py-0.5 text-xs"
+            style={muted}
+          >
+            <ChevronRight size={14} className="fold-arrow shrink-0" data-open={opened} aria-hidden="true" />
+            {opened ? t("hideDetails") : t("showDetails")}
+          </button>
         )}
       </div>
-      <div className="mt-2">
-        <Fold head={<span className="text-xs font-medium">{t("log")}</span>}>
-          <Log lines={run.log} />
-        </Fold>
+      <div role="status" aria-live="polite" className="text-sm">
+        {live && <GoingState run={run} lost={lost} />}
       </div>
+      {live && <GoingMore run={run} lost={lost} onAskAgain={onAskAgain} />}
+      {shown && (
+        <div id={detailsId}>
+          {!live && <Ended run={run} current={current} backups={backups} />}
+          <div className="mt-3">
+            {live ? (
+              <Steps run={run} now={now} />
+            ) : (
+              <Fold head={<span className="text-xs font-medium">{t("steps")}</span>}>
+                <Steps run={run} now={now} />
+              </Fold>
+            )}
+          </div>
+          <div className="mt-2">
+            <Fold head={<span className="text-xs font-medium">{t("log")}</span>}>
+              <Log lines={run.log} />
+            </Fold>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
-/** How a run that goes is now. */
-function Going({ run, lost, onAskAgain }: { run: UpdateRun; lost: Lost | null; onAskAgain: () => void }) {
+/** How a run that goes is now, for the live region: its step, and whether the gateway answers. */
+function GoingState({ run, lost }: { run: UpdateRun; lost: Lost | null }) {
   const t = useTranslations("settings.run");
   if (lost?.kind === "gaveUp") {
     return (
       <div className="notice notice-attention mt-3">
         <p>{t.rich("gaveUp", { code })}</p>
-        <button type="button" className="btn-ghost mt-2" onClick={onAskAgain}>
-          {t("askAgain")}
-        </button>
       </div>
     );
   }
@@ -912,12 +1031,11 @@ function Going({ run, lost, onAskAgain }: { run: UpdateRun; lost: Lost | null; o
       </p>
     );
   }
-  const current = [...run.steps].reverse().find((s) => s.status === "running");
   return (
     <>
       {lost?.kind === "unreachable" && (
         <p className="mt-2 wrap-anywhere" style={{ color: "var(--color-attention-text)" }}>
-          {t("unreachable", { why: lost.why })}
+          {lost.why ? t("unreachableWhy", { why: lost.why }) : t("unreachable")}
         </p>
       )}
       <p className="mt-2 wrap-anywhere" style={{ color: "var(--color-label)" }}>
@@ -925,17 +1043,57 @@ function Going({ run, lost, onAskAgain }: { run: UpdateRun; lost: Lost | null; o
           ? run.start_unknown
             ? t("startUnknown", { why: run.start_unknown })
             : t("launch")
-          : `${t(`step.${run.step}`)}…${current?.detail ? ` ${current.detail}` : ""}`}
+          : `${t(`step.${run.step}`)}…`}
       </p>
     </>
   );
 }
 
-/** How a run ended, and what to do about it. */
-function Ended({ run, backups }: { run: UpdateRun; backups: BackupsView | null }) {
+/** What changes often or is to act on, outside the live region: the step's detail, or asking again. */
+function GoingMore({ run, lost, onAskAgain }: { run: UpdateRun; lost: Lost | null; onAskAgain: () => void }) {
   const t = useTranslations("settings.run");
-  const restore = run.backup ? backups?.items.find((item) => item.path === run.backup?.path)?.restore : undefined;
-  const version = run.to ?? "";
+  if (lost?.kind === "gaveUp") {
+    return (
+      <button type="button" className="btn-ghost mt-2" onClick={onAskAgain}>
+        {t("askAgain")}
+      </button>
+    );
+  }
+  if (lost?.kind === "restarting" || run.step === "launch") return null;
+  const now = [...run.steps].reverse().find((s) => s.status === "running");
+  return now?.detail ? (
+    <p className="mt-1 text-xs wrap-anywhere" style={muted}>
+      {now.detail}
+    </p>
+  ) : null;
+}
+
+/**
+ * How to restore the backup a run made, when that may be needed: said
+ * first, as restoring loses what came after it; the commands folded.
+ */
+function Restore({ run, item }: { run: UpdateRun; item: BackupItem | undefined }) {
+  const t = useTranslations("settings.run");
+  const format = useFormatter();
+  if (!item || item.restore.length === 0) return null;
+  const made = item.created_at ?? run.steps.find((s) => s.id === "backup")?.finished_at ?? run.started_at;
+  return (
+    <div className="mt-3">
+      <p className="text-xs">{t("restoreWhen", { when: format.dateTime(new Date(made), { dateStyle: "medium", timeStyle: "short" }) })}</p>
+      <div className="mt-2">
+        <Fold head={<span className="text-xs font-medium">{t("restoreCommands")}</span>}>
+          <Commands lines={item.restore} />
+        </Fold>
+      </div>
+    </div>
+  );
+}
+
+/** How a run ended, and what to do about it. */
+function Ended({ run, current, backups }: { run: UpdateRun; current: string; backups: BackupsView | null }) {
+  const t = useTranslations("settings.run");
+  const item = run.backup ? backups?.items.find((i) => i.path === run.backup?.path) : undefined;
+  const version = tagged(run.to ?? "");
   const failedComponents = run.components.filter((c) => c.status === "failed");
   const errorLine = run.error && <pre className="run-error">{run.error}</pre>;
   const journal = (
@@ -946,12 +1104,8 @@ function Ended({ run, backups }: { run: UpdateRun; backups: BackupsView | null }
   const backupUsed = run.backup && (
     <p className="mt-2 text-xs wrap-anywhere">{t.rich("backupUsed", { path: run.backup.path, code })}</p>
   );
-  const restoring = restore && restore.length > 0 && (
-    <>
-      <p className="mt-2 text-xs">{t("restoreHint")}</p>
-      <Commands lines={restore} />
-    </>
-  );
+  const untouched = <p className="mt-2 text-xs">{t("untouched")}</p>;
+  const restore = <Restore run={run} item={item} />;
   if (run.op === "backup") {
     if (run.effective === "succeeded" && run.backup) {
       return (
@@ -969,24 +1123,31 @@ function Ended({ run, backups }: { run: UpdateRun; backups: BackupsView | null }
     );
   }
   switch (run.effective) {
-    case "succeeded":
+    case "succeeded": {
+      // As the sidebar says: the dashboard is not the gateway's.
+      const reload = plain(current) !== plain(DASHBOARD_VERSION);
       return (
         <div className="notice notice-success mt-3">
-          <p>{t("succeeded", { version })}</p>
-          {version.replace(/^v/, "") !== DASHBOARD_VERSION && (
-            <button type="button" className="btn-primary mt-3" onClick={() => location.reload()}>
-              {t("reload")}
-            </button>
+          <p>{plain(current) === plain(version) ? t("succeeded", { version }) : t("succeededTo", { version })}</p>
+          {reload && (
+            <>
+              <p className="mt-1">{t("reloadHint")}</p>
+              <button type="button" className="btn-primary mt-3" onClick={() => location.reload()}>
+                {t("reload")}
+              </button>
+            </>
           )}
         </div>
       );
+    }
     case "rolled_back":
       return (
         <div className="notice notice-attention mt-3">
           <p>{t("rolledBack", { version })}</p>
           {errorLine}
+          <p className="mt-2 text-xs">{t("rolledBackNoRestore")}</p>
           {backupUsed}
-          {restoring}
+          {restore}
           {journal}
         </div>
       );
@@ -994,8 +1155,14 @@ function Ended({ run, backups }: { run: UpdateRun; backups: BackupsView | null }
       return (
         <div className="notice notice-attention mt-3">
           <p>{t("interrupted")}</p>
-          {backupUsed}
-          {restoring}
+          {changedServer(run) ? (
+            <>
+              {backupUsed}
+              {restore}
+            </>
+          ) : (
+            untouched
+          )}
           {journal}
         </div>
       );
@@ -1024,7 +1191,7 @@ function Ended({ run, backups }: { run: UpdateRun; backups: BackupsView | null }
               {run.backup ? (
                 <>
                   {backupUsed}
-                  {restoring}
+                  {changedServer(run) ? restore : untouched}
                 </>
               ) : (
                 run.step !== "launch" && <p className="mt-2 text-xs">{t("noBackup")}</p>

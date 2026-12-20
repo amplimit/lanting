@@ -1472,6 +1472,11 @@ export type UpdateView = {
   run: UpdateRun | null;
 };
 
+/** How long the update's requests wait for an answer: a question, a check, a start. */
+const ASKED_WITHIN_MS = 10_000;
+const CHECKED_WITHIN_MS = 30_000;
+const STARTED_WITHIN_MS = 60_000;
+
 /** A backup in the `HOME` of the gateway's service. */
 export type BackupItem = {
   name: string;
@@ -1783,19 +1788,28 @@ export const api = {
       }),
   },
   /** Updating Lanting and backing it up (issue #501): the operator's. */
+  // Each with a time limit, as the gateway may be restarting: a request
+  // left hanging would stop the page from asking again. The check looks
+  // for a release for up to 15 s, and a start waits up to 40 s for systemd.
   update: {
-    get: () => request<UpdateView>("/settings/update"),
-    check: () => request<UpdateView>("/settings/update/check", { method: "POST" }),
+    get: () => request<UpdateView>("/settings/update", { signal: AbortSignal.timeout(ASKED_WITHIN_MS) }),
+    check: () =>
+      request<UpdateView>("/settings/update/check", { method: "POST", signal: AbortSignal.timeout(CHECKED_WITHIN_MS) }),
     /** `release` exactly as `check.latest`: 409 when it is not that any more. */
     start: (release: string) =>
       request<{ run: UpdateRun }>("/settings/update/start", {
         method: "POST",
         body: JSON.stringify({ release, confirm: true }),
+        signal: AbortSignal.timeout(STARTED_WITHIN_MS),
       }),
-    run: () => request<{ run: UpdateRun | null }>("/settings/update/run"),
-    backups: () => request<BackupsView>("/settings/backups"),
+    run: () => request<{ run: UpdateRun | null }>("/settings/update/run", { signal: AbortSignal.timeout(ASKED_WITHIN_MS) }),
+    backups: () => request<BackupsView>("/settings/backups", { signal: AbortSignal.timeout(ASKED_WITHIN_MS) }),
     backUp: () =>
-      request<{ run: UpdateRun }>("/settings/backups", { method: "POST", body: JSON.stringify({ confirm: true }) }),
+      request<{ run: UpdateRun }>("/settings/backups", {
+        method: "POST",
+        body: JSON.stringify({ confirm: true }),
+        signal: AbortSignal.timeout(STARTED_WITHIN_MS),
+      }),
   },
   /** The language the caller reads the dashboard in; null for the browser's. */
   setLanguage: (language: "en" | "zh" | null) =>

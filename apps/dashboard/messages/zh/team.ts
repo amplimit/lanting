@@ -62,19 +62,6 @@ const team = {
     details: "详情",
     loading: "加载中…",
     loadOlder: "加载更早的记录",
-    actions: {
-      update: {
-        started: "从 Dashboard 发起了升级",
-        finished: "一次升级已结束",
-        start_failed: "一次升级没有启动",
-      },
-      backup: {
-        started: "从 Dashboard 发起了备份",
-        made: "完成了一次备份",
-        failed: "一次备份失败",
-        start_failed: "一次备份没有启动",
-      },
-    },
   },
   credentials: {
     notMember: "仅限成员——你不在这个团队中。",

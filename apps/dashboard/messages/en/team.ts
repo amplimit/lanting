@@ -62,19 +62,6 @@ const team = {
     details: "details",
     loading: "loading…",
     loadOlder: "load older",
-    actions: {
-      update: {
-        started: "started an update from the dashboard",
-        finished: "an update ended",
-        start_failed: "an update did not start",
-      },
-      backup: {
-        started: "started a backup from the dashboard",
-        made: "a backup was made",
-        failed: "a backup failed",
-        start_failed: "a backup did not start",
-      },
-    },
   },
   credentials: {
     notMember: "Members only — you're not in this team.",

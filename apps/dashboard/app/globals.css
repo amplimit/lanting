@@ -1372,6 +1372,32 @@
     background-color: currentColor;
     animation: lanting-breathe 1.6s ease-in-out infinite;
   }
+  /* Waiting: a ring that turns, in the colour of its text. */
+  .spinner {
+    display: inline-block;
+    flex-shrink: 0;
+    width: 12px;
+    height: 12px;
+    border: 1.5px solid color-mix(in srgb, currentColor 40%, transparent);
+    border-top-color: currentColor;
+    border-radius: 50%;
+    animation: lanting-spin 0.7s linear infinite;
+  }
+  /* Without motion both stand still: the dot full, the ring a quarter marked. */
+  @media (prefers-reduced-motion: reduce) {
+    .breathing-dot,
+    .spinner {
+      animation: none;
+    }
+  }
+  /* The run's heading takes the focus once a run is started, from no key. */
+  .run-title:focus {
+    outline: none;
+  }
+  .run-title:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
   dialog.sheet.confirm.confirm-wide {
     width: min(560px, calc(100vw - 32px));
   }
