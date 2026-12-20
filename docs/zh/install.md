@@ -19,7 +19,7 @@
 curl -fsSL https://raw.githubusercontent.com/amplimit/lanting/main/install.sh | bash
 ```
 
-该脚本从 [Releases](https://github.com/amplimit/lanting/releases) 获取静态链接的 `lanting` 二进制（经 SHA-256 校验），创建 `lanting-wakecheck` 沙箱用户，并运行 `lanting setup`。用 `LANTING_VERSION=v0.1.1` 固定版本，或用 `LANTING_FROM_SOURCE=1` 强制从源码构建。
+该脚本从 [Releases](https://github.com/amplimit/lanting/releases) 获取静态链接的 `lanting` 二进制（经 SHA-256 校验），创建 `lanting-wakecheck` 沙箱用户，并运行 `lanting setup`。用 `LANTING_VERSION=v0.1.1` 固定发布版（只安装该版本预编译的二进制：拿不到时 install.sh 直接失败，不会改为构建别的东西），或用 `LANTING_FROM_SOURCE=1` 强制从源码构建 `main`。
 
 然后进行配置并启动。Agent 隔离（namespaces + cgroup v2）要求网关以 root 运行，可以在 root shell 中运行，也可以通过 [systemd unit](#run-under-systemd) 运行；否则网关会拒绝启动，而不是在无隔离的情况下运行 Agent。`lanting doctor` 会报告缺少什么（cgroup slice、网络工具、Landlock）。
 
