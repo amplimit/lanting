@@ -453,7 +453,7 @@ function Bar() {
           {me?.open_to_all && <OpenToAll />}
           <LanguageSelect />
           <ThemeSelect />
-          <VersionLine gateway={gatewayVersion} newer={newerRelease} />
+          <VersionLine gateway={gatewayVersion} newer={newerRelease} operator={me?.operator === true} />
         </div>
       </div>
       </aside>
@@ -653,7 +653,7 @@ function ThemeSelect() {
 
 // The gateway serves the dashboard of its own release, so a difference
 // means a page loaded before an upgrade (or a dashboard run from source).
-function VersionLine({ gateway, newer }: { gateway: string | null; newer: string | null }) {
+function VersionLine({ gateway, newer, operator }: { gateway: string | null; newer: string | null; operator: boolean }) {
   const t = useTranslations("sidebar");
   const mismatch = gateway !== null && gateway !== NO_VERSION && gateway !== DASHBOARD_VERSION;
   return (
@@ -681,10 +681,19 @@ function VersionLine({ gateway, newer }: { gateway: string | null; newer: string
         )}
         {newer && (
           <p className="mt-1">
-            {t.rich("newerRelease", {
-              version: newer,
-              code: (chunks) => <span className="font-mono">{chunks}</span>,
-            })}
+            {operator
+              ? t.rich("newerReleaseOperator", {
+                  version: newer,
+                  link: (chunks) => (
+                    <Link href="/settings#update" className="underline">
+                      {chunks}
+                    </Link>
+                  ),
+                })
+              : t.rich("newerRelease", {
+                  version: newer,
+                  code: (chunks) => <span className="font-mono">{chunks}</span>,
+                })}
           </p>
         )}
       </div>

@@ -1355,3 +1355,330 @@
     opacity: 1;
   }
 }
+
+/* Updating and backing up (components/UpdateSetting.tsx, issue #501). */
+@layer components {
+  .pill-newer {
+    background-color: var(--color-purple-tint);
+    color: var(--color-purple);
+    border: 1px solid var(--color-border-soft-purple);
+  }
+  /* A status that goes on: a dot that breathes, in the colour of its text. */
+  .breathing-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background-color: currentColor;
+    animation: lanting-breathe 1.6s ease-in-out infinite;
+  }
+  /* Waiting: a ring that turns, in the colour of its text. */
+  .spinner {
+    display: inline-block;
+    flex-shrink: 0;
+    width: 12px;
+    height: 12px;
+    border: 1.5px solid color-mix(in srgb, currentColor 40%, transparent);
+    border-top-color: currentColor;
+    border-radius: 50%;
+    animation: lanting-spin 0.7s linear infinite;
+  }
+  /* Without motion both stand still: the dot full, the ring a quarter marked. */
+  @media (prefers-reduced-motion: reduce) {
+    .breathing-dot,
+    .spinner {
+      animation: none;
+    }
+  }
+  /* The run's heading takes the focus once a run is started, from no key. */
+  .run-title:focus {
+    outline: none;
+  }
+  .run-title:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+  dialog.sheet.confirm.confirm-wide {
+    width: min(560px, calc(100vw - 32px));
+  }
+  .question-list {
+    display: grid;
+    gap: 8px;
+    margin: 0;
+    padding-left: 1.1rem;
+    list-style: disc;
+    white-space: normal;
+  }
+  .question-list li::marker {
+    color: var(--color-body);
+  }
+  .question-list code,
+  .notice code,
+  .backup-item code {
+    overflow-wrap: anywhere;
+  }
+  .release-notes {
+    max-height: 420px;
+    overflow-y: auto;
+    padding: 12px 14px;
+    border: 1px solid var(--color-border-default);
+    border-radius: var(--radius-comfortable);
+    background-color: var(--color-surface-muted);
+  }
+
+  .component-table {
+    border-collapse: collapse;
+  }
+  .component-table th,
+  .component-table td {
+    padding: 8px 12px 8px 0;
+    text-align: left;
+    vertical-align: top;
+    border-top: 1px solid var(--color-border-default);
+  }
+  .component-table thead th {
+    border-top: 0;
+    padding-top: 4px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--color-body);
+  }
+  .component-table tbody th {
+    font-weight: 500;
+    color: var(--color-heading);
+    overflow-wrap: anywhere;
+  }
+  .component-detail {
+    display: block;
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--color-body);
+    overflow-wrap: anywhere;
+  }
+  /* On a phone each component is a block: its name, then each value with
+     the name of its column. */
+  @media (max-width: 600px) {
+    .component-table thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    .component-table tr {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      column-gap: 12px;
+      row-gap: 2px;
+      padding: 10px 0;
+      border-top: 1px solid var(--color-border-default);
+    }
+    .component-table tbody th {
+      grid-column: 1 / -1;
+    }
+    .component-table td {
+      display: contents;
+    }
+    .component-table th,
+    .component-table td {
+      padding: 0;
+      border-top: 0;
+    }
+    .component-table td::before {
+      content: attr(data-label);
+      font-size: 12px;
+      color: var(--color-body);
+      font-family: var(--font-sans);
+    }
+  }
+
+  .notice {
+    padding: 12px 14px;
+    border-radius: var(--radius-comfortable);
+    border: 1px solid;
+    font-size: 14px;
+  }
+  .notice-success {
+    background-color: var(--color-success-tint);
+    border-color: var(--color-success-border);
+    color: var(--color-success-text);
+  }
+  .notice-attention {
+    background-color: var(--color-attention-tint);
+    border-color: var(--color-attention-border);
+    color: var(--color-attention-text);
+  }
+  .notice-danger {
+    background-color: var(--color-danger-tint);
+    border-color: var(--color-danger-border);
+    color: var(--color-danger);
+  }
+  .notice .commands,
+  .notice .run-error {
+    color: var(--color-text);
+    background-color: var(--color-surface);
+  }
+
+  .run-panel {
+    border-top: 1px solid var(--color-border-default);
+  }
+  .run-steps {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .run-steps > li {
+    position: relative;
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr) auto;
+    column-gap: 10px;
+    padding-bottom: 10px;
+    font-size: 14px;
+  }
+  .run-steps > li:last-child {
+    padding-bottom: 0;
+  }
+  /* The line from a step to the next. */
+  .run-steps > li:not(:last-child)::before {
+    content: "";
+    position: absolute;
+    left: 9.5px;
+    top: 22px;
+    bottom: 2px;
+    width: 1px;
+    background-color: var(--color-border-default);
+  }
+  .run-step-mark {
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 1px solid var(--color-border-input);
+    color: var(--color-body);
+    background-color: var(--color-surface);
+  }
+  .run-steps > li[data-status="done"] .run-step-mark {
+    border-color: var(--color-success-border);
+    background-color: var(--color-success-tint);
+    color: var(--color-success-text);
+  }
+  .run-steps > li[data-status="running"] .run-step-mark {
+    border-color: var(--color-purple);
+    color: var(--color-purple);
+  }
+  .run-steps > li[data-status="failed"] .run-step-mark {
+    border-color: var(--color-danger-border);
+    background-color: var(--color-danger-tint);
+    color: var(--color-danger);
+  }
+  .run-steps > li[data-status="pending"] .run-step-mark {
+    border-style: dashed;
+  }
+  .run-step-name {
+    display: block;
+    line-height: 20px;
+    color: var(--color-text);
+  }
+  .run-steps > li[data-status="running"] .run-step-name {
+    color: var(--color-heading);
+    font-weight: 500;
+  }
+  .run-steps > li[data-status="pending"] .run-step-name,
+  .run-steps > li[data-status="skipped"] .run-step-name {
+    color: var(--color-body);
+  }
+  .run-step-detail {
+    display: block;
+    font-size: 12px;
+    color: var(--color-body);
+    overflow-wrap: anywhere;
+  }
+  .run-step-time {
+    font-size: 12px;
+    line-height: 20px;
+    color: var(--color-body);
+  }
+  .run-log,
+  .run-error {
+    max-height: 260px;
+    overflow: auto;
+    padding: 10px 12px;
+    border-radius: var(--radius-tight);
+    background-color: var(--color-code-bg);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .run-error {
+    margin-top: 8px;
+    max-height: 200px;
+  }
+
+  .backup-item {
+    padding: 12px;
+    border: 1px solid var(--color-border-default);
+    border-radius: var(--radius-comfortable);
+  }
+  .copy-button {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 4px;
+    min-width: 28px;
+    min-height: 28px;
+    justify-content: center;
+    padding: 2px 6px;
+    border-radius: var(--radius-tight);
+    font-size: 12px;
+    color: var(--color-body);
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  .copy-button:hover {
+    background-color: var(--color-hover);
+    color: var(--color-text);
+  }
+  .copy-button[data-copied] {
+    color: var(--color-success-text);
+  }
+  .commands {
+    border: 1px solid var(--color-border-default);
+    border-radius: var(--radius-tight);
+    background-color: var(--color-code-bg);
+    overflow: hidden;
+  }
+  .commands ol {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .commands li {
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 4px 4px 4px 10px;
+  }
+  .commands li + li {
+    border-top: 1px solid var(--color-border-default);
+  }
+  /* A long line wraps where it must; it is copied whole. */
+  .commands code {
+    flex: 1;
+    min-width: 0;
+    padding: 4px 0;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--color-text);
+  }
+  .commands-foot {
+    display: flex;
+    justify-content: flex-end;
+    padding: 2px 4px;
+    border-top: 1px solid var(--color-border-default);
+  }
+}
