@@ -9,7 +9,7 @@ What an agent may do is one JSON policy (`lanting_core::Policy`). Its top-level 
 
 - `max_agents`: how many agents a user may create (1; a user in no team gets 50, or `LANTING_MAX_AGENTS_PER_USER`).
 - `allowed_models`: `provider:model` ids the agent may use, or `*` for any of `[[llm.models]]` (`["*"]`); see [Models](models.md).
-- `resource_limits`: the agent's cgroup limits, `memory_mb` (512), `cpu_cores` (1.0) and `pids_max` (64).
+- `resource_limits`: the agent's cgroup limits, `memory_mb` (512), `cpu_cores` (1.0) and `pids_max` (64). A limit is a ceiling, not a reservation; `[agents] memory_total_mb` in config.toml caps the memory of all agents together (see [Agents' memory](configuration.md#agents-memory)).
 - `budget`: `max_tokens_per_day` (0, no cap) and `on_exhaust` (`warn_only`, `warn_and_pause` or `fail`; `warn_and_pause`); see [Security Model](security.md#security-model).
 - `permissions`: switches for tools and capabilities: `can_use_shell`, `can_access_network`, `can_install_skills`, `can_schedule_cron`, `can_search_web`, `can_fetch_web`, `can_transcribe`, `can_watch_video` and `can_generate_images` (on), `can_use_mcp`, `can_spawn_subagents`, `can_query_other_agents` and `can_run_wake_checks` (off; the last three on for the agents of a single-user gateway and of its operators). `can_view_own_logs`, `can_export_memory` and `can_bind_channels` are part of the schema, but nothing in Lanting checks them.
 - `network_policy`: `egress_allowed`, `egress_proxy`, `allowed_domains` and `blocked_domains`; see [Security Model](security.md#security-model) and [Reading web pages](configuration.md#reading-web-pages).

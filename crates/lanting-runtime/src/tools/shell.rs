@@ -12,7 +12,7 @@
 //! goes on after the call, as a process the `process` tool lists, reads,
 //! waits on and kills; the turn's stop ends the ones it started.
 //! Commands get the agent's shell environment, `secret:<name>` resolved
-//! (issue #233).
+//! (issue #233), and [`CHAT_ENV`], the chat they run for (issue #514).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
@@ -45,6 +45,10 @@ const GROUP_POLL: Duration = Duration::from_secs(1);
 const DEFAULT_WAIT_SECONDS: u64 = 30;
 /// Characters of a command shown in a list.
 const COMMAND_SHOWN: usize = 80;
+/// The chat a command runs for, the same in each of its turns: for tools
+/// that keep state between commands (a browser's session) to keep one per
+/// chat. Not set where the turn has no chat.
+pub const CHAT_ENV: &str = "LANTING_CHAT";
 
 pub struct ShellTool;
 
@@ -132,6 +136,11 @@ impl Tool for ShellTool {
         #[cfg(target_os = "linux")]
         crate::sandbox::confine_tool(&mut cmd);
         crate::secrets::apply_shell_env(&mut cmd);
+        // After the owner's variables, which cannot name another chat.
+        match super::gateway::CHAT.try_with(Clone::clone) {
+            Ok(chat) => cmd.env(CHAT_ENV, chat),
+            Err(_) => cmd.env_remove(CHAT_ENV),
+        };
 
         if background {
             // Counted and started under one lock: loops running at once
@@ -828,6 +837,18 @@ mod tests {
             .execute(&ctx, json!({"action": "read", "id": 999_999}))
             .await;
         assert!(unknown.is_error());
+    }
+
+    #[tokio::test]
+    async fn a_command_is_told_its_chat() {
+        let ctx = ctx().await;
+        let echo = json!({"command": "echo \"chat=${LANTING_CHAT-unset}\""});
+        let r = crate::tools::gateway::CHAT
+            .scope("chat-1".to_string(), ShellTool.execute(&ctx, echo.clone()))
+            .await;
+        assert!(r.text().contains("chat=chat-1"), "{}", r.text());
+        let r = ShellTool.execute(&ctx, echo).await;
+        assert!(r.text().contains("chat=unset"), "{}", r.text());
     }
 
     #[tokio::test]

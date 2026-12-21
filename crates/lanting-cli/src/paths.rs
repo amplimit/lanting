@@ -38,6 +38,8 @@ pub struct CliConfig {
     /// unset).
     pub update_from_dashboard: Option<bool>,
     pub channels: BTreeMap<String, CliChannel>,
+    /// `[agents]`: the memory all agents share.
+    pub agents: lanting_core::AgentsMemory,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

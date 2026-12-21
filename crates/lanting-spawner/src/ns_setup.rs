@@ -423,6 +423,32 @@ pub unsafe fn join_cgroup(cgroup_procs: &CStr) -> io::Result<()> {
     unsafe { write_proc_file(cgroup_procs, b"0") }
 }
 
+/// The `oom_score_adj` an agent's processes start with (issue #514),
+/// instead of the gateway's low one: a host short of memory kills them
+/// before the gateway, the adapters or sshd.
+pub const AGENT_OOM_SCORE_ADJ: i32 = 500;
+
+/// [`AGENT_OOM_SCORE_ADJ`] as written to `/proc/self/oom_score_adj`.
+const AGENT_OOM_SCORE_ADJ_TEXT: &[u8] = b"500";
+
+/// Set the calling process's `oom_score_adj` to [`AGENT_OOM_SCORE_ADJ`],
+/// which everything it forks inherits. Call it between fork and exec,
+/// before the user namespace is unshared: written with the gateway's
+/// `CAP_SYS_RESOURCE` (as root), it is also the least the agent may set
+/// again without that capability. A failure is written to stderr, which
+/// the gateway logs as the agent's, and the agent keeps the gateway's.
+/// Async-signal-safe.
+pub fn raise_oom_score() {
+    // SAFETY: a constant path and constant bytes; see `write_proc_file`.
+    let set = unsafe { write_proc_file(c"/proc/self/oom_score_adj", AGENT_OOM_SCORE_ADJ_TEXT) };
+    if set.is_err() {
+        const NOTE: &[u8] =
+            b"lanting: cannot set the agent's oom_score_adj; it keeps the gateway's\n";
+        // SAFETY: writes a static buffer to stderr.
+        let _ = unsafe { libc::write(libc::STDERR_FILENO, NOTE.as_ptr().cast(), NOTE.len()) };
+    }
+}
+
 /// Have the kernel SIGKILL the calling process when its parent dies.
 /// Strictly the kernel watches the parent *thread* that forked us; the
 /// gateway spawns from tokio worker threads, which live as long as the
@@ -1573,6 +1599,29 @@ unsafe fn write_proc_file(path: &CStr, data: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_starts_with_a_high_oom_score() {
+        use std::os::unix::process::CommandExt as _;
+        assert_eq!(
+            AGENT_OOM_SCORE_ADJ.to_string().as_bytes(),
+            AGENT_OOM_SCORE_ADJ_TEXT
+        );
+        let mut cmd = std::process::Command::new("cat");
+        cmd.arg("/proc/self/oom_score_adj");
+        // SAFETY: raise_oom_score is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                raise_oom_score();
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("cat");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            AGENT_OOM_SCORE_ADJ.to_string()
+        );
+    }
 
     #[test]
     fn paths_open_without_reading() {

@@ -45,6 +45,7 @@ Set `metrics_listen` in config.toml (for example `"127.0.0.1:9464"`; empty, the 
 
 - `lanting_build_info{version}`, `lanting_uptime_seconds`;
 - `lanting_agents_connected` and `lanting_channel_adapters_connected`, now;
+- `lanting_agents_memory_limit_bytes` and `lanting_agents_memory_bytes`, the memory cap of all agents together and what they use now (`memory.max` and `memory.current` of their parent cgroup; the cap is `+Inf` when there is none, see [Agents' memory](configuration.md#agents-memory)); not served when agents run without cgroups;
 - `lanting_llm_calls_total{provider, model, outcome}`, the LLM calls made for agents, each call to a provider counted once whatever credentials it tried (a request the gateway sends again, shortened, counts again; so does each model `web_fetch` tries). Web search through OpenRouter is not counted here, and the gateway's own calls, such as checking a model, are not counted. `outcome` is `ok`, `no_credential`, `unavailable`, `upstream_error`, `transport_error`, `budget_exhausted` or `other_error`;
 - `lanting_llm_tokens_total{provider, model, direction}`, the input (cache reads and writes included) and output tokens of the calls that answered;
 - `lanting_channel_messages_total{channel, direction}`, the messages adapters passed in (all of them, those turned away too) and the replies written to adapters (each part of a reply sent in parts counts; one written again after an adapter reconnects counts once);

@@ -9,7 +9,7 @@ Agent 能做什么由一份 JSON 策略（`lanting_core::Policy`）决定。其�
 
 - `max_agents`：一个用户可创建的 Agent 数量（1；不属于任何团队的用户为 50，或 `LANTING_MAX_AGENTS_PER_USER`）。
 - `allowed_models`：Agent 可使用的 `provider:model` id，或用 `*` 表示 `[[llm.models]]` 中的任意模型（`["*"]`）；参见[模型](models.md)。
-- `resource_limits`：Agent 的 cgroup 限制，`memory_mb`（512）、`cpu_cores`（1.0）和 `pids_max`（64）。
+- `resource_limits`：Agent 的 cgroup 限制，`memory_mb`（512）、`cpu_cores`（1.0）和 `pids_max`（64）。限制是上限，不是预留；config.toml 中的 `[agents] memory_total_mb` 为所有 Agent 的内存设一个总上限（见 [Agent 的内存](configuration.md#agents-memory)）。
 - `budget`：`max_tokens_per_day`（0，不设上限）和 `on_exhaust`（`warn_only`、`warn_and_pause` 或 `fail`；默认 `warn_and_pause`）；参见[安全模型](security.md#security-model)。
 - `permissions`：工具和功能开关：`can_use_shell`、`can_access_network`、`can_install_skills`、`can_schedule_cron`、`can_search_web`、`can_fetch_web`、`can_transcribe`、`can_watch_video` 和 `can_generate_images`（默认开），`can_use_mcp`、`can_spawn_subagents`、`can_query_other_agents` 和 `can_run_wake_checks`（默认关；后三项对单用户网关的 Agent 和运维者的 Agent 默认开）。`can_view_own_logs`、`can_export_memory` 和 `can_bind_channels` 属于 schema 的一部分，但兰亭中没有任何地方检查它们。
 - `network_policy`：`egress_allowed`、`egress_proxy`、`allowed_domains` 和 `blocked_domains`；参见[安全模型](security.md#security-model)和[读取网页](configuration.md#reading-web-pages)。

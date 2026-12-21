@@ -51,6 +51,14 @@ allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
 # paths) are logged as needing a `lanting gateway restart`.
 debounce_ms = 300
 
+[agents]
+# Memory for all agents together: the memory.max of /sys/fs/cgroup/lanting,
+# applied in place on reload. "auto": the host's memory less
+# memory_reserve_mb; 0: no cap; or a number of MB (512 at least).
+memory_total_mb = "auto"
+# What "auto" leaves for the gateway, the adapters and the system.
+memory_reserve_mb = 1024
+
 [trust_header]
 # Single-user loopback installs leave this `false`: the first user owns
 # everything. For several people either turn on the dashboard's own login
@@ -239,9 +247,12 @@ mod tests {
             "workspace_root",
             "allowed_origins",
             "[reload]",
+            "[agents]",
         ] {
             assert!(rendered.contains(key), "config missing {key}");
         }
+        let parsed: crate::paths::CliConfig = toml::from_str(&rendered).expect("parses");
+        assert_eq!(parsed.agents, lanting_core::AgentsMemory::default());
         // Loopback by default.
         assert!(rendered.contains("127.0.0.1:8080"));
     }

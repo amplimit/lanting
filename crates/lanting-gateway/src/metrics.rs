@@ -148,9 +148,14 @@ fn label(value: &str) -> String {
 }
 
 /// The metrics as Prometheus's text format, with `agents` agents and
-/// `adapters` channel adapters connected now.
+/// `adapters` channel adapters connected now, and the agents' memory cap
+/// and use when they have cgroups.
 #[must_use]
-pub fn render(agents: usize, adapters: usize) -> String {
+pub fn render(
+    agents: usize,
+    adapters: usize,
+    memory: Option<crate::agents_memory::Reading>,
+) -> String {
     let gauge = |name: &str, help: &str, sample: String| {
         (
             format!(
@@ -186,6 +191,21 @@ pub fn render(agents: usize, adapters: usize) -> String {
             format!(" {adapters}"),
         ),
     ];
+    if let Some(memory) = memory {
+        sections.push(gauge(
+            "lanting_agents_memory_limit_bytes",
+            "The memory cap of all agents together (memory.max of their parent cgroup); +Inf \
+             for none.",
+            memory
+                .limit_bytes
+                .map_or_else(|| " +Inf".to_string(), |bytes| format!(" {bytes}")),
+        ));
+        sections.push(gauge(
+            "lanting_agents_memory_bytes",
+            "The memory all agents use now (memory.current of their parent cgroup).",
+            format!(" {}", memory.used_bytes),
+        ));
+    }
 
     let counts = counts();
     let mut section = |name: &str, kind: &str, help: &str, lines: Vec<String>| {
@@ -269,7 +289,7 @@ pub async fn handler(State(state): State<AppState>) -> impl IntoResponse {
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        render(agents, adapters),
+        render(agents, adapters, state.agents_memory.reading()),
     )
 }
 
@@ -283,7 +303,8 @@ mod tests {
     fn the_counters_are_written_in_the_text_format() {
         channel_message("tg\"x", "in");
         cron_run("success");
-        let text = render(2, 1);
+        let text = render(2, 1, None);
+        assert!(!text.contains("lanting_agents_memory"), "{text}");
         assert!(
             text.contains("# TYPE lanting_agents_connected gauge\nlanting_agents_connected 2\n"),
             "{text}"
@@ -314,6 +335,41 @@ mod tests {
                 assert!(typed.contains(name), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn the_agents_memory_is_written_when_they_have_cgroups() {
+        use crate::agents_memory::Reading;
+        let text = render(
+            0,
+            0,
+            Some(Reading {
+                limit_bytes: Some(1 << 30),
+                used_bytes: 1 << 20,
+            }),
+        );
+        assert!(
+            text.contains(
+                "# TYPE lanting_agents_memory_limit_bytes gauge\nlanting_agents_memory_limit_bytes 1073741824\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nlanting_agents_memory_bytes 1048576\n"),
+            "{text}"
+        );
+        let uncapped = render(
+            0,
+            0,
+            Some(Reading {
+                limit_bytes: None,
+                used_bytes: 0,
+            }),
+        );
+        assert!(
+            uncapped.contains("\nlanting_agents_memory_limit_bytes +Inf\n"),
+            "{uncapped}"
+        );
     }
 
     #[tokio::test]
@@ -378,7 +434,7 @@ mod tests {
         // A known model takes a new outcome; a new one goes to other.
         llm_call(provider, "model-1", &answered);
         llm_call(provider, "one-too-many", &answered);
-        let text = render(0, 0);
+        let text = render(0, 0, None);
         assert!(
             text.contains(&format!(
                 "lanting_llm_calls_total{{provider=\"{provider}\",model=\"model-0\",outcome=\"ok\"}} 1"
@@ -412,12 +468,12 @@ mod tests {
         channel_sent("metrics-sent", "bot", 6);
         channel_sent("metrics-sent", "bot", 5);
         channel_sent("metrics-sent", "bot", 6);
-        assert_eq!(out(&render(0, 0)), Some(2));
+        assert_eq!(out(&render(0, 0, None)), Some(2));
         // A reply buffered while the adapter was away, written after a
         // newer one: counted too.
         channel_sent("metrics-sent", "bot", 11);
         channel_sent("metrics-sent", "bot", 10);
         channel_sent("metrics-sent", "bot", 11);
-        assert_eq!(out(&render(0, 0)), Some(4));
+        assert_eq!(out(&render(0, 0, None)), Some(4));
     }
 }
