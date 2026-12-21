@@ -1014,7 +1014,7 @@ async fn under_isolation_only_the_agents_cgroup_may_connect_as_it() {
 fn a_process_that_gave_up_root_cannot_lower_its_oom_score() {
     // SAFETY: geteuid has no preconditions.
     assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
-    const NOBODY: libc::uid_t = 65534;
+    const NOBODY: u32 = 65534;
     let mut cmd = std::process::Command::new("/bin/sh");
     cmd.arg("-c").arg(
         "cat /proc/self/oom_score_adj; \
@@ -1041,19 +1041,9 @@ fn a_process_that_gave_up_root_cannot_lower_its_oom_score() {
             Ok(())
         });
     }
-    lanting_spawner::ns_setup::with_agent_oom_score(&mut cmd);
-    // SAFETY: setgroups, setgid and setuid are async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setgroups(0, std::ptr::null()) != 0
-                || libc::setgid(NOBODY) != 0
-                || libc::setuid(NOBODY) != 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    // As the gateway starts a wake-check.
+    lanting_spawner::ns_setup::require_agent_oom_score(&mut cmd);
+    lanting_spawner::ns_setup::drop_ids(&mut cmd, NOBODY, NOBODY);
     let out = cmd.output().expect("sh");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}");

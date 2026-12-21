@@ -92,8 +92,9 @@ impl Cap {
     /// below what the agents use is written only once the kernel has
     /// reclaimed or OOM-killed enough. Writes from reloads close together
     /// end with the latest settings written. Without a runtime (tests) it
-    /// writes at once.
-    pub fn reload(self: &Arc<Self>, settings: AgentsMemory) {
+    /// writes at once and returns `None`; else the task that waits for the
+    /// write and says if it failed.
+    pub fn reload(self: &Arc<Self>, settings: AgentsMemory) -> Option<tokio::task::JoinHandle<()>> {
         *lock(&self.latest) = Some(settings);
         let cap = Arc::clone(self);
         let write = move || {
@@ -105,9 +106,17 @@ impl Cap {
         };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn_blocking(write);
+                let task = runtime.spawn_blocking(write);
+                Some(runtime.spawn(async move {
+                    if let Err(e) = task.await {
+                        warn!(error = %e, "writing the agents' memory cap failed");
+                    }
+                }))
             }
-            Err(_) => write(),
+            Err(_) => {
+                write();
+                None
+            }
         }
     }
 
@@ -187,22 +196,23 @@ fn log_written(w: &Written, host_mb: Option<u64>) {
         used_after_mb = w.used_after_mb,
         "memory cap of all agents together applied"
     );
-    if w.killed > 0 {
+    // Kills while the cap was written are the new cap's only when the
+    // agents used more than it: an agent at its own limit is OOM-killed in
+    // its cgroup whatever the cap.
+    if w.used_before_mb.is_some_and(|used| used > cap) {
         warn!(
             cap_mb = cap,
             used_before_mb = w.used_before_mb,
             used_after_mb = w.used_after_mb,
             killed = w.killed,
-            "the new cap was below what the agents used: the kernel reclaimed their memory and \
-             OOM-killed processes inside the agents' cgroups to bring them under it"
+            "the new cap was below what the agents used: the kernel reclaimed their memory, and \
+             OOM-killed processes inside the agents' cgroups if it had to, to bring them under it"
         );
-    } else if w.used_before_mb.is_some_and(|used| used > cap) {
+    } else if w.killed > 0 {
         info!(
             cap_mb = cap,
-            used_before_mb = w.used_before_mb,
-            used_after_mb = w.used_after_mb,
-            "the new cap was below what the agents used: the kernel reclaimed their memory to \
-             bring them under it"
+            killed = w.killed,
+            "processes were OOM-killed in the agents' cgroups while the cap was written"
         );
     }
     if host_mb.is_some_and(|host| cap > host) {
@@ -383,14 +393,31 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn of_two_reloads_in_a_row_the_second_is_written() {
+        let (cap, parent) = test_cap(8192, 0);
+        let cap = Arc::new(cap);
+        let mb = |mb| AgentsMemory {
+            memory_total_mb: MemoryTotal::Mb(mb),
+            ..AgentsMemory::default()
+        };
+        let first = cap.reload(mb(1024)).expect("on the runtime");
+        let second = cap.reload(mb(2048)).expect("on the runtime");
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(max(&parent), (2048 * MB).to_string());
+        assert!(lock(&cap.latest).is_none());
+    }
+
     #[test]
     fn reloads_write_the_latest_settings() {
         let (cap, parent) = test_cap(8192, 0);
         let cap = Arc::new(cap);
-        cap.reload(AgentsMemory {
+        let task = cap.reload(AgentsMemory {
             memory_total_mb: MemoryTotal::Mb(1024),
             ..AgentsMemory::default()
         });
+        assert!(task.is_none(), "without a runtime it writes at once");
         assert_eq!(max(&parent), (1024 * MB).to_string());
         assert!(lock(&cap.latest).is_none());
     }

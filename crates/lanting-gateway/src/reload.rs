@@ -438,7 +438,7 @@ impl ReloadHandles {
         // Off the runtime: a lower cap is written once the kernel has
         // brought the agents under it.
         if agents_memory {
-            self.agents_memory.reload(new.agents);
+            let _ = self.agents_memory.reload(new.agents);
         }
     }
 }
