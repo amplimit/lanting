@@ -561,12 +561,19 @@ async fn serve() -> anyhow::Result<()> {
     };
     // The memory all agents share (issue #514), on their parent cgroup
     // when they have one.
-    let agents_cap = if isolated_agent_pool.is_some() {
+    let agents_cap = Arc::new(if isolated_agent_pool.is_some() {
         agents_memory::Cap::new(agents_memory::parent_cgroup())
     } else {
         agents_memory::Cap::none()
-    };
-    agents_cap.apply(&cfg.agents);
+    });
+    // Off the runtime: a cap below what agents left running use is written
+    // once the kernel has brought them under it.
+    {
+        let (cap, settings) = (Arc::clone(&agents_cap), cfg.agents);
+        if let Err(e) = tokio::task::spawn_blocking(move || cap.apply(&settings)).await {
+            warn!(error = %e, "writing the agents' memory cap failed");
+        }
+    }
     let reload_handles = ReloadHandles::from_config(&cfg).with_agents_memory(agents_cap);
     let allowed_origins = reload_handles.allowed_origins.clone();
     let models = reload_handles.models.clone();

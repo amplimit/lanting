@@ -1656,6 +1656,10 @@ async fn run_child(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // Killed before the gateway when the host runs out of memory; before
+    // the confinement, which drops root.
+    #[cfg(target_os = "linux")]
+    lanting_spawner::ns_setup::with_agent_oom_score(command.as_std_mut());
     #[cfg(unix)]
     confine_converter(&mut command);
     let mut child = command

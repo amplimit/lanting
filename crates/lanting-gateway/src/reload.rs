@@ -306,8 +306,8 @@ impl ReloadHandles {
 
     /// With the agents' memory cap written by `cap`.
     #[must_use]
-    pub fn with_agents_memory(mut self, cap: crate::agents_memory::Cap) -> Self {
-        self.agents_memory = Arc::new(cap);
+    pub fn with_agents_memory(mut self, cap: Arc<crate::agents_memory::Cap>) -> Self {
+        self.agents_memory = cap;
         self
     }
 
@@ -435,8 +435,10 @@ impl ReloadHandles {
                 warn!(path, "hot path has no live applier — silently ignored");
             }
         }
+        // Off the runtime: a lower cap is written once the kernel has
+        // brought the agents under it.
         if agents_memory {
-            self.agents_memory.apply(&new.agents);
+            self.agents_memory.reload(new.agents);
         }
     }
 }
@@ -680,7 +682,7 @@ mod tests {
         assert!(plan.restart_paths.is_empty());
 
         let (cap, parent) = crate::agents_memory::test_cap(8192, 0);
-        let handles = ReloadHandles::from_config(&old).with_agents_memory(cap);
+        let handles = ReloadHandles::from_config(&old).with_agents_memory(Arc::new(cap));
         handles.apply_hot(&new, &plan.hot_paths);
         let max = || std::fs::read_to_string(parent.join("memory.max")).unwrap();
         assert_eq!(max(), (2048_u64 << 20).to_string());

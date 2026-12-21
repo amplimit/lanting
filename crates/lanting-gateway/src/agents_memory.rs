@@ -10,6 +10,7 @@
 //! so that a host short of memory kills an agent's process first.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lanting_core::AgentsMemory;
 use tracing::{debug, info, warn};
@@ -37,6 +38,10 @@ pub struct Cap {
     parent: Option<PathBuf>,
     /// `/proc/meminfo`, where the host's memory is read.
     meminfo: PathBuf,
+    /// Held while a cap is written: one write at a time.
+    writing: Mutex<()>,
+    /// The settings of the latest reload, not written yet.
+    latest: Mutex<Option<AgentsMemory>>,
 }
 
 /// The cap of the agents' parent cgroup and what they use now.
@@ -47,31 +52,72 @@ pub struct Reading {
     pub used_bytes: u64,
 }
 
+/// What a write of the cap did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Written {
+    pub cap_mb: Option<u64>,
+    pub used_before_mb: Option<u64>,
+    pub used_after_mb: Option<u64>,
+    /// Processes the OOM killer ended in the agents' cgroups meanwhile.
+    pub killed: u64,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Cap {
     /// For agents without cgroups: nothing to cap.
     #[must_use]
     pub fn none() -> Self {
-        Self {
-            parent: None,
-            meminfo: PathBuf::from(MEMINFO),
-        }
+        Self::at(None, PathBuf::from(MEMINFO))
     }
 
     /// For the agents under `parent`.
     #[must_use]
     pub fn new(parent: PathBuf) -> Self {
+        Self::at(Some(parent), PathBuf::from(MEMINFO))
+    }
+
+    fn at(parent: Option<PathBuf>, meminfo: PathBuf) -> Self {
         Self {
-            parent: Some(parent),
-            meminfo: PathBuf::from(MEMINFO),
+            parent,
+            meminfo,
+            writing: Mutex::new(()),
+            latest: Mutex::new(None),
         }
     }
 
-    /// Write the cap `settings` come to. Settings that come to none valid
-    /// leave the cap as it is, and say why. Returns whether it was written.
-    pub fn apply(&self, settings: &AgentsMemory) -> bool {
+    /// Write the cap of reloaded `settings` off the async runtime: a cap
+    /// below what the agents use is written only once the kernel has
+    /// reclaimed or OOM-killed enough. Writes from reloads close together
+    /// end with the latest settings written. Without a runtime (tests) it
+    /// writes at once.
+    pub fn reload(self: &Arc<Self>, settings: AgentsMemory) {
+        *lock(&self.latest) = Some(settings);
+        let cap = Arc::clone(self);
+        let write = move || {
+            let _writing = lock(&cap.writing);
+            let latest = lock(&cap.latest).take();
+            if let Some(settings) = latest {
+                cap.apply(&settings);
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(write);
+            }
+            Err(_) => write(),
+        }
+    }
+
+    /// Write the cap `settings` come to, and log what that did. Settings
+    /// that come to none valid leave the cap as it is, and say why. Blocks
+    /// while the kernel brings the agents under a lower cap.
+    pub fn apply(&self, settings: &AgentsMemory) -> Option<Written> {
         let Some(parent) = &self.parent else {
             debug!("agents run without cgroups: [agents] memory_total_mb caps nothing");
-            return false;
+            return None;
         };
         let host_mb = host_memory_mb(&self.meminfo);
         let cap_mb = match settings.cap_mb(host_mb) {
@@ -81,45 +127,33 @@ impl Cap {
                     error = %e,
                     "[agents] memory cap not changed: the agents keep the one they had"
                 );
-                return false;
+                return None;
             }
         };
         let file = parent.join("memory.max");
         let value =
             cap_mb.map_or_else(|| "max".to_string(), |mb| mb.saturating_mul(MB).to_string());
+        let used = || read_u64(&parent.join("memory.current")).map(|b| b / MB);
+        let used_before_mb = used();
+        let kills_before = oom_kills(parent);
         if let Err(e) = std::fs::write(&file, &value) {
             warn!(
                 file = %file.display(),
                 error = %e,
                 "cannot write the agents' memory cap: they keep the one they had"
             );
-            return false;
+            return None;
         }
-        let used_mb = read_u64(&parent.join("memory.current")).map(|b| b / MB);
-        match cap_mb {
-            Some(cap) => {
-                info!(
-                    cap_mb = cap,
-                    host_mb, used_mb, "memory cap of all agents together applied"
-                );
-                if used_mb.is_some_and(|used| used > cap) {
-                    warn!(
-                        cap_mb = cap,
-                        used_mb,
-                        "the agents use more than the new cap: the kernel reclaims their memory \
-                         and then OOM-kills processes inside the agents' cgroups only"
-                    );
-                }
-                if host_mb.is_some_and(|host| cap > host) {
-                    info!(
-                        cap_mb = cap,
-                        host_mb, "the agents' memory cap is above the host's memory"
-                    );
-                }
-            }
-            None => info!(host_mb, used_mb, "no memory cap of all agents together"),
-        }
-        true
+        let written = Written {
+            cap_mb,
+            used_before_mb,
+            used_after_mb: used(),
+            killed: oom_kills(parent)
+                .zip(kills_before)
+                .map_or(0, |(after, before)| after.saturating_sub(before)),
+        };
+        log_written(&written, host_mb);
+        Some(written)
     }
 
     /// The cap in force and what the agents use, when they have cgroups.
@@ -137,6 +171,57 @@ impl Cap {
     }
 }
 
+fn log_written(w: &Written, host_mb: Option<u64>) {
+    let Some(cap) = w.cap_mb else {
+        info!(
+            host_mb,
+            used_mb = w.used_after_mb,
+            "no memory cap of all agents together"
+        );
+        return;
+    };
+    info!(
+        cap_mb = cap,
+        host_mb,
+        used_before_mb = w.used_before_mb,
+        used_after_mb = w.used_after_mb,
+        "memory cap of all agents together applied"
+    );
+    if w.killed > 0 {
+        warn!(
+            cap_mb = cap,
+            used_before_mb = w.used_before_mb,
+            used_after_mb = w.used_after_mb,
+            killed = w.killed,
+            "the new cap was below what the agents used: the kernel reclaimed their memory and \
+             OOM-killed processes inside the agents' cgroups to bring them under it"
+        );
+    } else if w.used_before_mb.is_some_and(|used| used > cap) {
+        info!(
+            cap_mb = cap,
+            used_before_mb = w.used_before_mb,
+            used_after_mb = w.used_after_mb,
+            "the new cap was below what the agents used: the kernel reclaimed their memory to \
+             bring them under it"
+        );
+    }
+    if host_mb.is_some_and(|host| cap > host) {
+        info!(
+            cap_mb = cap,
+            host_mb, "the agents' memory cap is above the host's memory"
+        );
+    }
+}
+
+/// `oom_kill` of the cgroup's `memory.events`: processes the OOM killer
+/// ended in it and below.
+fn oom_kills(cgroup: &Path) -> Option<u64> {
+    std::fs::read_to_string(cgroup.join("memory.events"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill ")?.trim().parse().ok())
+}
+
 /// The host's memory in MB, from `meminfo`.
 fn host_memory_mb(meminfo: &Path) -> Option<u64> {
     std::fs::read_to_string(meminfo)
@@ -149,8 +234,8 @@ fn read_u64(path: &Path) -> Option<u64> {
 }
 
 /// Lower the gateway's `oom_score_adj` to [`GATEWAY_OOM_SCORE_ADJ`] unless
-/// it is lower already. That takes root; without it the gateway goes on
-/// as it is.
+/// it is lower already. That takes `CAP_SYS_RESOURCE` in the host's user
+/// namespace; without it the gateway goes on as it is.
 pub fn protect_gateway() {
     protect_at(Path::new("/proc/self/oom_score_adj"));
 }
@@ -185,8 +270,10 @@ fn protect_at(file: &Path) -> Option<i32> {
         Err(e) => {
             warn!(
                 error = %e,
-                "cannot lower the gateway's oom_score_adj (it takes root): a host out of memory \
-                 may kill the gateway before an agent"
+                "cannot lower the gateway's oom_score_adj: that takes CAP_SYS_RESOURCE in the \
+                 host's user namespace, which root in an unprivileged container does not have. \
+                 A host out of memory may kill the gateway before an agent, and agents, which \
+                 start at +500 still, can lower theirs back as far as the gateway's"
             );
             now
         }
@@ -216,10 +303,7 @@ pub(crate) fn test_cap(host_mb: u64, used_mb: u64) -> (Cap, PathBuf) {
         format!("MemTotal: {} kB\nMemFree: 1 kB\n", host_mb * 1024),
     )
     .expect("meminfo");
-    let cap = Cap {
-        parent: Some(parent.clone()),
-        meminfo,
-    };
+    let cap = Cap::at(Some(parent.clone()), meminfo);
     (cap, parent)
 }
 
@@ -237,7 +321,7 @@ mod tests {
     #[test]
     fn the_cap_is_written_and_a_bad_one_keeps_the_previous() {
         let (cap, parent) = test_cap(8192, 100);
-        assert!(cap.apply(&AgentsMemory::default()));
+        assert!(cap.apply(&AgentsMemory::default()).is_some());
         assert_eq!(max(&parent), (7168 * MB).to_string());
         assert_eq!(
             cap.reading(),
@@ -251,34 +335,70 @@ mod tests {
             memory_reserve_mb: 8192,
             ..AgentsMemory::default()
         };
-        assert!(!cap.apply(&reserve_all));
+        assert!(cap.apply(&reserve_all).is_none());
         let too_small = AgentsMemory {
             memory_total_mb: MemoryTotal::Mb(64),
             ..AgentsMemory::default()
         };
-        assert!(!cap.apply(&too_small));
+        assert!(cap.apply(&too_small).is_none());
         assert_eq!(max(&parent), (7168 * MB).to_string(), "kept");
 
         let set = AgentsMemory {
             memory_total_mb: MemoryTotal::Mb(2048),
             ..AgentsMemory::default()
         };
-        assert!(cap.apply(&set));
+        assert!(cap.apply(&set).is_some());
         assert_eq!(max(&parent), (2048 * MB).to_string());
 
         let none = AgentsMemory {
             memory_total_mb: MemoryTotal::Mb(0),
             ..AgentsMemory::default()
         };
-        assert!(cap.apply(&none));
+        assert!(cap.apply(&none).is_some());
         assert_eq!(max(&parent), "max");
         assert_eq!(cap.reading().unwrap().limit_bytes, None);
     }
 
     #[test]
+    fn a_write_says_what_the_agents_used_and_lost() {
+        let (cap, parent) = test_cap(8192, 3000);
+        std::fs::write(
+            parent.join("memory.events"),
+            "low 0\nhigh 0\nmax 4\noom 1\noom_kill 2\noom_group_kill 0\n",
+        )
+        .unwrap();
+        assert_eq!(oom_kills(&parent), Some(2));
+        let set = AgentsMemory {
+            memory_total_mb: MemoryTotal::Mb(2048),
+            ..AgentsMemory::default()
+        };
+        assert_eq!(
+            cap.apply(&set),
+            Some(Written {
+                cap_mb: Some(2048),
+                used_before_mb: Some(3000),
+                used_after_mb: Some(3000),
+                killed: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn reloads_write_the_latest_settings() {
+        let (cap, parent) = test_cap(8192, 0);
+        let cap = Arc::new(cap);
+        cap.reload(AgentsMemory {
+            memory_total_mb: MemoryTotal::Mb(1024),
+            ..AgentsMemory::default()
+        });
+        assert_eq!(max(&parent), (1024 * MB).to_string());
+        assert!(lock(&cap.latest).is_none());
+    }
+
+    #[test]
     fn without_agent_cgroups_nothing_is_capped() {
         let cap = Cap::none();
-        assert!(!cap.apply(&AgentsMemory::default()));
+        assert!(cap.apply(&AgentsMemory::default()).is_none());
         assert_eq!(cap.reading(), None);
     }
 

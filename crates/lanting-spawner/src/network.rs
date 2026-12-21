@@ -101,7 +101,9 @@ fn root_owned_dir(dir: &Path) -> bool {
 }
 
 fn tool(name: &str) -> Result<Command> {
-    Ok(Command::new(resolve_tool(name)?))
+    let mut cmd = Command::new(resolve_tool(name)?);
+    crate::ns_setup::with_agent_oom_score(&mut cmd);
+    Ok(cmd)
 }
 
 /// Default first / second octet for the per-agent /30 pool.

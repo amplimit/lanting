@@ -433,9 +433,10 @@ const AGENT_OOM_SCORE_ADJ_TEXT: &[u8] = b"500";
 
 /// Set the calling process's `oom_score_adj` to [`AGENT_OOM_SCORE_ADJ`],
 /// which everything it forks inherits. Call it between fork and exec,
-/// before the user namespace is unshared: written with the gateway's
-/// `CAP_SYS_RESOURCE` (as root), it is also the least the agent may set
-/// again without that capability. A failure is written to stderr, which
+/// before the user namespace is unshared and before the ids change:
+/// written with `CAP_SYS_RESOURCE` in the host's user namespace (a root
+/// gateway on the host, not root in an unprivileged container), it is
+/// also the least the process may set again without that capability. A failure is written to stderr, which
 /// the gateway logs as the agent's, and the agent keeps the gateway's.
 /// Async-signal-safe.
 pub fn raise_oom_score() {
@@ -443,9 +444,28 @@ pub fn raise_oom_score() {
     let set = unsafe { write_proc_file(c"/proc/self/oom_score_adj", AGENT_OOM_SCORE_ADJ_TEXT) };
     if set.is_err() {
         const NOTE: &[u8] =
-            b"lanting: cannot set the agent's oom_score_adj; it keeps the gateway's\n";
+            b"lanting: cannot raise oom_score_adj; the process keeps the gateway's\n";
         // SAFETY: writes a static buffer to stderr.
         let _ = unsafe { libc::write(libc::STDERR_FILENO, NOTE.as_ptr().cast(), NOTE.len()) };
+    }
+}
+
+/// Have the process `cmd` starts, and all it forks, begin with
+/// [`AGENT_OOM_SCORE_ADJ`] instead of the gateway's low score (issue #514):
+/// for every process the gateway runs, so that only the gateway is spared
+/// when the host runs out of memory. A `pre_exec` closure: register it
+/// before any that changes credentials, so that under a root gateway it
+/// also sets the least the process may lower it to. `Command::uid` and
+/// `Command::gid` change them before every closure; change them in a
+/// closure instead.
+pub fn with_agent_oom_score(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: raise_oom_score is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            raise_oom_score();
+            Ok(())
+        });
     }
 }
 

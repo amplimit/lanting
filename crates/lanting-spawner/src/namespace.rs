@@ -179,7 +179,9 @@ impl NamespaceSpawner {
                 return SliceUnit::Unknown;
             }
         };
-        let query = Command::new(systemctl)
+        let mut show = Command::new(systemctl);
+        ns_setup::with_agent_oom_score(show.as_std_mut());
+        let query = show
             .args(["show", "--property=ActiveState", "--value", RETIRED_PARENT])
             .kill_on_drop(true)
             .output();
@@ -989,7 +991,9 @@ async fn hand_over(dir: &Path, id: u32) -> Result<()> {
     }
     let chown = crate::network::resolve_tool("chown")
         .map_err(|e| SpawnerError::Spawn(format!("cannot hand {} over: {e}", dir.display())))?;
-    let out = Command::new(chown)
+    let mut cmd = Command::new(chown);
+    ns_setup::with_agent_oom_score(cmd.as_std_mut());
+    let out = cmd
         .args(["-R", "-P", "-h", &format!("{id}:{id}"), "--"])
         .arg(dir)
         .kill_on_drop(true)

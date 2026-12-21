@@ -508,6 +508,9 @@ fn check_agents_memory(cfg: &CliConfig) -> Verdict {
                             .to_str()
                             .is_some_and(|n| n.starts_with(lanting_core::AGENT_CGROUP_PREFIX))
                 })
+                // An agent's cgroup outlives it until the gateway clears it:
+                // only those with a process in them count.
+                .filter(|e| read(&e.path().join("cgroup.events")).is_some_and(|ev| populated(&ev)))
                 .filter_map(|e| limit(&e.path()))
                 .collect()
         },
@@ -523,6 +526,11 @@ fn check_agents_memory(cfg: &CliConfig) -> Verdict {
     let (v, msg) = agents_memory_verdict(&probe);
     line(v, "agents' memory", &msg);
     v
+}
+
+/// Whether a cgroup's `cgroup.events` says a process is in it or below.
+fn populated(events: &str) -> bool {
+    events.lines().any(|l| l.trim() == "populated 1")
 }
 
 fn agents_memory_verdict(p: &MemoryProbe) -> (Verdict, String) {
@@ -1007,6 +1015,13 @@ mod tests {
             used_bytes: Some(300 * MB),
             agents,
         }
+    }
+
+    #[test]
+    fn only_cgroups_with_a_process_count() {
+        assert!(populated("populated 1\nfrozen 0\n"));
+        assert!(!populated("populated 0\nfrozen 0\n"));
+        assert!(!populated(""));
     }
 
     #[test]
