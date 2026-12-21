@@ -50,6 +50,11 @@ Delegate=yes
 # cgroup); each agent exits when its connection to the gateway closes.
 Restart=on-failure
 RestartSec=5
+# A process of the gateway's own (the page converter of web_fetch, a
+# wake-check, `claude -p`) killed by the OOM killer is not a failure of the
+# gateway: without this, systemd stops the whole unit when one is
+# (OOMPolicy=stop is the default for services).
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target

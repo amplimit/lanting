@@ -192,6 +192,9 @@ impl LlmProvider for ClaudeCliProvider {
             ProviderError::Transport(format!("writing the prompt for {command}: {e}"))
         })?;
         let mut cmd = tokio::process::Command::new(command);
+        // Killed before the gateway when the host runs out of memory.
+        #[cfg(target_os = "linux")]
+        lanting_spawner::ns_setup::with_agent_oom_score(cmd.as_std_mut());
         cmd.args(arguments(request, &system))
             .current_dir(&dir.path)
             .env_clear()

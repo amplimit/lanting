@@ -142,6 +142,16 @@ pub struct GatewayConfig {
     /// #233), hot-reloaded; an agent gets it at its next start.
     #[serde(default)]
     pub secrets: SecretsConfig,
+    /// `[agents]`: the memory all agents share (issue #514), hot-reloaded.
+    ///
+    /// TOML form:
+    /// ```toml
+    /// [agents]
+    /// memory_total_mb = "auto"   # or MB; 0 for no cap
+    /// memory_reserve_mb = 1024   # what "auto" leaves of the host
+    /// ```
+    #[serde(default)]
+    pub agents: lanting_core::AgentsMemory,
     /// What channel bots tell senders who are not paired yet, per channel
     /// and account (issue #183), hot-reloaded.
     #[serde(default)]
@@ -1324,6 +1334,7 @@ impl Default for GatewayConfig {
             tasks: TasksConfig::default(),
             dreaming: crate::dreaming::Defaults::default(),
             secrets: SecretsConfig::default(),
+            agents: lanting_core::AgentsMemory::default(),
             channel_texts: ChannelTexts::default(),
             transcription: None,
             video: None,

@@ -18,6 +18,9 @@
 //! - Database schema out of sync (migration didn't run).
 //! - An agent the gateway gave up restarting, with what its runtime
 //!   printed before it exited.
+//! - `[agents] memory_total_mb` the gateway cannot apply, or the memory
+//!   limits of the agents running now adding up to more than the agents'
+//!   cap (or the host).
 //! - Gateway is up but no listen socket (rare, but happens when the
 //!   OS denies bind).
 
@@ -84,6 +87,8 @@ pub async fn run() -> anyhow::Result<()> {
     let v = check_cgroup_v2();
     mark!(v);
     let v = check_cgroup_parent();
+    mark!(v);
+    let v = check_agents_memory(&cfg);
     mark!(v);
     let v = check_network_tools();
     mark!(v);
@@ -455,6 +460,155 @@ fn check_cgroup_parent() -> Verdict {
         (Verdict::Ok, Verdict::Warn) => Verdict::Warn,
         _ => v,
     }
+}
+
+const MB: u64 = 1024 * 1024;
+
+/// What doctor reads of the agents' memory (issue #514).
+#[derive(Debug)]
+struct MemoryProbe {
+    host_mb: Option<u64>,
+    /// The cap in MB `[agents]` comes to, `None` for none.
+    configured: Result<Option<u64>, String>,
+    /// Whether the agents' parent cgroup is there: the gateway made it.
+    parent: bool,
+    /// Its `memory.max` in bytes, `None` for none.
+    applied: Option<u64>,
+    /// Its `memory.current`.
+    used_bytes: Option<u64>,
+    /// The `memory.max` of each running agent's cgroup, `None` for none.
+    agents: Vec<Option<u64>>,
+}
+
+/// The memory all agents share: the cap config.toml comes to, the cap
+/// in force and what the agents use (`memory.max` and `memory.current` of
+/// their parent cgroup), and whether their limits add up to more. An
+/// agent's limit comes from its role, team and own settings, which the
+/// gateway combines; doctor adds up the `memory.max` of the agents'
+/// cgroups instead, which only running agents have.
+fn check_agents_memory(cfg: &CliConfig) -> Verdict {
+    let root = Path::new(CGROUP_ROOT);
+    if !cfg!(target_os = "linux") || !root.join("cgroup.controllers").exists() {
+        return Verdict::Ok;
+    }
+    let read = |path: &Path| std::fs::read_to_string(path).ok();
+    let host_mb = read(Path::new("/proc/meminfo")).and_then(|m| lanting_core::mem_total_mb(&m));
+    let parent = root.join(lanting_core::AGENT_CGROUP_PARENT);
+    let limit = |cgroup: &Path| {
+        read(&cgroup.join("memory.max")).and_then(|m| lanting_core::memory_max_bytes(&m).ok())
+    };
+    let agents = std::fs::read_dir(&parent).map_or_else(
+        |_| Vec::new(),
+        |entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.path().is_dir()
+                        && e.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with(lanting_core::AGENT_CGROUP_PREFIX))
+                })
+                // An agent's cgroup outlives it until the gateway clears it:
+                // only those with a process in them count.
+                .filter(|e| read(&e.path().join("cgroup.events")).is_some_and(|ev| populated(&ev)))
+                .filter_map(|e| limit(&e.path()))
+                .collect()
+        },
+    );
+    let probe = MemoryProbe {
+        host_mb,
+        configured: cfg.agents.cap_mb(host_mb),
+        parent: parent.is_dir(),
+        applied: limit(&parent).flatten(),
+        used_bytes: read(&parent.join("memory.current")).and_then(|m| m.trim().parse().ok()),
+        agents,
+    };
+    let (v, msg) = agents_memory_verdict(&probe);
+    line(v, "agents' memory", &msg);
+    v
+}
+
+/// Whether a cgroup's `cgroup.events` says a process is in it or below.
+fn populated(events: &str) -> bool {
+    events.lines().any(|l| l.trim() == "populated 1")
+}
+
+fn agents_memory_verdict(p: &MemoryProbe) -> (Verdict, String) {
+    let mb = |bytes: u64| bytes / MB;
+    let host = p.host_mb.map_or_else(
+        || "the host's memory unknown".to_string(),
+        |h| format!("host {h} MB"),
+    );
+    let mut msg = String::new();
+    let mut verdict = Verdict::Ok;
+    // The cap in force: the parent's when the gateway made it, else the
+    // one it would apply.
+    let cap_bytes = if p.parent {
+        p.applied
+    } else {
+        p.configured
+            .clone()
+            .ok()
+            .flatten()
+            .map(|c| c.saturating_mul(MB))
+    };
+    match cap_bytes {
+        Some(cap) => msg.push_str(&format!("cap {} MB ({host})", mb(cap))),
+        None => msg.push_str(&format!("no cap ({host})")),
+    }
+    if let Some(used) = p.used_bytes {
+        msg.push_str(&format!(", agents use {} MB", mb(used)));
+    }
+    match &p.configured {
+        Err(e) => {
+            verdict = Verdict::Warn;
+            msg.push_str(&format!(
+                "; [agents] in config.toml is not applied: {e}; the gateway keeps the cap it had"
+            ));
+        }
+        Ok(configured) if p.parent && configured.map(|c| c.saturating_mul(MB)) != p.applied => {
+            msg.push_str(&format!(
+                "; config.toml comes to {}, which the gateway applies when it starts or \
+                 reloads its config",
+                configured.map_or_else(|| "no cap".to_string(), |c| format!("{c} MB"))
+            ));
+        }
+        Ok(_) => {}
+    }
+    if !p.parent {
+        msg.push_str("; no agent cgroups yet");
+        return (verdict, msg);
+    }
+    if p.agents.is_empty() {
+        msg.push_str("; no agent runs now");
+        return (verdict, msg);
+    }
+    let unlimited = p.agents.iter().filter(|a| a.is_none()).count();
+    let sum: u64 = p.agents.iter().flatten().sum();
+    let total = cap_bytes.or_else(|| p.host_mb.map(|h| h.saturating_mul(MB)));
+    let against = if cap_bytes.is_some() {
+        "the cap"
+    } else {
+        "the host's memory"
+    };
+    msg.push_str(&format!(
+        "; the limits of the {} running agent(s) add up to {} MB",
+        p.agents.len(),
+        mb(sum)
+    ));
+    if unlimited > 0 {
+        verdict = Verdict::Warn;
+        msg.push_str(&format!(
+            ", and {unlimited} of them have none: together they can take more than {against}"
+        ));
+    } else if total.is_some_and(|t| sum > t) {
+        verdict = Verdict::Warn;
+        msg.push_str(&format!(
+            ", more than {against}: agents rarely peak together, but if they do, the kernel \
+             reclaims their memory and then OOM-kills inside their cgroups"
+        ));
+    }
+    (verdict, msg)
 }
 
 /// `lanting_spawner::cgroup::RETIRED_PARENT`; the CLI does not link the spawner.
@@ -851,6 +1005,86 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    fn memory(agents: Vec<Option<u64>>) -> MemoryProbe {
+        MemoryProbe {
+            host_mb: Some(8192),
+            configured: Ok(Some(7168)),
+            parent: true,
+            applied: Some(7168 * MB),
+            used_bytes: Some(300 * MB),
+            agents,
+        }
+    }
+
+    #[test]
+    fn only_cgroups_with_a_process_count() {
+        assert!(populated("populated 1\nfrozen 0\n"));
+        assert!(!populated("populated 0\nfrozen 0\n"));
+        assert!(!populated(""));
+    }
+
+    #[test]
+    fn agents_limits_past_the_cap_warn() {
+        let (v, msg) = agents_memory_verdict(&memory(vec![Some(1536 * MB); 4]));
+        assert!(matches!(v, Verdict::Ok), "{msg}");
+        assert!(
+            msg.contains("cap 7168 MB (host 8192 MB), agents use 300 MB"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("4 running agent(s) add up to 6144 MB"),
+            "{msg}"
+        );
+
+        let (v, msg) = agents_memory_verdict(&memory(vec![Some(1536 * MB); 5]));
+        assert!(matches!(v, Verdict::Warn), "{msg}");
+        assert!(msg.contains("7680 MB, more than the cap"), "{msg}");
+
+        let (v, msg) = agents_memory_verdict(&memory(vec![Some(512 * MB), None]));
+        assert!(matches!(v, Verdict::Warn), "{msg}");
+        assert!(msg.contains("1 of them have none"), "{msg}");
+
+        let (v, msg) = agents_memory_verdict(&memory(Vec::new()));
+        assert!(matches!(v, Verdict::Ok), "{msg}");
+        assert!(msg.contains("no agent runs now"), "{msg}");
+    }
+
+    #[test]
+    fn without_a_cap_agents_limits_are_held_against_the_host() {
+        let mut p = memory(vec![Some(4096 * MB), Some(4097 * MB)]);
+        p.configured = Ok(None);
+        p.applied = None;
+        let (v, msg) = agents_memory_verdict(&p);
+        assert!(matches!(v, Verdict::Warn), "{msg}");
+        assert!(msg.starts_with("no cap (host 8192 MB)"), "{msg}");
+        assert!(msg.contains("more than the host's memory"), "{msg}");
+    }
+
+    #[test]
+    fn a_cap_the_gateway_cannot_apply_warns() {
+        let mut p = memory(Vec::new());
+        p.configured = Err("memory_total_mb = 64 is below the smallest cap".into());
+        let (v, msg) = agents_memory_verdict(&p);
+        assert!(matches!(v, Verdict::Warn), "{msg}");
+        assert!(
+            msg.contains("is not applied: memory_total_mb = 64"),
+            "{msg}"
+        );
+
+        let mut p = memory(Vec::new());
+        p.configured = Ok(Some(4096));
+        let (v, msg) = agents_memory_verdict(&p);
+        assert!(matches!(v, Verdict::Ok), "{msg}");
+        assert!(msg.contains("config.toml comes to 4096 MB"), "{msg}");
+
+        let mut p = memory(Vec::new());
+        p.parent = false;
+        p.applied = None;
+        let (_, msg) = agents_memory_verdict(&p);
+        assert!(msg.starts_with("cap 7168 MB"), "{msg}");
+        assert!(msg.contains("no agent cgroups yet"), "{msg}");
+    }
 
     #[test]
     fn failed_agents_are_listed_with_what_their_runtime_said() {

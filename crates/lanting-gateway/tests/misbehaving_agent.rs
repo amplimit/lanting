@@ -4,9 +4,10 @@
 //!
 //! The tests run the gateway with the subprocess spawner and a stand-in
 //! runtime that never connects, so the test can connect in its place. The
-//! `#[ignore]`d test needs root and the namespace spawner, where the agent's
-//! cgroup decides who may connect as it; the NamespaceSpawner CI job runs
-//! it with `--ignored`.
+//! `#[ignore]`d tests need root: one the namespace spawner, where the agent's
+//! cgroup decides who may connect as it, and one the agents' oom_score_adj,
+//! which a process cannot lower once it has given up root; the
+//! NamespaceSpawner CI job runs them with `--ignored`.
 
 #![cfg(target_os = "linux")]
 
@@ -1002,4 +1003,53 @@ async fn under_isolation_only_the_agents_cgroup_may_connect_as_it() {
             .send()
             .await;
     }
+}
+
+/// What a process the gateway starts does with its `oom_score_adj`
+/// (issue #514): it starts at the agents' +500, written while it is still
+/// root, and once its ids are an unprivileged user's it may raise it but
+/// not lower it below +500, nor back to the gateway's -900.
+#[test]
+#[ignore = "needs root; run by the NamespaceSpawner CI job"]
+fn a_process_that_gave_up_root_cannot_lower_its_oom_score() {
+    // SAFETY: geteuid has no preconditions.
+    assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
+    const NOBODY: u32 = 65534;
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c").arg(
+        "cat /proc/self/oom_score_adj; \
+         echo 600 > /proc/self/oom_score_adj && echo raised; \
+         echo 499 > /proc/self/oom_score_adj 2>/dev/null || echo refused; \
+         echo -900 > /proc/self/oom_score_adj 2>/dev/null || echo refused; \
+         cat /proc/self/oom_score_adj",
+    );
+    cmd.current_dir("/");
+    // As the gateway runs: at -900, written with CAP_SYS_RESOURCE.
+    // SAFETY: open, write and close of a constant path and constant
+    // bytes, async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let written = libc::write(fd, b"-900".as_ptr().cast(), 4);
+            libc::close(fd);
+            if written != 4 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    // As the gateway starts a wake-check.
+    lanting_spawner::ns_setup::require_agent_oom_score(&mut cmd);
+    lanting_spawner::ns_setup::drop_ids(&mut cmd, NOBODY, NOBODY);
+    let out = cmd.output().expect("sh");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        ["500", "raised", "refused", "refused", "600"],
+        "{stdout}"
+    );
 }

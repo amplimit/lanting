@@ -6,6 +6,7 @@ mod agent_files;
 mod agent_registry;
 mod agent_requests;
 mod agent_socket;
+mod agents_memory;
 mod api;
 mod audit;
 mod auth;
@@ -193,6 +194,8 @@ struct AppState {
     pub workspace_browse: Arc<std::sync::atomic::AtomicBool>,
     /// `[tasks] enabled`, hot-reloaded (issue #465).
     pub tasks_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// The agents' memory cap, for the metrics (issue #514).
+    pub agents_memory: Arc<agents_memory::Cap>,
     /// `[dreaming]`, hot-reloaded: passes' defaults (issue #336).
     pub dreaming: Arc<ArcSwap<dreaming::Defaults>>,
     /// `[channel_texts]`, hot-reloaded: what channel bots tell senders
@@ -265,6 +268,10 @@ async fn serve() -> anyhow::Result<()> {
         );
     }
     init_tracing();
+    // Before any agent starts: a host short of memory kills an agent's
+    // process before the gateway (issue #514).
+    #[cfg(target_os = "linux")]
+    agents_memory::protect_gateway();
 
     let mut cfg = GatewayConfig::load().context("loading gateway config")?;
     policy_resolver::set_operator_blocked_domains(cfg.network.blocked_domains.clone());
@@ -552,7 +559,22 @@ async fn serve() -> anyhow::Result<()> {
             None
         }
     };
-    let reload_handles = ReloadHandles::from_config(&cfg);
+    // The memory all agents share (issue #514), on their parent cgroup
+    // when they have one.
+    let agents_cap = Arc::new(if isolated_agent_pool.is_some() {
+        agents_memory::Cap::new(agents_memory::parent_cgroup())
+    } else {
+        agents_memory::Cap::none()
+    });
+    // Off the runtime: a cap below what agents left running use is written
+    // once the kernel has brought them under it.
+    {
+        let (cap, settings) = (Arc::clone(&agents_cap), cfg.agents);
+        if let Err(e) = tokio::task::spawn_blocking(move || cap.apply(&settings)).await {
+            warn!(error = %e, "writing the agents' memory cap failed");
+        }
+    }
+    let reload_handles = ReloadHandles::from_config(&cfg).with_agents_memory(agents_cap);
     let allowed_origins = reload_handles.allowed_origins.clone();
     let models = reload_handles.models.clone();
     let workspace_browse = reload_handles.workspace_browse.clone();
@@ -666,6 +688,7 @@ async fn serve() -> anyhow::Result<()> {
         models: models.clone(),
         workspace_browse,
         tasks_enabled: reload_handles.tasks_enabled.clone(),
+        agents_memory: reload_handles.agents_memory.clone(),
         dreaming: dreaming_defaults,
         channel_texts,
         transcription,

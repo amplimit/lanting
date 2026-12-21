@@ -45,6 +45,7 @@ Dashboard 的 **usage** 页面（`GET /usage?days=30`）显示调用者的模型
 
 - `lanting_build_info{version}`、`lanting_uptime_seconds`；
 - `lanting_agents_connected` 和 `lanting_channel_adapters_connected`，当前值；
+- `lanting_agents_memory_limit_bytes` 和 `lanting_agents_memory_bytes`，所有 Agent 共同的内存上限及其当前用量（其父 cgroup 的 `memory.max` 和 `memory.current`；未设上限时为 `+Inf`，见 [Agent 的内存](configuration.md#agents-memory)）；Agent 没有 cgroup 时不提供；
 - `lanting_llm_calls_total{provider, model, outcome}`，为 Agent 发起的 LLM 调用，对提供商的每次调用只计一次，无论尝试了多少个凭据（网关缩短后重新发送的请求会再计一次；`web_fetch` 尝试的每个模型也各计一次）。通过 OpenRouter 进行的网页搜索不计入此处，网关自身的调用（例如检查模型）也不计入。`outcome` 为 `ok`、`no_credential`、`unavailable`、`upstream_error`、`transport_error`、`budget_exhausted` 或 `other_error`；
 - `lanting_llm_tokens_total{provider, model, direction}`，有应答的调用的输入 token（含缓存读取和写入）和输出 token；
 - `lanting_channel_messages_total{channel, direction}`，适配器传入的消息（全部，包括被拒绝的）以及写给适配器的回复（分段发送的回复每段都计数；适配器重连后重写的回复只计一次）；

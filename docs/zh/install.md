@@ -63,7 +63,7 @@ journalctl -u lanting -f
 
 保持 `/etc/lanting/lanting.env` 的权限为 0600、属主为 root，并用编辑器写入密钥，而不要用 `echo`——后者会把它留在 shell 历史中。systemd 会按字面解析单引号内的值；值中不能包含 `'` 或 `\`。
 
-Agent 的 cgroup 为 `/sys/fs/cgroup/lanting/agent-<id>`。网关自己创建这个顶层 cgroup 并把 Agent 移入其中，位于 unit 自身的 cgroup 之外，因此这不是 systemd 委派；`Delegate=yes` 只是让 cpu、memory 和 pids 控制器从根 cgroup 起一路保持启用。`lanting` 不是 unit 名，因此 systemd 不会干涉该 cgroup。旧版网关使用 `/sys/fs/cgroup/havn.slice`：启动时，网关会杀掉仍在其中运行的 Agent，删除它们的 cgroup，并删除 `havn.slice` 本身，除非 systemd 有一个活动的 `havn.slice` unit 或其中还有其他东西。本地修改请放在 drop-in 中（`systemctl edit lanting`），而不要编辑已安装的文件，重新安装会覆盖它。
+Agent 的 cgroup 为 `/sys/fs/cgroup/lanting/agent-<id>`。网关自己创建这个顶层 cgroup 并把 Agent 移入其中，位于 unit 自身的 cgroup 之外，因此这不是 systemd 委派；`Delegate=yes` 只是让 cpu、memory 和 pids 控制器从根 cgroup 起一路保持启用。`lanting` 不是 unit 名，因此 systemd 不会干涉该 cgroup。旧版网关使用 `/sys/fs/cgroup/havn.slice`：启动时，网关会杀掉仍在其中运行的 Agent，删除它们的 cgroup，并删除 `havn.slice` 本身，除非 systemd 有一个活动的 `havn.slice` unit 或其中还有其他东西。本地修改请放在 drop-in 中（`systemctl edit lanting`），而不要编辑已安装的文件，重新安装会覆盖它。自 0.4.3 起，该 unit 带有 `OOMPolicy=continue`：网关自己运行的进程（`web_fetch` 的页面转换程序、唤醒检查、`claude -p`）被 OOM killer 终止时，不会被当作网关故障；而 systemd 对服务的默认做法是停止整个 unit。`lanting update` 不会用发行版的 unit 覆盖你的 unit，因此请在已有的 unit 中用 drop-in 加上它：`[Service]` 和 `OOMPolicy=continue`，然后运行 `systemctl daemon-reload`。
 
 <a id="upgrading"></a>
 ## 升级

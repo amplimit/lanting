@@ -344,6 +344,139 @@ pub fn agent_cgroup(agent_id: impl std::fmt::Display) -> String {
     format!("/{AGENT_CGROUP_PARENT}/{AGENT_CGROUP_PREFIX}{agent_id}")
 }
 
+/// The smallest memory cap of all agents together (issue #514): the memory
+/// limit of one agent of the default policy. A smaller total is taken for a
+/// mistake, not applied.
+pub const AGENTS_MEMORY_FLOOR_MB: u64 = 512;
+
+/// What `memory_total_mb = "auto"` leaves of the host, unless
+/// `memory_reserve_mb` says otherwise.
+pub const AGENTS_MEMORY_RESERVE_MB: u64 = 1024;
+
+/// `[agents]` in config.toml (issue #514): the memory all agents share,
+/// written to the `memory.max` of [`AGENT_CGROUP_PARENT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentsMemory {
+    pub memory_total_mb: MemoryTotal,
+    pub memory_reserve_mb: u64,
+}
+
+impl Default for AgentsMemory {
+    fn default() -> Self {
+        Self {
+            memory_total_mb: MemoryTotal::Auto,
+            memory_reserve_mb: AGENTS_MEMORY_RESERVE_MB,
+        }
+    }
+}
+
+/// `memory_total_mb`: `"auto"`, or MB (0 for no cap).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemoryTotal {
+    /// The host's memory less `memory_reserve_mb`.
+    #[default]
+    Auto,
+    Mb(u64),
+}
+
+impl Serialize for MemoryTotal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Mb(mb) => serializer.serialize_u64(*mb),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MemoryTotal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = MemoryTotal;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("\"auto\" or a number of MB (0 for no cap)")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<MemoryTotal, E> {
+                if v == "auto" {
+                    Ok(MemoryTotal::Auto)
+                } else {
+                    Err(E::invalid_value(serde::de::Unexpected::Str(v), &self))
+                }
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<MemoryTotal, E> {
+                Ok(MemoryTotal::Mb(v))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<MemoryTotal, E> {
+                u64::try_from(v)
+                    .map(MemoryTotal::Mb)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Signed(v), &self))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl AgentsMemory {
+    /// The cap in MB on a host of `host_mb` MB (`None` when its memory
+    /// could not be read), or `None` for no cap. `Err` says why the
+    /// settings are not applied.
+    pub fn cap_mb(&self, host_mb: Option<u64>) -> Result<Option<u64>, String> {
+        match self.memory_total_mb {
+            MemoryTotal::Mb(0) => Ok(None),
+            MemoryTotal::Mb(mb) if mb < AGENTS_MEMORY_FLOOR_MB => Err(format!(
+                "memory_total_mb = {mb} is below the smallest cap, {AGENTS_MEMORY_FLOOR_MB} MB \
+                 (0 for no cap)"
+            )),
+            MemoryTotal::Mb(mb) => Ok(Some(mb)),
+            MemoryTotal::Auto => {
+                let host = host_mb.ok_or_else(|| {
+                    "memory_total_mb = \"auto\" needs the host's memory, which could not be \
+                     read from /proc/meminfo; set a number of MB"
+                        .to_string()
+                })?;
+                let reserve = self.memory_reserve_mb;
+                if reserve >= host {
+                    return Err(format!(
+                        "memory_reserve_mb = {reserve} leaves nothing of the host's {host} MB"
+                    ));
+                }
+                let mb = host - reserve;
+                if mb < AGENTS_MEMORY_FLOOR_MB {
+                    return Err(format!(
+                        "memory_total_mb = \"auto\" comes to {mb} MB (the host's {host} MB less \
+                         memory_reserve_mb = {reserve}), below the smallest cap, \
+                         {AGENTS_MEMORY_FLOOR_MB} MB; lower memory_reserve_mb or set \
+                         memory_total_mb = 0 for no cap"
+                    ));
+                }
+                Ok(Some(mb))
+            }
+        }
+    }
+}
+
+/// `MemTotal` of `/proc/meminfo`, in MB.
+pub fn mem_total_mb(meminfo: &str) -> Option<u64> {
+    meminfo.lines().find_map(|line| {
+        let kb = line.strip_prefix("MemTotal:")?.trim().strip_suffix("kB")?;
+        kb.trim().parse::<u64>().ok().map(|kb| kb / 1024)
+    })
+}
+
+/// A cgroup's `memory.max`: bytes, or `None` for `max`; `Err` with the text
+/// when it is neither.
+pub fn memory_max_bytes(raw: &str) -> Result<Option<u64>, String> {
+    match raw.trim() {
+        "max" => Ok(None),
+        bytes => bytes.parse().map(Some).map_err(|_| bytes.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BudgetPolicy {
@@ -1789,6 +1922,99 @@ mod tests {
         for suffix in [".slice", ".service", ".scope"] {
             assert!(!AGENT_CGROUP_PARENT.ends_with(suffix));
         }
+    }
+
+    fn agents(text: &str) -> Result<AgentsMemory, toml::de::Error> {
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(default)]
+            agents: AgentsMemory,
+        }
+        toml::from_str::<File>(text).map(|f| f.agents)
+    }
+
+    #[test]
+    fn agents_memory_reads_auto_a_number_or_nothing() {
+        assert_eq!(agents("").unwrap(), AgentsMemory::default());
+        assert_eq!(
+            agents("[agents]\nmemory_total_mb = \"auto\"\nmemory_reserve_mb = 2048").unwrap(),
+            AgentsMemory {
+                memory_total_mb: MemoryTotal::Auto,
+                memory_reserve_mb: 2048,
+            }
+        );
+        let set = agents("[agents]\nmemory_total_mb = 6144").unwrap();
+        assert_eq!(set.memory_total_mb, MemoryTotal::Mb(6144));
+        assert_eq!(set.memory_reserve_mb, AGENTS_MEMORY_RESERVE_MB);
+        for bad in [
+            "memory_total_mb = \"lots\"",
+            "memory_total_mb = -1",
+            "memory_total_mb = 1.5",
+            "memory_reserve_mb = -1",
+        ] {
+            assert!(agents(&format!("[agents]\n{bad}")).is_err(), "{bad}");
+        }
+        // As the reload's diff sees it.
+        assert_eq!(
+            serde_json::to_value(AgentsMemory::default()).unwrap(),
+            serde_json::json!({"memory_total_mb": "auto", "memory_reserve_mb": 1024})
+        );
+        assert_eq!(
+            serde_json::to_value(set).unwrap()["memory_total_mb"],
+            serde_json::json!(6144)
+        );
+    }
+
+    #[test]
+    fn agents_memory_cap_is_the_host_less_the_reserve_or_what_is_set() {
+        let auto = AgentsMemory::default();
+        assert_eq!(auto.cap_mb(Some(8192)), Ok(Some(7168)));
+        assert_eq!(
+            auto.cap_mb(Some(1024 + AGENTS_MEMORY_FLOOR_MB)),
+            Ok(Some(AGENTS_MEMORY_FLOOR_MB))
+        );
+        assert!(auto.cap_mb(None).unwrap_err().contains("/proc/meminfo"));
+        assert!(
+            auto.cap_mb(Some(1024))
+                .unwrap_err()
+                .contains("leaves nothing")
+        );
+        assert!(
+            auto.cap_mb(Some(512))
+                .unwrap_err()
+                .contains("leaves nothing")
+        );
+        assert!(
+            auto.cap_mb(Some(1500))
+                .unwrap_err()
+                .contains("comes to 476 MB")
+        );
+        let none = AgentsMemory {
+            memory_total_mb: MemoryTotal::Mb(0),
+            ..auto
+        };
+        assert_eq!(none.cap_mb(None), Ok(None));
+        let set = |mb| AgentsMemory {
+            memory_total_mb: MemoryTotal::Mb(mb),
+            memory_reserve_mb: 100_000,
+        };
+        assert_eq!(set(4096).cap_mb(Some(2048)), Ok(Some(4096)));
+        assert_eq!(set(4096).cap_mb(None), Ok(Some(4096)));
+        assert_eq!(
+            set(AGENTS_MEMORY_FLOOR_MB).cap_mb(None),
+            Ok(Some(AGENTS_MEMORY_FLOOR_MB))
+        );
+        assert!(set(100).cap_mb(Some(8192)).unwrap_err().contains("below"));
+    }
+
+    #[test]
+    fn meminfo_and_memory_max_are_read() {
+        let meminfo = "MemTotal:        8130720 kB\nMemFree:          301124 kB\n";
+        assert_eq!(mem_total_mb(meminfo), Some(7940));
+        assert_eq!(mem_total_mb("MemFree: 1 kB\n"), None);
+        assert_eq!(memory_max_bytes("max\n"), Ok(None));
+        assert_eq!(memory_max_bytes("536870912\n"), Ok(Some(536_870_912)));
+        assert!(memory_max_bytes("lots").is_err());
     }
 
     #[test]

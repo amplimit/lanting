@@ -5,6 +5,8 @@
 
 某些 Agent 工作负载需要兰亭未内置于核心的能力（浏览器、代码解释器、厂商 CLI）。兰亭提供通用原语——bind mount、tmpfs mount、seccomp 放行——由外部能力包将它们组合起来。能力包位于独立的仓库中，安装在 `/opt/lanting/<pack>/` 下。`lanting update` 会列出它们但不会更新它们：请运行能力包较新版本的 `setup.sh`（见[升级](install.md#upgrading)）。
 
+Shell 命令会得到 `LANTING_CHAT`，即它们所服务的聊天的 id，在该聊天的每一轮中都相同（没有聊天的轮次中不设置，例如心跳和定时任务）：在命令之间保持状态的能力包工具（例如浏览器的会话）可以为每个聊天各保留一份，而不是让一个 Agent 的所有聊天共用一份。
+
 | 能力包 | 仓库 | 描述 |
 |------|-----------|-------------|
 | Browser | [lanting-pack-browser](https://github.com/amplimit/lanting-pack-browser) | Playwright CLI + Chromium，用于网页浏览 |

@@ -81,17 +81,19 @@ impl AgentSpawner for SubprocessSpawner {
         // which logs it as the agent's and keeps the last lines.
         cmd.stdin(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::piped());
-        // The agent dies with the gateway instead of outliving it, and is
-        // out of reach of the gateway terminal's Ctrl-C.
+        // The agent dies with the gateway instead of outliving it, is out
+        // of reach of the gateway terminal's Ctrl-C, and is killed before
+        // the gateway when the host runs out of memory.
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt as _;
             let gateway_pid = std::process::id().cast_signed();
             // SAFETY: runs between fork and exec and only makes the
-            // async-signal-safe setsid/prctl/getppid calls.
+            // async-signal-safe setsid/open/write/prctl/getppid calls.
             unsafe {
                 cmd.as_std_mut().pre_exec(move || {
                     crate::ns_setup::leave_terminal_session()?;
+                    crate::ns_setup::raise_oom_score();
                     crate::ns_setup::kill_with_parent(Some(gateway_pid))
                 });
             }

@@ -404,36 +404,26 @@ impl CronScheduler {
             .process_group(0)
             .kill_on_drop(true);
 
+        // Killed before the gateway when the host runs out of memory (issue
+        // #514). First, while still root below: a root gateway then also
+        // sets the least the script may lower it to. Its stderr is not
+        // read, so a script whose score cannot be raised is not run (a
+        // wake-check that fails wakes the agent).
+        #[cfg(target_os = "linux")]
+        lanting_spawner::ns_setup::require_agent_oom_score(cmd.as_std_mut());
+
         // Wake-checks run as a dedicated unprivileged UID,
         // distinct from the gateway's. Resolved at startup; only effective
         // when the gateway runs as root (otherwise `setuid` is impossible
-        // and we already logged the downgrade).
-        #[cfg(unix)]
+        // and we already logged the downgrade). The ids change after the
+        // score above.
+        #[cfg(target_os = "linux")]
         if let Some(creds) = self.wakecheck_creds {
-            // std drops supplementary groups itself (setgroups(0, NULL)) when a
-            // root parent sets `uid` without explicit groups; pre_exec closures
-            // run after setuid, so they cannot do it.
+            lanting_spawner::ns_setup::drop_ids(cmd.as_std_mut(), creds.uid, creds.gid);
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        if let Some(creds) = self.wakecheck_creds {
             cmd.uid(creds.uid).gid(creds.gid);
-            let expected_gid = creds.gid;
-            // SAFETY: getgroups into a stack buffer is async-signal-safe and
-            // allocates nothing. std silently ignores EPERM from its own
-            // setgroups (e.g. inside a user namespace with setgroups=deny),
-            // so verify no supplementary group other than the target gid
-            // survived before running the script.
-            unsafe {
-                cmd.pre_exec(move || {
-                    let mut groups = [0 as libc::gid_t; 64];
-                    let n = libc::getgroups(64, groups.as_mut_ptr());
-                    if n < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    let n = usize::try_from(n).unwrap_or(0);
-                    if groups[..n].iter().any(|g| *g != expected_gid) {
-                        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
-                    }
-                    Ok(())
-                });
-            }
         }
 
         // stderr goes to /dev/null, so only stdout is ever buffered here.

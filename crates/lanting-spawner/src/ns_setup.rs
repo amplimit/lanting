@@ -423,6 +423,147 @@ pub unsafe fn join_cgroup(cgroup_procs: &CStr) -> io::Result<()> {
     unsafe { write_proc_file(cgroup_procs, b"0") }
 }
 
+/// The `oom_score_adj` an agent's processes start with (issue #514),
+/// instead of the gateway's low one: a host short of memory kills them
+/// before the gateway, the adapters or sshd.
+pub const AGENT_OOM_SCORE_ADJ: i32 = 500;
+
+/// [`AGENT_OOM_SCORE_ADJ`] as written to `/proc/self/oom_score_adj`.
+const AGENT_OOM_SCORE_ADJ_TEXT: &[u8] = b"500";
+
+/// Set the calling process's `oom_score_adj` to [`AGENT_OOM_SCORE_ADJ`],
+/// which everything it forks inherits. Call it between fork and exec,
+/// before the user namespace is unshared and before the ids change:
+/// written with `CAP_SYS_RESOURCE` in the host's user namespace (a root
+/// gateway on the host, not root in an unprivileged container), it is
+/// also the least the process may set again without that capability. A failure is written to stderr, which
+/// the gateway logs as the agent's, and the agent keeps the gateway's.
+/// Async-signal-safe.
+pub fn raise_oom_score() {
+    if set_agent_oom_score().is_err() {
+        const NOTE: &[u8] =
+            b"lanting: cannot raise oom_score_adj; the process keeps the gateway's\n";
+        // SAFETY: writes a static buffer to stderr.
+        let _ = unsafe { libc::write(libc::STDERR_FILENO, NOTE.as_ptr().cast(), NOTE.len()) };
+    }
+}
+
+/// Raise the calling process's `oom_score_adj` to [`AGENT_OOM_SCORE_ADJ`];
+/// one already as high is kept. Async-signal-safe.
+pub fn set_agent_oom_score() -> io::Result<()> {
+    const FILE: &CStr = c"/proc/self/oom_score_adj";
+    // SAFETY: open/read/close of a constant path into a stack buffer.
+    let now = unsafe {
+        let fd = libc::open(FILE.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = [0u8; 16];
+        let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+        let _ = libc::close(fd);
+        usize::try_from(n).ok().and_then(|n| parse_score(&buf[..n]))
+    };
+    if now.is_some_and(|now| now >= AGENT_OOM_SCORE_ADJ) {
+        return Ok(());
+    }
+    // SAFETY: a constant path and constant bytes; see `write_proc_file`.
+    unsafe { write_proc_file(FILE, AGENT_OOM_SCORE_ADJ_TEXT) }
+}
+
+/// An `oom_score_adj` as the kernel writes it, without allocating.
+fn parse_score(raw: &[u8]) -> Option<i32> {
+    let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let (negative, digits) = match raw.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, raw),
+    };
+    if digits.is_empty() || digits.len() > 4 {
+        return None;
+    }
+    let mut value: i32 = 0;
+    for d in digits {
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + i32::from(d - b'0');
+    }
+    Some(if negative { -value } else { value })
+}
+
+/// [`with_agent_oom_score`] for a process whose stderr nobody reads, such as
+/// a wake-check: one whose score cannot be raised is not started, rather
+/// than run silently at the gateway's.
+pub fn require_agent_oom_score(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: set_agent_oom_score is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(set_agent_oom_score);
+    }
+}
+
+/// Have the process `cmd` starts run as `uid` and `gid`, with no
+/// supplementary group, changed in `pre_exec` closures rather than with
+/// `Command::uid`, whose change comes before every closure: so that a
+/// [`with_agent_oom_score`] or [`require_agent_oom_score`] registered
+/// before it writes the score while still root. As std does for `uid`:
+/// supplementary groups dropped (EPERM ignored, as where setgroups is
+/// denied), then the gid, then the uid; then the process is not started if
+/// a supplementary group other than `gid` survived.
+pub fn drop_ids(cmd: &mut std::process::Command, uid: libc::uid_t, gid: libc::gid_t) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: getuid, setgroups, setgid and setuid are async-signal-safe
+    // and take values the closure owns.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::getuid() == 0
+                && libc::setgroups(0, std::ptr::null()) != 0
+                && io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    // SAFETY: getgroups into a stack buffer is async-signal-safe and
+    // allocates nothing.
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut groups = [0 as libc::gid_t; 64];
+            let n = libc::getgroups(64, groups.as_mut_ptr());
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let n = usize::try_from(n).unwrap_or(0);
+            if groups[..n].iter().any(|g| *g != gid) {
+                return Err(io::Error::from_raw_os_error(libc::EPERM));
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Have the process `cmd` starts, and all it forks, begin with
+/// [`AGENT_OOM_SCORE_ADJ`] instead of the gateway's low score (issue #514):
+/// for every process the gateway runs, so that only the gateway is spared
+/// when the host runs out of memory. A `pre_exec` closure: register it
+/// before any that changes credentials, so that under a root gateway it
+/// also sets the least the process may lower it to. `Command::uid` and
+/// `Command::gid` change them before every closure; change them in a
+/// closure instead.
+pub fn with_agent_oom_score(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: raise_oom_score is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            raise_oom_score();
+            Ok(())
+        });
+    }
+}
+
 /// Have the kernel SIGKILL the calling process when its parent dies.
 /// Strictly the kernel watches the parent *thread* that forked us; the
 /// gateway spawns from tokio worker threads, which live as long as the
@@ -1573,6 +1714,40 @@ unsafe fn write_proc_file(path: &CStr, data: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oom_scores_are_read_as_the_kernel_writes_them() {
+        assert_eq!(parse_score(b"500\n"), Some(500));
+        assert_eq!(parse_score(b"-900\n"), Some(-900));
+        assert_eq!(parse_score(b"0"), Some(0));
+        assert_eq!(parse_score(b"-1000\n"), Some(-1000));
+        assert_eq!(parse_score(b""), None);
+        assert_eq!(parse_score(b"-"), None);
+        assert_eq!(parse_score(b"5x0"), None);
+    }
+
+    #[test]
+    fn an_agent_starts_with_a_high_oom_score() {
+        use std::os::unix::process::CommandExt as _;
+        assert_eq!(
+            AGENT_OOM_SCORE_ADJ.to_string().as_bytes(),
+            AGENT_OOM_SCORE_ADJ_TEXT
+        );
+        let mut cmd = std::process::Command::new("cat");
+        cmd.arg("/proc/self/oom_score_adj");
+        // SAFETY: raise_oom_score is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                raise_oom_score();
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("cat");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            AGENT_OOM_SCORE_ADJ.to_string()
+        );
+    }
 
     #[test]
     fn paths_open_without_reading() {

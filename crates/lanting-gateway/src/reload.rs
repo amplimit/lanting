@@ -111,6 +111,16 @@ pub const RULES: &[ReloadRule] = &[
         prefix: "secrets",
         kind: ReloadKind::Hot,
     },
+    // The agents' memory cap (issue #514) is the `memory.max` of their
+    // parent cgroup, written in place with no agent restarted.
+    ReloadRule {
+        prefix: "agents.memory_total_mb",
+        kind: ReloadKind::Hot,
+    },
+    ReloadRule {
+        prefix: "agents.memory_reserve_mb",
+        kind: ReloadKind::Hot,
+    },
     ReloadRule {
         prefix: "channel_texts",
         kind: ReloadKind::Hot,
@@ -269,6 +279,9 @@ pub struct ReloadHandles {
     pub endpoints: Arc<crate::config::Endpoints>,
     /// `update_from_dashboard` and `backups_kept`.
     pub upgrade: Arc<crate::upgrade::Settings>,
+    /// `[agents] memory_total_mb` and `memory_reserve_mb`: where they are
+    /// written.
+    pub agents_memory: Arc<crate::agents_memory::Cap>,
 }
 
 impl ReloadHandles {
@@ -287,14 +300,26 @@ impl ReloadHandles {
             channels: Arc::new(ArcSwap::from_pointee(cfg.channels.clone())),
             endpoints: Arc::new(cfg.llm.endpoints.clone()),
             upgrade: Arc::new(crate::upgrade::Settings::from_config(cfg)),
+            agents_memory: Arc::new(crate::agents_memory::Cap::none()),
         }
+    }
+
+    /// With the agents' memory cap written by `cap`.
+    #[must_use]
+    pub fn with_agents_memory(mut self, cap: Arc<crate::agents_memory::Cap>) -> Self {
+        self.agents_memory = cap;
+        self
     }
 
     /// Apply a hot-reload set: swap the underlying values for any field
     /// whose dot-path appears in `paths`.
     pub fn apply_hot(&self, new: &GatewayConfig, paths: &[String]) {
+        // Both of `[agents]`' memory settings make one cap, written once.
+        let mut agents_memory = false;
         for path in paths {
-            if path == "update_from_dashboard" || path == "backups_kept" {
+            if path.starts_with("agents.memory_") {
+                agents_memory = true;
+            } else if path == "update_from_dashboard" || path == "backups_kept" {
                 self.upgrade.reload(new);
                 info!(
                     update_from_dashboard = new.update_from_dashboard,
@@ -409,6 +434,11 @@ impl ReloadHandles {
             } else {
                 warn!(path, "hot path has no live applier — silently ignored");
             }
+        }
+        // Off the runtime: a lower cap is written once the kernel has
+        // brought the agents under it.
+        if agents_memory {
+            let _ = self.agents_memory.reload(new.agents);
         }
     }
 }
@@ -621,6 +651,47 @@ mod tests {
             vec!["allowed_origins", "channels.telegram.accounts"]
         );
         assert_eq!(plan.restart_paths, vec!["listen", "totally_unknown"]);
+    }
+
+    #[test]
+    fn the_agents_memory_cap_applies_in_place() {
+        let plan = ReloadPlan::build(&[
+            "agents.memory_reserve_mb".into(),
+            "agents.memory_total_mb".into(),
+            "agents.other".into(),
+        ]);
+        assert_eq!(
+            plan.hot_paths,
+            vec!["agents.memory_reserve_mb", "agents.memory_total_mb"]
+        );
+        assert_eq!(plan.restart_paths, vec!["agents.other"]);
+
+        let old = GatewayConfig::default();
+        let mut new = old.clone();
+        new.agents.memory_total_mb = lanting_core::MemoryTotal::Mb(2048);
+        new.agents.memory_reserve_mb = 2048;
+        let changed = diff_paths(
+            &serde_json::to_value(&old).unwrap(),
+            &serde_json::to_value(&new).unwrap(),
+        );
+        assert_eq!(
+            changed,
+            vec!["agents.memory_reserve_mb", "agents.memory_total_mb"]
+        );
+        let plan = ReloadPlan::build(&changed);
+        assert!(plan.restart_paths.is_empty());
+
+        let (cap, parent) = crate::agents_memory::test_cap(8192, 0);
+        let handles = ReloadHandles::from_config(&old).with_agents_memory(Arc::new(cap));
+        handles.apply_hot(&new, &plan.hot_paths);
+        let max = || std::fs::read_to_string(parent.join("memory.max")).unwrap();
+        assert_eq!(max(), (2048_u64 << 20).to_string());
+
+        // A cap below the smallest one keeps the one there was.
+        let mut bad = new.clone();
+        bad.agents.memory_total_mb = lanting_core::MemoryTotal::Mb(1);
+        handles.apply_hot(&bad, &["agents.memory_total_mb".into()]);
+        assert_eq!(max(), (2048_u64 << 20).to_string());
     }
 
     #[test]

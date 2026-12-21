@@ -179,7 +179,9 @@ impl NamespaceSpawner {
                 return SliceUnit::Unknown;
             }
         };
-        let query = Command::new(systemctl)
+        let mut show = Command::new(systemctl);
+        ns_setup::with_agent_oom_score(show.as_std_mut());
+        let query = show
             .args(["show", "--property=ActiveState", "--value", RETIRED_PARENT])
             .kill_on_drop(true)
             .output();
@@ -460,6 +462,8 @@ impl AgentSpawner for NamespaceSpawner {
         //   - writes `0` to the agent cgroup's `cgroup.procs` via
         //     [`crate::ns_setup::join_cgroup`] (raw libc I/O, path prepared
         //     before fork),
+        //   - writes the agent's `oom_score_adj`
+        //     ([`crate::ns_setup::raise_oom_score`], raw libc I/O),
         //   - calls `libc::unshare` (async-signal-safe), and has the id
         //     maps (formatted before fork) written, by itself or by a helper
         //     it forks ([`crate::ns_setup::unshare_with_host_ids`]),
@@ -491,6 +495,9 @@ impl AgentSpawner for NamespaceSpawner {
             cmd.as_std_mut().pre_exec(move || {
                 ns_setup::leave_terminal_session()?;
                 ns_setup::join_cgroup(&cgroup_procs)?;
+                // Before unshare, with the gateway's credentials: see
+                // `raise_oom_score`.
+                ns_setup::raise_oom_score();
                 if let HostIds::Dedicated(_) = ids {
                     ns_setup::clear_supplementary_groups()?;
                     ns_setup::unshare_with_host_ids(uid_map.as_bytes(), gid_map.as_bytes())?;
@@ -984,7 +991,9 @@ async fn hand_over(dir: &Path, id: u32) -> Result<()> {
     }
     let chown = crate::network::resolve_tool("chown")
         .map_err(|e| SpawnerError::Spawn(format!("cannot hand {} over: {e}", dir.display())))?;
-    let out = Command::new(chown)
+    let mut cmd = Command::new(chown);
+    ns_setup::with_agent_oom_score(cmd.as_std_mut());
+    let out = cmd
         .args(["-R", "-P", "-h", &format!("{id}:{id}"), "--"])
         .arg(dir)
         .kill_on_drop(true)

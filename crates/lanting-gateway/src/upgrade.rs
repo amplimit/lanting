@@ -267,7 +267,12 @@ impl Launcher for Processes {
         args: &[String],
         within: Duration,
     ) -> std::io::Result<std::process::Output> {
-        let output = tokio::process::Command::new(program)
+        let mut command = tokio::process::Command::new(program);
+        // Killed before the gateway when the host runs out of memory. What
+        // systemd-run starts is not a child of the gateway's.
+        #[cfg(target_os = "linux")]
+        lanting_spawner::ns_setup::with_agent_oom_score(command.as_std_mut());
+        let output = command
             .args(args)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)

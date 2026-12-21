@@ -12,7 +12,24 @@ db_path = "~/.local/share/lanting/lanting.db"
 
 记忆、技能和过去的聊天都按关键词搜索。早期版本用于向量搜索的 `[embedding]` 自 v0.3.3 起被忽略：仍包含它的配置可以启动，但会给出警告，该段可以删除。
 
-配置修改会实时生效：`allowed_origins`、`[llm] default_model`、`[[llm.models]]` 和 `[channels]` 就地应用，其他修改（`listen`、`db_path`、各种路径、`[[bindings]]` 等）会记录为需要 `lanting gateway restart` 才能生效——网关从不自行重启。在 `[channels]` 中，谁可以联系机器人（`dm_policy`、`allow_from`、`group_policy`、`allow_groups`、`admins`、`bot_username`）对下一条消息生效；新增或移除账户，或修改其 `adapter_token_ref`，会记录为需要重启，因为适配器的会话是凭其令牌接入的（已修改账户的策略仍会立即生效）。`[workspace] browse`、`[tasks] enabled`、`[channel_texts]`、`[transcription]`、`[video]` 和 `[attachments]` 也会就地应用。每个 Agent 的资源限制来自 Agent 的角色策略，而不是全局配置块。
+配置修改会实时生效：`allowed_origins`、`[llm] default_model`、`[[llm.models]]` 和 `[channels]` 就地应用，其他修改（`listen`、`db_path`、各种路径、`[[bindings]]` 等）会记录为需要 `lanting gateway restart` 才能生效——网关从不自行重启。在 `[channels]` 中，谁可以联系机器人（`dm_policy`、`allow_from`、`group_policy`、`allow_groups`、`admins`、`bot_username`）对下一条消息生效；新增或移除账户，或修改其 `adapter_token_ref`，会记录为需要重启，因为适配器的会话是凭其令牌接入的（已修改账户的策略仍会立即生效）。`[workspace] browse`、`[tasks] enabled`、`[channel_texts]`、`[transcription]`、`[video]`、`[attachments]` 以及 `[agents]` 的 `memory_total_mb` 和 `memory_reserve_mb` 也会就地应用。每个 Agent 的资源限制来自 Agent 的角色策略，而不是全局配置块；`[agents]` 为所有 Agent 的内存设一个总上限。
+
+<a id="agents-memory"></a>
+## Agent 的内存
+
+每个 Agent 的内存限制（其策略的 `resource_limits.memory_mb`）是上限，不是预留：十个 1536 MB 的 Agent 都在各自的限制之内，却放不进一台 8 GB 的主机；而 Agent 打开的一个浏览器页面，在每个打开页面的聊天里都可能占用几百 MB。`[agents]` 为所有 Agent 设一个共同的上限，即它们的父 cgroup `/sys/fs/cgroup/lanting` 的 `memory.max`：
+
+```toml
+[agents]
+memory_total_mb = "auto"   # 或 MB 数；0 表示不设上限
+memory_reserve_mb = 1024   # "auto" 为主机留下的内存
+```
+
+`"auto"`（默认）是主机内存（`/proc/meminfo` 的 `MemTotal`，在 LXD 容器内是容器的内存）减去 `memory_reserve_mb`，后者留给网关、渠道适配器和系统。上限至少为 512 MB，即默认策略下一个 Agent 的限制。得不出有效上限的设置（预留不小于主机内存，或上限低于 512 MB）不会被应用：网关会记录原因，Agent 保持原有的上限。网关在启动时和配置修改时写入上限，不重启任何 Agent，并记录上限、主机内存和 Agent 当前的用量。把上限降到 Agent 当前用量以下时，内核会先回收它们的内存，然后只在 Agent 的 cgroup 内触发 OOM 终止进程，绝不会波及网关或主机上的其他程序。写入要等 Agent 降到上限以下才返回，所以网关不在处理请求的线程上写入，并在日志中记录 Agent 写入前后的用量以及被终止的进程数。只有在 `LANTING_SPAWNER=subprocess` 下 Agent 才没有 cgroup，此时不设任何上限。
+
+`lanting doctor` 显示生效的上限、Agent 的用量，以及网关尚未应用时 config.toml 得出的上限。设置无法应用时它会警告；当前运行的 Agent 的内存限制加起来超过上限（未设上限时为主机内存），或其中有 Agent 没有限制时，它也会警告：Agent 很少同时达到峰值，所以这是警告而不是错误。doctor 加总的是正在运行的 Agent 的 cgroup 的 `memory.max`，因为 Agent 的限制来自其角色、团队和自身设置，只有网关会把它们合起来；未运行的 Agent 不计入。指标中也有上限和用量（见[指标](dashboard.md#metrics)）。
+
+网关启动时把自己的 `oom_score_adj` 设为 -900（若已经更低，例如 systemd 的 `OOMScoreAdjust=` 所设，则保持不变），它启动的每个进程（Agent，以及它自己的辅助进程：`web_fetch` 的页面转换程序、唤醒检查、`claude -p`、网络和升级工具）都以 +500 启动，而不是继承网关的值，因此主机内存耗尽时，内核会先终止这些进程，而不是网关、渠道适配器或 sshd。此项始终开启。降低自身的值需要主机用户命名空间中的 `CAP_SYS_RESOURCE`：主机上的 root 有，非特权容器（LXD 等）中的 root 没有。在那里，网关会记录无法设置并保持原值，它启动的进程虽仍以 +500 启动，却可以把自己的值调回到与网关相同。
 
 <a id="web-search"></a>
 ## 网页搜索
