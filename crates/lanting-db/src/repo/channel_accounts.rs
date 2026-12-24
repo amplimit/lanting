@@ -241,7 +241,7 @@ pub async fn create(
     if done.rows_affected() == 0 {
         return Err(DbError::Conflict("channel_accounts (channel, account_id)"));
     }
-    let removed = clear(&mut *tx, channel, account_id, leftovers).await?;
+    let removed = clear(&mut tx, channel, account_id, leftovers).await?;
     crate::repo::credentials::insert(&mut *tx, token).await?;
     tx.commit().await?;
     let made = find(pool, channel, account_id)
@@ -340,7 +340,7 @@ pub async fn delete(
     if done.rows_affected() == 0 {
         return Err(DbError::NotFound);
     }
-    let removed = clear(&mut *tx, channel, account_id, leftovers).await?;
+    let removed = clear(&mut tx, channel, account_id, leftovers).await?;
     tx.commit().await?;
     Ok(removed)
 }
