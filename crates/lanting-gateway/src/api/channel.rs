@@ -5653,9 +5653,13 @@ mod tests {
             f.replies();
             let dir = tempfile::tempdir().expect("dir");
             let path = dir.path().join("config.toml");
+            // The whole file applies: the account and its binding.
+            let agent = f.state.bindings.load()[0].agent_id.clone();
             std::fs::write(
                 &path,
-                "# kept\n[[channels.telegram.accounts]]\nid = \"bot\"\nadapter_token_ref = \"secret:channel:telegram:bot\"\n",
+                format!(
+                    "# kept\n[[channels.telegram.accounts]]\nid = \"bot\"\nadapter_token_ref = \"secret:channel:telegram:bot\"\n\n[[bindings]]\nagent_id = \"{agent}\"\nchannel = \"telegram\"\naccount_id = \"bot\"\n"
+                ),
             )
             .expect("config");
             f.state.config_path = path.clone();
