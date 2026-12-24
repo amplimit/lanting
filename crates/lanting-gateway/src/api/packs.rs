@@ -1553,7 +1553,8 @@ mod tests {
         );
         let Json(done) = enabled.expect("enabled");
         assert!(done.changed);
-        patch.expect("patched");
+        let Json(patched) = patch.expect("patched");
+        assert_eq!(patched.config["language"], "zh");
         // Whichever was written first, neither undid the other: enabling
         // raised nothing the patch had raised further.
         let config = config_of(&s.state, &agent).await;
