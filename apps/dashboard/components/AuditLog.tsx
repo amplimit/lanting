@@ -85,6 +85,9 @@ export function AuditLog({
       },
       (e) => {
         if (cancelled) return;
+        // Nothing found under another filter stays under this one's error.
+        setEntries([]);
+        setNext(null);
         if (e instanceof ApiError && e.status === 403) {
           setError(null);
           setRefused(true);
@@ -188,7 +191,7 @@ export function AuditLog({
 
       {entries.length === 0 && loading ? (
         <SkeletonList />
-      ) : entries.length === 0 ? (
+      ) : entries.length === 0 && error ? null : entries.length === 0 ? (
         <p className="card px-4 py-6 text-sm" style={{ color: "var(--color-body)" }}>
           {t("noEntries")}
         </p>
