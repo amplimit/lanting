@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use lanting_core::pack::{
@@ -348,6 +348,10 @@ const MAX_SKILL_DEPTH: usize = 12;
 /// Bytes of a settings file of a pack, at most.
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
+/// How long reading a pack's skills waits for a `lanting pack` that holds
+/// its lock, as one `lanting pack` waits for another.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
 /// A skill of an installed pack, read from its files, to be placed in a
 /// workspace.
 #[derive(Debug, Clone)]
@@ -421,14 +425,26 @@ fn refused_kind(meta: &std::fs::Metadata) -> &'static str {
 }
 
 /// The name and value of a `name=value` line of a settings file, both
-/// trimmed; `None` for a line that is blank or a comment (`#`).
+/// trimmed; `None` for a line that is blank or a comment (`#`), and for one
+/// whose name has a space in it, such as a shell's `export name=value`: a
+/// settings file is not a shell's, and sets names only as `name=value`.
 fn setting_line(line: &str) -> Option<(&str, &str)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
     let (name, value) = line.split_once('=')?;
-    Some((name.trim(), value.trim()))
+    let name = name.trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((name, value.trim()))
+}
+
+/// The text of a settings file after the byte order mark it may start with,
+/// which is no part of its first line.
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 /// What the text `raw` of a settings file holds, for a setting of `kind`.
@@ -454,13 +470,22 @@ fn setting_text(value: &SettingValue) -> String {
 }
 
 /// The text of a settings file, `text`, with each of `values` (by name, as
-/// files have them) set: every line that sets one changed, and a line added
-/// at the end for each no line sets. Every other line, comments and blank
-/// ones too, is kept as it was, with its line ending.
+/// files have them) set: every line that sets one changed, each of them
+/// where a name is set twice, and a line added at the end for each no line
+/// sets, ending as the file's first line does (`\r\n` or `\n`). Every other
+/// line, comments, blank ones and `export name=value` too, is kept as it
+/// was, with its line ending, and so is a byte order mark at the start.
 pub fn rewrite_settings(text: &str, values: &BTreeMap<String, String>) -> String {
+    let lines = without_bom(text);
+    let bom = &text[..text.len() - lines.len()];
+    let newline = match lines.split_once('\n') {
+        Some((first, _)) if first.ends_with('\r') => "\r\n",
+        _ => "\n",
+    };
     let mut out = String::with_capacity(text.len() + 64);
+    out.push_str(bom);
     let mut seen = BTreeSet::new();
-    for line in text.split_inclusive('\n') {
+    for line in lines.split_inclusive('\n') {
         let (body, ending) = match line.strip_suffix("\r\n") {
             Some(body) => (body, "\r\n"),
             None => match line.strip_suffix('\n') {
@@ -480,10 +505,10 @@ pub fn rewrite_settings(text: &str, values: &BTreeMap<String, String>) -> String
         if seen.contains(name.as_str()) {
             continue;
         }
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
+        if out.len() > bom.len() && !out.ends_with('\n') {
+            out.push_str(newline);
         }
-        out.push_str(&format!("{name}={value}\n"));
+        out.push_str(&format!("{name}={value}{newline}"));
     }
     out
 }
@@ -569,14 +594,67 @@ impl Packs {
         Ok(Some(dir))
     }
 
+    /// The installed pack `name`, by its record as it is now, and its skills
+    /// ([`Self::skills_of`]), both read while the lock of `lanting pack` is
+    /// held, shared ([`pack::LOCK_FILE`]): an install, update or removal
+    /// under way waits, or is waited for, so the skills are of the record's
+    /// version. `Ok(None)` when the pack is not installed. Blocks.
+    pub fn read_skills(
+        &self,
+        name: &str,
+    ) -> Result<Option<(InstalledPack, Vec<PackSkill>)>, String> {
+        let _held = self.lock()?;
+        self.reload();
+        let Some(record) = self.record(name) else {
+            return Ok(None);
+        };
+        let skills = self.skills_of(&record)?;
+        Ok(Some((record, skills)))
+    }
+
+    /// The lock of `lanting pack`, shared, waiting up to [`LOCK_WAIT`] for a
+    /// run of it to end; `None` while there is no [`pack::FILES_DIR`], which
+    /// the first run makes. Let go when the file is closed.
+    fn lock(&self) -> Result<Option<std::fs::File>, String> {
+        let files = pack::FILES_DIR;
+        let Some(dir) = self
+            .open_dir(files)
+            .map_err(|e| format!("the packs' files: {e}"))?
+        else {
+            return Ok(None);
+        };
+        let shown = format!("{files}/{}", pack::LOCK_FILE);
+        let file = dir
+            .open_lock(pack::LOCK_FILE)
+            .map_err(|e| format!("{shown}: {e}"))?;
+        let until = Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => return Ok(Some(file)),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(
+                        "lanting pack is changing the installed packs: try again once it is done"
+                            .into(),
+                    );
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(format!("{shown} cannot be locked: {e}"));
+                }
+            }
+        }
+    }
+
     /// The skills of the installed pack `record`, read as root from its
     /// files in [`pack::FILES_DIR`], each folder of `skills/` it goes in
     /// ([`skill_folders`]). A symbolic link anywhere in them, or anything but
     /// a directory or a regular file, refuses them all, as does a directory
-    /// on the way that others than root may write in, or a skill without a
-    /// `SKILL.md` that reads. A skill named as a `SKILL.md` is that file
-    /// alone, not what is beside it. Blocks.
-    pub fn read_skills(&self, record: &InstalledPack) -> Result<Vec<PackSkill>, String> {
+    /// or a file on the way that others than root may write in, or a skill
+    /// without a `SKILL.md` that reads. A skill named as a `SKILL.md` is
+    /// that file alone, not what is beside it. Blocks.
+    pub fn skills_of(&self, record: &InstalledPack) -> Result<Vec<PackSkill>, String> {
         let manifest = &record.manifest;
         if manifest.skills.is_empty() {
             return Ok(Vec::new());
@@ -634,7 +712,7 @@ impl Packs {
             if last != "SKILL.md" {
                 return Err("a skill is a SKILL.md or a directory holding one".into());
             }
-            read_file(dir, last, "SKILL.md", &meta, &mut files, &mut bytes)?;
+            self.read_file(dir, last, "SKILL.md", &mut files, &mut bytes)?;
         } else if meta.file_type().is_dir() {
             let sub = dir
                 .subdir(last)
@@ -686,7 +764,7 @@ impl Packs {
                 self.owned(&sub, &path).map_err(|e| e.to_string())?;
                 self.read_tree(&sub, &path, depth + 1, files, bytes)?;
             } else if kind.is_file() {
-                read_file(dir, &name, &path, &meta, files, bytes)?;
+                self.read_file(dir, &name, &path, files, bytes)?;
             } else {
                 return Err(format!("{path} {}", refused_kind(&meta)));
             }
@@ -705,7 +783,7 @@ impl Packs {
                 continue;
             }
             let lines = match self.read_settings_file(&setting.file) {
-                Ok(Some(text)) => text
+                Ok(Some(text)) => without_bom(&text)
                     .lines()
                     .filter_map(setting_line)
                     .map(|(name, value)| (name.to_string(), value.to_string()))
@@ -764,71 +842,94 @@ impl Packs {
 
     /// Set `values` in the settings files of `manifest`: checked first
     /// ([`check_settings`]), then each file rewritten
-    /// ([`rewrite_settings`]) as a new file beside it, root's (its
-    /// directory's owner's) and mode 0644, renamed over it. No link on the
-    /// way to a file, or the file, is followed. The pack's tools read them
-    /// on their next command. Blocks.
+    /// ([`rewrite_settings`]) as a new file beside it, renamed over it, and
+    /// the rename written to disk. The new file has the old one's owner,
+    /// group and permission bits; one there was none of is its directory's
+    /// owner's (root's), mode 0644. No link on the way to a file, or the
+    /// file, is followed. The pack's tools read them on their next command.
+    /// Blocks.
     pub fn write_settings(
         &self,
         manifest: &PackManifest,
         values: &BTreeMap<String, SettingValue>,
     ) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt as _;
         for (file, values) in check_settings(manifest, values)? {
             let failed = |e: std::io::Error| format!("{file}: {e}");
             let (dir, name) = self.file_dir(&file)?;
-            let text = match dir.read_bytes(&name, MAX_SETTINGS_BYTES) {
-                Ok(Some(bytes)) => {
-                    String::from_utf8(bytes).map_err(|_| format!("{file} is not UTF-8"))?
-                }
-                Ok(None) => String::new(),
+            let (text, was) = match dir.read_with_metadata(&name, MAX_SETTINGS_BYTES) {
+                Ok(Some((bytes, meta))) => (
+                    String::from_utf8(bytes).map_err(|_| format!("{file} is not UTF-8"))?,
+                    Some(meta),
+                ),
+                Ok(None) => (String::new(), None),
                 Err(e) => return Err(failed(e)),
             };
             let written = rewrite_settings(&text, &values);
             let part = format!(".{name}.lanting-{}", uuid::Uuid::now_v7().simple());
-            dir.create_with_mode(&part, written.as_bytes(), 0o644)
-                .map_err(failed)?;
-            if let Err(e) = dir.replace(&part, &name) {
+            let made = match &was {
+                Some(meta) => dir.create_owned(
+                    &part,
+                    written.as_bytes(),
+                    meta.mode() & 0o777,
+                    meta.uid(),
+                    meta.gid(),
+                ),
+                None => dir.create_with_mode(&part, written.as_bytes(), 0o644),
+            };
+            if let Err(e) = made.and_then(|()| dir.replace(&part, &name)) {
                 let _ = dir.remove(&part);
                 return Err(failed(e));
             }
+            dir.sync().map_err(failed)?;
         }
         Ok(())
     }
 }
 
-/// Read the regular file `name` of `dir`, at `path` in its skill, into
-/// `files`, counting its bytes into `bytes`.
-fn read_file(
-    dir: &WorkspaceDir,
-    name: &str,
-    path: &str,
-    meta: &std::fs::Metadata,
-    files: &mut BTreeMap<String, skill_install::File>,
-    bytes: &mut u64,
-) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt as _;
-    if files.len() >= MAX_SKILL_FILES {
-        return Err(format!("more than {MAX_SKILL_FILES} files"));
+impl Packs {
+    /// Read the regular file `name` of `dir`, at `path` in its skill, into
+    /// `files`, counting its bytes into `bytes`: only a file owned by the
+    /// owner of the records that no one else may write, as the file opened
+    /// is, not whatever has its name.
+    fn read_file(
+        &self,
+        dir: &WorkspaceDir,
+        name: &str,
+        path: &str,
+        files: &mut BTreeMap<String, skill_install::File>,
+        bytes: &mut u64,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt as _;
+        if files.len() >= MAX_SKILL_FILES {
+            return Err(format!("more than {MAX_SKILL_FILES} files"));
+        }
+        let (read, meta) = dir
+            .read_with_metadata(name, MAX_SKILL_BYTES)
+            .map_err(|e| format!("{path}: {e}"))?
+            .ok_or_else(|| format!("{path} is gone"))?;
+        if meta.uid() != self.owner || meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "{path} is not a file owned by uid {} that no one else may write",
+                self.owner
+            ));
+        }
+        *bytes += read.len() as u64;
+        if *bytes > MAX_SKILL_BYTES {
+            return Err(format!(
+                "more than {} MB of files",
+                MAX_SKILL_BYTES / (1024 * 1024)
+            ));
+        }
+        files.insert(
+            path.to_string(),
+            skill_install::File {
+                bytes: read.into(),
+                executable: meta.mode() & 0o111 != 0,
+            },
+        );
+        Ok(())
     }
-    let read = dir
-        .read_bytes(name, MAX_SKILL_BYTES)
-        .map_err(|e| format!("{path}: {e}"))?
-        .ok_or_else(|| format!("{path} is gone"))?;
-    *bytes += read.len() as u64;
-    if *bytes > MAX_SKILL_BYTES {
-        return Err(format!(
-            "more than {} MB of files",
-            MAX_SKILL_BYTES / (1024 * 1024)
-        ));
-    }
-    files.insert(
-        path.to_string(),
-        skill_install::File {
-            bytes: read.into(),
-            executable: meta.permissions().mode() & 0o111 != 0,
-        },
-    );
-    Ok(())
 }
 
 /// Place `skills` in the workspace `workspace`, each in its folder of
@@ -1790,7 +1891,7 @@ pub(crate) mod tests {
         host.write("/var/lib/lanting/packs/demo/SKILL.md", SKILL, 0o644);
         host.write("/var/lib/lanting/packs/demo/setup.sh", "#!/bin/sh\n", 0o755);
         let record = installed(&manifest("demo", "skills = [\"SKILL.md\"]\n", ""));
-        let skills = host.packs().read_skills(&record).expect("read");
+        let skills = host.packs().skills_of(&record).expect("read");
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].folder, "demo");
         assert_eq!(skills[0].files.keys().collect::<Vec<_>>(), ["SKILL.md"]);
@@ -1818,7 +1919,7 @@ pub(crate) mod tests {
             "skills = [\"open\", \"tools/close/SKILL.md\"]\n",
             "",
         ));
-        let skills = host.packs().read_skills(&record).expect("read");
+        let skills = host.packs().skills_of(&record).expect("read");
         let folders: Vec<&str> = skills.iter().map(|s| s.folder.as_str()).collect();
         assert_eq!(folders, ["demo-open", "demo-close"]);
         let open = &skills[0].files;
@@ -1843,7 +1944,7 @@ pub(crate) mod tests {
         )
         .expect("link");
         let record = installed(&manifest("demo", "skills = [\"open\"]\n", ""));
-        let e = host.packs().read_skills(&record).expect_err("a link");
+        let e = host.packs().skills_of(&record).expect_err("a link");
         assert!(e.contains("notes.md is a symbolic link"), "{e}");
 
         // The skill itself, or a directory on the way to it, a link.
@@ -1853,10 +1954,10 @@ pub(crate) mod tests {
         )
         .expect("link");
         let record = installed(&manifest("demo", "skills = [\"linked\"]\n", ""));
-        let e = host.packs().read_skills(&record).expect_err("a link");
+        let e = host.packs().skills_of(&record).expect_err("a link");
         assert!(e.contains("symbolic link"), "{e}");
         let record = installed(&manifest("demo", "skills = [\"linked/SKILL.md\"]\n", ""));
-        let e = host.packs().read_skills(&record).expect_err("a link");
+        let e = host.packs().skills_of(&record).expect_err("a link");
         assert!(e.contains("not followed"), "{e}");
     }
 
@@ -1871,7 +1972,7 @@ pub(crate) mod tests {
         // SAFETY: `path` is NUL-terminated.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
         let record = installed(&manifest("demo", "skills = [\"open\"]\n", ""));
-        let e = host.packs().read_skills(&record).expect_err("a fifo");
+        let e = host.packs().skills_of(&record).expect_err("a fifo");
         assert!(e.contains("pipe is a device, a FIFO or a socket"), "{e}");
     }
 
@@ -1881,14 +1982,14 @@ pub(crate) mod tests {
         host.make("/var/lib/lanting/packs/demo/open");
         host.write("/var/lib/lanting/packs/demo/open/README.md", "x", 0o644);
         let record = installed(&manifest("demo", "skills = [\"open\"]\n", ""));
-        let e = host.packs().read_skills(&record).expect_err("no SKILL.md");
+        let e = host.packs().skills_of(&record).expect_err("no SKILL.md");
         assert!(e.contains("holds no SKILL.md"), "{e}");
         host.write(
             "/var/lib/lanting/packs/demo/open/SKILL.md",
             "no front",
             0o644,
         );
-        let e = host.packs().read_skills(&record).expect_err("not a skill");
+        let e = host.packs().skills_of(&record).expect_err("not a skill");
         assert!(e.contains("its SKILL.md"), "{e}");
         host.write("/var/lib/lanting/packs/demo/open/SKILL.md", SKILL, 0o644);
         std::fs::set_permissions(
@@ -1896,11 +1997,35 @@ pub(crate) mod tests {
             Permissions::from_mode(0o777),
         )
         .expect("mode");
-        let e = host.packs().read_skills(&record).expect_err("open to all");
+        let e = host.packs().skills_of(&record).expect_err("open to all");
         assert!(e.contains("no one else may write in"), "{e}");
+        std::fs::set_permissions(
+            host.at("/var/lib/lanting/packs/demo/open"),
+            Permissions::from_mode(0o755),
+        )
+        .expect("mode");
+        assert!(host.packs().skills_of(&record).is_ok());
+        // A file others may write, as a directory.
+        host.write("/var/lib/lanting/packs/demo/open/notes.md", "x", 0o666);
+        let e = host
+            .packs()
+            .skills_of(&record)
+            .expect_err("a file open to all");
+        assert!(
+            e.contains("notes.md is not a file owned by uid")
+                && e.contains("no one else may write"),
+            "{e}"
+        );
+        host.write("/var/lib/lanting/packs/demo/open/notes.md", "x", 0o620);
+        let e = host
+            .packs()
+            .skills_of(&record)
+            .expect_err("a file its group may write");
+        assert!(e.contains("notes.md"), "{e}");
+        std::fs::remove_file(host.at("/var/lib/lanting/packs/demo/open/notes.md")).expect("rm");
         // Nor are the pack's files, when they are not there.
         let record = installed(&manifest("other", "skills = [\"SKILL.md\"]\n", ""));
-        let e = host.packs().read_skills(&record).expect_err("no files");
+        let e = host.packs().skills_of(&record).expect_err("no files");
         assert!(e.contains("install the pack again"), "{e}");
     }
 
@@ -1983,6 +2108,123 @@ pub(crate) mod tests {
             .expect_err("through a link");
         assert!(e.contains("skills/"), "{e}");
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_settings_file_written_keeps_its_owner_and_mode_and_one_made_is_0644() {
+        let host = Host::new();
+        host.make("/opt/lanting/tool");
+        let pack = PackManifest::parse(&manifest("tool", "", SETTINGS)).expect("manifest");
+        let packs = host.packs();
+        let values: BTreeMap<String, SettingValue> =
+            [("level".to_string(), SettingValue::Int(4))].into();
+        packs.write_settings(&pack, &values).expect("made");
+        let file = host.at("/opt/lanting/tool/settings.conf");
+        let made = std::fs::metadata(&file).unwrap();
+        assert_eq!(made.mode() & 0o777, 0o644);
+        assert_eq!(made.uid(), host.owner());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "level=4\n");
+
+        std::fs::set_permissions(&file, Permissions::from_mode(0o640)).expect("mode");
+        let before = std::fs::metadata(&file).unwrap();
+        packs.write_settings(&pack, &values).expect("written");
+        let after = std::fs::metadata(&file).unwrap();
+        assert_ne!(before.ino(), after.ino(), "a new file, renamed over");
+        assert_eq!(after.mode() & 0o777, 0o640);
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+    }
+
+    #[test]
+    fn a_settings_file_is_name_value_lines_not_a_shell_s() {
+        let one: BTreeMap<String, String> = [("level".to_string(), "3".to_string())].into();
+        // CRLF kept, for the lines changed and those added.
+        assert_eq!(
+            rewrite_settings("# A level.\r\nlevel=1\r\nfast=true", &one),
+            "# A level.\r\nlevel=3\r\nfast=true"
+        );
+        let both: BTreeMap<String, String> = [
+            ("fast".to_string(), "false".to_string()),
+            ("level".to_string(), "3".to_string()),
+        ]
+        .into();
+        assert_eq!(
+            rewrite_settings("# A level.\r\nother=x", &both),
+            "# A level.\r\nother=x\r\nfast=false\r\nlevel=3\r\n"
+        );
+        // A name set twice: every line that sets it.
+        assert_eq!(
+            rewrite_settings("level=1\nfast=true\nlevel = 2\n", &one),
+            "level=3\nfast=true\nlevel=3\n"
+        );
+        // A byte order mark is no part of the first name, and is kept.
+        assert_eq!(
+            rewrite_settings("\u{feff}level=1\n", &one),
+            "\u{feff}level=3\n"
+        );
+        assert_eq!(rewrite_settings("\u{feff}", &one), "\u{feff}level=3\n");
+        // A shell's `export` sets no name: kept, and the name added.
+        assert_eq!(
+            rewrite_settings("export level=1\n", &one),
+            "export level=1\nlevel=3\n"
+        );
+        assert_eq!(setting_line("export level=1"), None);
+        assert_eq!(setting_line(" level = 1 "), Some(("level", "1")));
+        assert_eq!(setting_line("level=a b = c"), Some(("level", "a b = c")));
+        assert_eq!(setting_line("=1"), None);
+        assert_eq!(setting_line("# level=1"), None);
+    }
+
+    #[test]
+    fn settings_are_read_past_a_bom_and_not_from_export_lines() {
+        let host = Host::new();
+        host.make("/opt/lanting/tool");
+        let pack = PackManifest::parse(&manifest("tool", "", SETTINGS)).expect("manifest");
+        let packs = host.packs();
+        host.write(
+            "/opt/lanting/tool/settings.conf",
+            "\u{feff}level=4\r\nexport fast=true\r\n",
+            0o644,
+        );
+        let (states, problems) = packs.settings_of(&pack);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(states[0].value, SettingValue::Int(4));
+        assert!(states[0].set);
+        assert_eq!(states[1].value, SettingValue::Bool(false));
+        assert!(!states[1].set, "an export line sets nothing");
+    }
+
+    #[test]
+    fn a_pack_s_skills_are_read_with_its_record_as_it_is_under_the_lock() {
+        let host = Host::new();
+        host.make("/var/lib/lanting/packs/demo");
+        host.write("/var/lib/lanting/packs/demo/SKILL.md", SKILL, 0o644);
+        let of_version = |version: &str| {
+            manifest("demo", "skills = [\"SKILL.md\"]\n", "").replace("0.1.0", version)
+        };
+        host.install(
+            "demo",
+            &installed(&of_version("0.1.0")).text().expect("record"),
+        );
+        let packs = host.packs();
+        // Updated since the records were read: the record is read again.
+        host.install(
+            "demo",
+            &installed(&of_version("0.2.0")).text().expect("record"),
+        );
+        let (record, skills) = packs.read_skills("demo").expect("read").expect("installed");
+        assert_eq!(record.manifest.version, "0.2.0");
+        assert_eq!(skills[0].folder, "demo");
+        assert!(packs.read_skills("other").expect("read").is_none());
+
+        // While a lanting pack holds the lock, nothing is read.
+        let lock =
+            std::fs::File::open(host.at(&format!("{}/{}", pack::FILES_DIR, pack::LOCK_FILE)))
+                .expect("the lock file, made by reading");
+        lock.lock().expect("locked");
+        let e = packs.read_skills("demo").expect_err("locked");
+        assert!(e.contains("lanting pack is changing"), "{e}");
+        lock.unlock().expect("unlocked");
+        assert!(packs.read_skills("demo").expect("read").is_some());
     }
 
     #[test]
@@ -2082,7 +2324,8 @@ pub(crate) mod tests {
         );
         assert_eq!(
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o644
+            0o600,
+            "the file's mode is kept"
         );
         let (states, _) = packs.settings_of(&pack);
         assert_eq!(states[0].value, SettingValue::Int(5));

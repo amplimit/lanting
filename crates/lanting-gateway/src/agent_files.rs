@@ -71,6 +71,18 @@ impl WorkspaceDir {
     /// Read the regular file `name`, refusing files larger than
     /// `max_bytes`. `Ok(None)` when it does not exist.
     pub fn read_bytes(&self, name: &str, max_bytes: u64) -> io::Result<Option<Vec<u8>>> {
+        Ok(self
+            .read_with_metadata(name, max_bytes)?
+            .map(|(bytes, _)| bytes))
+    }
+
+    /// [`Self::read_bytes`], and the metadata of the file read, of the file
+    /// opened rather than of whatever has its name.
+    pub fn read_with_metadata(
+        &self,
+        name: &str,
+        max_bytes: u64,
+    ) -> io::Result<Option<(Vec<u8>, Metadata)>> {
         let mut file = match OpenOptions::new()
             .read(true)
             .custom_flags(NOFOLLOW_FLAGS)
@@ -92,7 +104,7 @@ impl WorkspaceDir {
         io::Read::by_ref(&mut file)
             .take(max_bytes)
             .read_to_end(&mut bytes)?;
-        Ok(Some(bytes))
+        Ok(Some((bytes, meta)))
     }
 
     /// Read the regular file `name` as UTF-8 (lossily), refusing files
@@ -223,6 +235,29 @@ impl WorkspaceDir {
     /// Create the regular file `name` with `contents` and `mode`; an error
     /// when an entry of any kind has that name.
     pub fn create_with_mode(&self, name: &str, contents: &[u8], mode: u32) -> io::Result<()> {
+        self.create_file(name, contents, mode, None)
+    }
+
+    /// [`Self::create_with_mode`], the file owned by `uid` and `gid` rather
+    /// than by the directory's owner.
+    pub fn create_owned(
+        &self,
+        name: &str,
+        contents: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> io::Result<()> {
+        self.create_file(name, contents, mode, Some((uid, gid)))
+    }
+
+    fn create_file(
+        &self,
+        name: &str,
+        contents: &[u8],
+        mode: u32,
+        owner: Option<(u32, u32)>,
+    ) -> io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -230,9 +265,38 @@ impl WorkspaceDir {
             .custom_flags(NOFOLLOW_FLAGS)
             .open(self.child(name)?)?;
         file.write_all(contents)?;
-        self.give_to_owner(&file)?;
+        match owner {
+            Some((uid, gid)) => {
+                let meta = file.metadata()?;
+                if (meta.uid(), meta.gid()) != (uid, gid) {
+                    std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
+                }
+            }
+            None => self.give_to_owner(&file)?,
+        }
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
         file.sync_data()
+    }
+
+    /// Write what this directory holds to disk: a rename in it, say.
+    pub fn sync(&self) -> io::Result<()> {
+        self.dir.sync_all()
+    }
+
+    /// The regular file `name`, open to be locked, made (mode 0600, the
+    /// directory's owner's) if it is not there.
+    pub fn open_lock(&self, name: &str) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(NOFOLLOW_FLAGS)
+            .open(self.child(name)?)?;
+        require_regular(name, &file.metadata()?)?;
+        self.give_to_owner(&file)?;
+        Ok(file)
     }
 
     /// Move the entry `name` to `to`, as `as_name` there, where no entry but

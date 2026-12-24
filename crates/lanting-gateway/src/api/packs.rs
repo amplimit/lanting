@@ -10,27 +10,32 @@
 //!   in the files its tools read on their next command.
 //! - `PUT /agents/{id}/packs/{name}`: enable an installed pack for an agent:
 //!   its skills placed in the agent's workspace, the agent's limits raised
-//!   to the pack's least where they are lower, its MCP servers added to the
-//!   agent's own policy with MCP turned on in it (`can_use_mcp`), and the
-//!   agent restarted if it runs. For an agent held to its owner's role, a
-//!   least above what the role allows, MCP off in the role, or a server of
-//!   the pack's the role does not list is refused, saying which; so is a
-//!   least above `[agents] memory_total_mb`. A server that would like the
-//!   owner's chats is added with them off: only the owner turns them on.
+//!   to the pack's least where they are lower, MCP turned on in its own
+//!   policy (`can_use_mcp`) where the pack has MCP servers and it is off,
+//!   and the agent restarted if it runs. The pack's MCP servers are written
+//!   nowhere: the agent gets them each time its policy is resolved, while
+//!   the pack is enabled for it and installed
+//!   ([`policy_resolver::add_pack_servers`]). For an agent held to its
+//!   owner's role, a least above what the role allows, MCP off in the role,
+//!   or a server of the pack's the role does not list as the pack has it,
+//!   is refused, saying which; so is a least above `[agents]
+//!   memory_total_mb`, and a server of the same name that runs otherwise,
+//!   of the agent's own or of another pack enabled for it.
 //! - `DELETE /agents/{id}/packs/{name}`: disable it: the skills enabling
-//!   placed taken out (to `.archive/`, as removed skills are), the MCP
-//!   servers it added removed, the limits and `can_use_mcp` left as they
+//!   placed taken out (to `.archive/`, as removed skills are), the pack's
+//!   MCP servers gone with it, the limits and `can_use_mcp` left as they
 //!   are, and the agent restarted if it runs.
 //!
 //! What enabling did is kept in the agent's config, under `packs`
-//! ([`CONFIG_KEY`]), by pack ([`Enabled`]): the folders of `skills/` it
-//! placed and the MCP servers it added, which are what disabling undoes,
-//! with no need of the pack's manifest: a pack removed from the host while
-//! enabled is shown as missing, keeps its skills, and is disabled the same
-//! way. It is in the config rather than a table of its own because it
-//! changes in the same write as the agent's policy, goes with the agent
-//! when the agent is deleted, and needs no migration. Only this module
-//! writes it: `PATCH /agents/{id}` refuses to.
+//! ([`CONFIG_KEY`]), by pack ([`Enabled`]): that the pack is enabled, which
+//! gives the agent its servers, and the folders of `skills/` it placed,
+//! which disabling takes out, with no need of the pack's manifest: a pack
+//! removed from the host while enabled is shown as missing, gives no
+//! servers, keeps its skills, and is disabled the same way. It is in the
+//! config rather than a table of its own because it changes in the same
+//! write as the agent's policy, goes with the agent when the agent is
+//! deleted, and needs no migration. Only this module writes it: `PATCH
+//! /agents/{id}` refuses to.
 
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr as _;
@@ -72,10 +77,6 @@ pub struct Enabled {
     /// Not those it found taken and left as they were.
     #[serde(default)]
     pub skills: Vec<String>,
-    /// The MCP servers enabling added to the agent's own policy, removed by
-    /// disabling. Not those the agent had already.
-    #[serde(default)]
-    pub mcp_servers: Vec<String>,
     /// Whether enabling turned MCP on for the agent (`can_use_mcp`, in its
     /// own policy). Disabling leaves it on, as it leaves the limits raised.
     #[serde(default)]
@@ -158,8 +159,9 @@ pub struct PackView {
     pub agents: Vec<AgentUsing>,
 }
 
-/// A pack enabled for agents that is not installed any more: its skills
-/// stay in their workspaces until it is disabled.
+/// A pack enabled for agents that is not installed any more: it gives them
+/// no MCP servers, and its skills stay in their workspaces until it is
+/// disabled.
 #[derive(Debug, Clone, Serialize)]
 pub struct MissingView {
     pub name: String,
@@ -206,21 +208,46 @@ pub struct EnableView {
     pub kept_skills: Vec<String>,
     /// The agent's limits raised, in its own policy.
     pub limits: Vec<Limit>,
-    /// The MCP servers added to the agent's own policy.
+    /// The pack's MCP servers that run for the agent, as its policy is
+    /// resolved now.
     pub mcp_servers: Vec<String>,
-    /// The pack's MCP servers the agent had already, as the pack has them,
-    /// left as they were.
+    /// The pack's MCP servers the agent's own MCP settings define already,
+    /// as the pack has them: they run as the agent has them, the owner's
+    /// chats switch with them.
     pub kept_mcp_servers: Vec<String>,
     /// Whether MCP was turned on for the agent (`can_use_mcp`, in its own
     /// policy), for the pack's MCP servers: it was off.
     pub mcp_turned_on: bool,
     /// Those of the pack's MCP servers that would like the owner's chats and
-    /// do not have them: only the agent's owner turns them on, in the
-    /// agent's MCP settings.
+    /// do not have them: only the agent's owner turns them on, with an entry
+    /// of the server's name in the agent's MCP settings.
     pub chats_off: Vec<String>,
     /// The pack's MCP servers that do not run for the agent, and why.
     pub mcp_servers_off: BTreeMap<String, String>,
     pub restart: Restart,
+}
+
+impl EnableView {
+    /// For a pack enabled at `version` already: nothing done.
+    fn unchanged(pack: String, version: String) -> Self {
+        Self {
+            pack,
+            version,
+            changed: false,
+            skills: Vec::new(),
+            kept_skills: Vec::new(),
+            limits: Vec::new(),
+            mcp_servers: Vec::new(),
+            kept_mcp_servers: Vec::new(),
+            mcp_turned_on: false,
+            chats_off: Vec::new(),
+            mcp_servers_off: BTreeMap::new(),
+            restart: Restart {
+                restarted: false,
+                error: None,
+            },
+        }
+    }
 }
 
 /// What disabling a pack for an agent did.
@@ -231,8 +258,6 @@ pub struct DisableView {
     pub skills: Vec<String>,
     /// Those enabling placed that were gone already.
     pub skills_gone: Vec<String>,
-    /// The MCP servers removed from the agent's own policy.
-    pub mcp_servers: Vec<String>,
     /// MCP, which enabling turned on for the agent (`can_use_mcp`), is left
     /// on, as the limits are left raised: the agent's owner turns it off in
     /// the agent's MCP settings.
@@ -327,7 +352,8 @@ fn pack_view(host: &packs::Packs, record: &InstalledPack) -> PackView {
 }
 
 /// `PUT /settings/packs/{name}/settings`: a JSON object of the settings to
-/// change and their values; the others are left as they are.
+/// change and their values; the others are left as they are. Audited with
+/// the names of the settings set, never their values.
 pub async fn settings_put(
     State(state): State<AppState>,
     user: AuthedUser,
@@ -343,7 +369,7 @@ pub async fn settings_put(
     let details = json!({
         "pack": name,
         "version": record.manifest.version,
-        "values": values,
+        "settings": values.keys().collect::<Vec<_>>(),
     });
     {
         let _changing = CHANGING.lock().await;
@@ -498,13 +524,16 @@ fn refusal(pack: &str, short: &[Limit], ceiling: &str, kind: Ceiling) -> String 
 pub enum McpShort {
     /// MCP is off in it (`can_use_mcp`).
     Off,
-    /// It does not list these servers, or has them off: an agent held to its
-    /// owner's role runs only the servers the role lists.
+    /// It does not list these servers as the pack has them, or has them off:
+    /// an agent held to its owner's role runs only the servers the role
+    /// lists, as the role has them.
     Unlisted(Vec<String>),
 }
 
 /// What of `owner` keeps the MCP servers `servers` from running for an
-/// agent held to it; `None` when nothing does.
+/// agent held to it; `None` when nothing does. A server runs only where
+/// `owner` lists one of its name, on, that runs as the pack's does, the
+/// owner's chats aside ([`policy_resolver::runs_alike`]).
 pub fn mcp_short(owner: &Policy, servers: &BTreeMap<String, McpServerConfig>) -> Option<McpShort> {
     if servers.is_empty() {
         return None;
@@ -513,9 +542,14 @@ pub fn mcp_short(owner: &Policy, servers: &BTreeMap<String, McpServerConfig>) ->
         return Some(McpShort::Off);
     }
     let unlisted: Vec<String> = servers
-        .keys()
-        .filter(|name| !owner.mcp_servers.get(*name).is_some_and(|s| s.enabled))
-        .cloned()
+        .iter()
+        .filter(|(name, server)| {
+            !owner
+                .mcp_servers
+                .get(*name)
+                .is_some_and(|listed| listed.enabled && policy_resolver::runs_alike(listed, server))
+        })
+        .map(|(name, _)| name.clone())
         .collect();
     (!unlisted.is_empty()).then_some(McpShort::Unlisted(unlisted))
 }
@@ -535,8 +569,8 @@ fn mcp_refusal(pack: &str, short: &McpShort, ceiling: &str, kind: Ceiling) -> St
             };
             format!(
                 "the {pack} pack's MCP {noun} {} would not run: {ceiling} does not list {them} \
-                 on, and an agent held to its owner's role runs only the servers the role \
-                 lists: {}",
+                 on as the pack has {them}, and an agent held to its owner's role runs only the \
+                 servers the role lists: {}",
                 servers.join(", "),
                 kind.fix(&format!("list {them}"))
             )
@@ -556,74 +590,190 @@ fn own_servers(config: &Value) -> Result<Option<HashMap<String, McpServerConfig>
     }
 }
 
-/// The servers of the owner's policy that run for the agent while its own
-/// policy lists none, for its own policy to list once the pack's are added
-/// to it: an own policy that lists servers replaces the owner's. A server
-/// given secrets or the owner's chats is left out: from the owner's policy
-/// it does not start, and listed in the agent's own it would get them.
-fn kept_of_owner(owner: &Policy) -> HashMap<String, McpServerConfig> {
-    owner
-        .mcp_servers
-        .iter()
-        .filter(|(_, server)| !server.uses_secrets() && !server.chats)
-        .map(|(name, server)| (name.clone(), server.clone()))
-        .collect()
-}
-
-/// The agent's own MCP servers with the pack's added.
-#[derive(Debug, Clone)]
+/// What the agent has already of a pack's MCP servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Servers {
-    pub servers: HashMap<String, McpServerConfig>,
-    pub added: Vec<String>,
+    /// Those its own policy defines as the pack does: they run as the agent
+    /// has them, the owner's chats switch with them.
     pub kept: Vec<String>,
+    /// Those that would like the owner's chats, which the agent's own
+    /// policy does not give them.
     pub chats_off: Vec<String>,
 }
 
-/// `own` with the MCP servers of the pack `pack` added. A server is added
-/// with `chats` off, whatever the pack says: only the owner turns them on.
-/// One the agent has of the same name is kept as it is, its `chats` with it,
-/// when it runs as the pack's does; one that does not is refused.
-pub fn add_servers(
-    mut own: HashMap<String, McpServerConfig>,
+/// What the agent whose own policy lists the MCP servers `own`, and for
+/// which the packs `others` (by pack, their servers) are enabled, has
+/// already of the servers `servers` of the pack `pack`. A server of the
+/// same name that does not run as the pack's does, the owner's chats aside
+/// ([`policy_resolver::runs_alike`]), is refused: of the agent's own, it
+/// would run in the pack's place; of another pack, one of the two would.
+pub fn check_servers(
+    own: &HashMap<String, McpServerConfig>,
+    others: &BTreeMap<String, BTreeMap<String, McpServerConfig>>,
     servers: &BTreeMap<String, McpServerConfig>,
     pack: &str,
 ) -> Result<Servers, String> {
-    let mut added = Vec::new();
-    let mut kept = Vec::new();
-    let mut chats_off = Vec::new();
+    let mut found = Servers::default();
     for (name, server) in servers {
-        match own.get(name) {
-            Some(there) => {
-                let mut wanted = server.clone();
-                wanted.chats = there.chats;
-                if !there.runs_as(&wanted) {
-                    return Err(format!(
-                        "the agent has an MCP server named {name} that is not the {pack} \
-                         pack's: rename or remove it in the agent's MCP settings first"
-                    ));
-                }
-                if server.chats && !there.chats {
-                    chats_off.push(name.clone());
-                }
-                kept.push(name.clone());
+        if let Some(there) = own.get(name) {
+            if !policy_resolver::runs_alike(there, server) {
+                return Err(format!(
+                    "the agent has an MCP server named {name} that is not the {pack} \
+                     pack's: rename or remove it in the agent's MCP settings first"
+                ));
             }
-            None => {
-                let mut put = server.clone();
-                put.chats = false;
-                if server.chats {
-                    chats_off.push(name.clone());
-                }
-                own.insert(name.clone(), put);
-                added.push(name.clone());
+            found.kept.push(name.clone());
+        }
+        for (other, theirs) in others {
+            if theirs
+                .get(name)
+                .is_some_and(|their| !policy_resolver::runs_alike(their, server))
+            {
+                return Err(format!(
+                    "the {other} pack, enabled for the agent, has an MCP server named {name} \
+                     that is not the {pack} pack's: disable that pack for the agent first"
+                ));
             }
         }
+        if server.chats && !own.get(name).is_some_and(|there| there.chats) {
+            found.chats_off.push(name.clone());
+        }
     }
-    Ok(Servers {
-        servers: own,
-        added,
-        kept,
-        chats_off,
-    })
+    Ok(found)
+}
+
+/// Why the pack's MCP server `name` (`wanted`, as the pack has it) does not
+/// run for an agent whose policy, resolved, is `policy`, held to its
+/// owner's role or not (`clamped`); `own`, the servers the agent's own
+/// settings define as they run ([`crate::secrets::own_mcp_servers`]).
+/// `None` when it runs.
+pub fn why_off(
+    policy: &Policy,
+    own: &[String],
+    name: &str,
+    wanted: &McpServerConfig,
+    clamped: bool,
+) -> Option<String> {
+    if !policy.permissions.can_use_mcp {
+        return Some(
+            "MCP is off for the agent (can_use_mcp): its owner turns it on in the agent's MCP \
+             settings"
+                .into(),
+        );
+    }
+    let Some(runs) = policy.mcp_servers.get(name) else {
+        return Some(if clamped {
+            "the owner's role does not list an MCP server of this name that runs as the \
+             pack's does, which an agent held to its owner's role needs"
+                .into()
+        } else {
+            "it is not among the agent's MCP servers: the gateway's operator does not allow it"
+                .into()
+        });
+    };
+    if !policy_resolver::runs_alike(runs, wanted) {
+        return Some(
+            "another MCP server of this name, the agent's own or its owner's, runs in its place"
+                .into(),
+        );
+    }
+    if !runs.enabled {
+        return Some(
+            "it is turned off (enabled = false), in the agent's MCP settings or the owner's role"
+                .into(),
+        );
+    }
+    if runs.chats && !own.iter().any(|mine| mine == name) {
+        return Some(
+            "the owner's role gives it the owner's chats, which only the agent's own MCP \
+             settings may: it does not start"
+                .into(),
+        );
+    }
+    None
+}
+
+/// The agent's config `current`, as it is when it is written, with the pack
+/// `name` enabled (`enabled`, as its entry of [`CONFIG_KEY`]): its limits
+/// below the pack's least `needs` raised to it in the agent's own policy, a
+/// limit its own policy does not set being its owner's (`owner`), and, for
+/// a pack with MCP servers (`servers`), MCP turned on there where it is off
+/// and only then. Nothing else of its own policy is written, so a change
+/// made to it since enabling began (`PATCH /agents/{id}`, the agent's MCP
+/// settings) stays; nothing at all where nothing is raised or turned on.
+/// With the limits raised and whether MCP was turned on.
+pub fn enabled_config(
+    current: &Value,
+    owner: &Policy,
+    name: &str,
+    needs: &PackLimits,
+    servers: bool,
+    mut enabled: Enabled,
+) -> Result<(Value, Vec<Limit>, bool), ApiError> {
+    let mut config = current.as_object().cloned().unwrap_or_default();
+    let mut own = config
+        .get("policy")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let set = |limit: &str| {
+        own.get("resource_limits")
+            .and_then(|limits| limits.get(limit))
+            .and_then(Value::as_u64)
+    };
+    let mut has = owner.resource_limits.clone();
+    if let Some(memory_mb) = set("memory_mb") {
+        has.memory_mb = memory_mb;
+    }
+    if let Some(pids_max) = set("pids_max").and_then(|n| u32::try_from(n).ok()) {
+        has.pids_max = pids_max;
+    }
+    let raised = below(&has, needs);
+    if !raised.is_empty() {
+        let mut limits = own
+            .get("resource_limits")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for limit in &raised {
+            limits.insert(limit.limit.into(), json!(limit.to));
+        }
+        own.insert("resource_limits".into(), Value::Object(limits));
+    }
+    let on = own
+        .get("permissions")
+        .and_then(|permissions| permissions.get("can_use_mcp"))
+        .and_then(Value::as_bool)
+        .unwrap_or(owner.permissions.can_use_mcp);
+    let turned_on = servers && !on;
+    if turned_on {
+        let mut permissions = own
+            .get("permissions")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        permissions.insert("can_use_mcp".into(), Value::Bool(true));
+        own.insert("permissions".into(), Value::Object(permissions));
+    }
+    if !raised.is_empty() || turned_on {
+        let own = Value::Object(own);
+        // As `PATCH /agents/{id}` checks it: an override the resolver
+        // dropped would drop its restrictions too.
+        crate::api::agents::check_policy_override(&own)?;
+        config.insert("policy".into(), own);
+    }
+    enabled.mcp_turned_on = turned_on;
+    let mut packs = config
+        .get(CONFIG_KEY)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    packs.insert(
+        name.to_string(),
+        serde_json::to_value(&enabled).map_err(|e| ApiError::Internal(e.to_string()))?,
+    );
+    config.insert(CONFIG_KEY.into(), Value::Object(packs));
+    Ok((Value::Object(config), raised, turned_on))
 }
 
 /// Restart agent `id` for `by`, when it runs, saying `why` in the audit
@@ -656,11 +806,19 @@ async fn restart(state: &AppState, by: UserId, id: AgentId, why: Value) -> Resta
     }
 }
 
-/// The skills just placed in `workspace` taken out again.
+/// The skills just placed in `workspace` deleted again, as enabling did not
+/// go through: nothing of them is the agent's, so they are not archived as
+/// skills taken out are. Nothing is followed if it is a link.
 async fn unplace(workspace: std::path::PathBuf, folders: Vec<String>) {
     let _ = tokio::task::spawn_blocking(move || {
+        let Ok(ws) = crate::agent_files::WorkspaceDir::open(&workspace) else {
+            return;
+        };
+        let Ok(Some(skills)) = ws.subdir("skills") else {
+            return;
+        };
         for folder in folders {
-            let _ = crate::skill_install::remove(&workspace, &folder);
+            let _ = skills.remove_tree(&folder);
         }
     })
     .await;
@@ -674,32 +832,24 @@ pub async fn enable(
 ) -> Result<Json<EnableView>, ApiError> {
     user.must_operate("enabling a pack for an agent")?;
     let agent = agent_of(&state, &id).await?;
-    let record = state.mounts.packs.record(&name).ok_or(ApiError::NotFound)?;
-    let manifest = record.manifest.clone();
     let _changing = CHANGING.lock().await;
     // As it is now that no other change is under way.
     let agent = repo::find_by_id(&state.db, agent.id)
         .await?
         .ok_or(ApiError::NotFound)?;
     if let Some(enabled) = enabled_of(&agent.config).remove(&name) {
-        return Ok(Json(EnableView {
-            pack: name,
-            version: enabled.version,
-            changed: false,
-            skills: Vec::new(),
-            kept_skills: Vec::new(),
-            limits: Vec::new(),
-            mcp_servers: Vec::new(),
-            kept_mcp_servers: Vec::new(),
-            mcp_turned_on: false,
-            chats_off: Vec::new(),
-            mcp_servers_off: BTreeMap::new(),
-            restart: Restart {
-                restarted: false,
-                error: None,
-            },
-        }));
+        return Ok(Json(EnableView::unchanged(name, enabled.version)));
     }
+    // The pack's record as it is now, and its skills, read while a
+    // `lanting pack` updating it is waited for: the two of one version.
+    let host = state.mounts.packs.clone();
+    let wanted = name.clone();
+    let (record, skills) = tokio::task::spawn_blocking(move || host.read_skills(&wanted))
+        .await
+        .map_err(joined)?
+        .map_err(|why| ApiError::Conflict(format!("the pack's skills cannot be placed: {why}")))?
+        .ok_or(ApiError::NotFound)?;
+    let manifest = record.manifest;
 
     let multi_user = state.trusted_proxies.is_some();
     let clamped = policy_resolver::clamps(&state.db, agent.owner_id, multi_user).await;
@@ -731,24 +881,19 @@ pub async fn enable(
             )));
         }
     }
-    let policy = policy_resolver::for_session(&state.db, &agent, multi_user).await;
-    let raised = below(&policy.resource_limits, &manifest.limits);
-    let servers = if manifest.mcp_servers.is_empty() {
-        None
-    } else {
-        let own = own_servers(&agent.config)?.unwrap_or_else(|| kept_of_owner(&owner));
-        Some(add_servers(own, &manifest.mcp_servers, &name).map_err(ApiError::Conflict)?)
-    };
-    // The pack's servers run only with MCP on: enabling turns it on in the
-    // agent's own policy, which a role that does not allow it was refused
-    // for above.
-    let mcp_turned_on = servers.is_some() && !policy.permissions.can_use_mcp;
+    let installed = &state.mounts.packs;
+    let others: BTreeMap<String, BTreeMap<String, McpServerConfig>> = enabled_of(&agent.config)
+        .into_keys()
+        .filter_map(|other| {
+            installed
+                .record(&other)
+                .map(|record| (other, record.manifest.mcp_servers))
+        })
+        .collect();
+    let own = own_servers(&agent.config)?.unwrap_or_default();
+    let servers =
+        check_servers(&own, &others, &manifest.mcp_servers, &name).map_err(ApiError::Conflict)?;
 
-    let host = state.mounts.packs.clone();
-    let skills = tokio::task::spawn_blocking(move || host.read_skills(&record))
-        .await
-        .map_err(joined)?
-        .map_err(|why| ApiError::Conflict(format!("the pack's skills cannot be placed: {why}")))?;
     let workspace = crate::api::agents::workspace_for(&state, agent.id);
     let placed = if skills.is_empty() {
         Placed::default()
@@ -770,60 +915,23 @@ pub async fn enable(
         enabled_at: Utc::now(),
         enabled_by: user.id.to_string(),
         skills: placed.written.clone(),
-        mcp_servers: servers
-            .as_ref()
-            .map(|s| s.added.clone())
-            .unwrap_or_default(),
-        mcp_turned_on,
+        mcp_turned_on: false,
     };
+    let has_servers = !manifest.mcp_servers.is_empty();
+    // Worked out from the config as it is when it is written, so a change
+    // made to it meanwhile stays.
+    let mut done: Option<(Vec<Limit>, bool)> = None;
     let written = repo::update_config(&state.db, agent.id, None, |current| {
-        let mut config = current.as_object().cloned().unwrap_or_default();
-        if !raised.is_empty() || servers.is_some() {
-            let mut own = config
-                .get("policy")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            if !raised.is_empty() {
-                let mut limits = own
-                    .get("resource_limits")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                for limit in &raised {
-                    limits.insert(limit.limit.into(), json!(limit.to));
-                }
-                own.insert("resource_limits".into(), Value::Object(limits));
-            }
-            if let Some(servers) = &servers {
-                let listed = serde_json::to_value(&servers.servers)
-                    .map_err(|e| ApiError::Internal(e.to_string()))?;
-                own.insert("mcp_servers".into(), listed);
-                let mut permissions = own
-                    .get("permissions")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                permissions.insert("can_use_mcp".into(), Value::Bool(true));
-                own.insert("permissions".into(), Value::Object(permissions));
-            }
-            let own = Value::Object(own);
-            // As `PATCH /agents/{id}` checks it: an override the resolver
-            // dropped would drop its restrictions too.
-            crate::api::agents::check_policy_override(&own)?;
-            config.insert("policy".into(), own);
-        }
-        let mut packs = config
-            .get(CONFIG_KEY)
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        packs.insert(
-            name.clone(),
-            serde_json::to_value(&enabled).map_err(|e| ApiError::Internal(e.to_string()))?,
-        );
-        config.insert(CONFIG_KEY.into(), Value::Object(packs));
-        Ok::<_, ApiError>(Value::Object(config))
+        let (config, raised, turned_on) = enabled_config(
+            current,
+            &owner,
+            &name,
+            &manifest.limits,
+            has_servers,
+            enabled,
+        )?;
+        done = Some((raised, turned_on));
+        Ok::<_, ApiError>(config)
     })
     .await;
     let updated = match written {
@@ -837,9 +945,23 @@ pub async fn enable(
             return Err(e.into());
         }
     };
-    let (added, kept, chats_off) = servers
-        .map(|s| (s.added, s.kept, s.chats_off))
-        .unwrap_or_default();
+    let (raised, mcp_turned_on) = done.unwrap_or_default();
+
+    let after = policy_resolver::resolve(&state.db, &updated, multi_user, Some(installed)).await;
+    let mine = crate::secrets::own_mcp_servers(&updated.config, &after);
+    let mcp_servers_off: BTreeMap<String, String> = manifest
+        .mcp_servers
+        .iter()
+        .filter_map(|(server, wanted)| {
+            why_off(&after, &mine, server, wanted, clamped).map(|why| (server.clone(), why))
+        })
+        .collect();
+    let running: Vec<String> = manifest
+        .mcp_servers
+        .keys()
+        .filter(|server| !mcp_servers_off.contains_key(*server))
+        .cloned()
+        .collect();
     audit::record_agent_action(
         &state.db,
         user.id,
@@ -851,31 +973,14 @@ pub async fn enable(
             "skills": placed.written,
             "kept_skills": placed.kept,
             "limits": raised,
-            "mcp_servers": added,
-            "kept_mcp_servers": kept,
+            "mcp_servers": running,
+            "kept_mcp_servers": servers.kept,
             "mcp_turned_on": mcp_turned_on,
-            "chats_off": chats_off,
+            "chats_off": servers.chats_off,
+            "mcp_servers_off": mcp_servers_off.keys().collect::<Vec<_>>(),
         }),
     )
     .await;
-
-    let after = policy_resolver::for_session(&state.db, &updated, multi_user).await;
-    let mcp_servers_off = manifest
-        .mcp_servers
-        .keys()
-        .filter_map(|server| {
-            let why = if !after.permissions.can_use_mcp {
-                "MCP is off for the agent (can_use_mcp): its owner turns it on in the agent's \
-                 MCP settings"
-            } else if !after.mcp_servers.contains_key(server) {
-                "the owner's role does not list an MCP server of this name, which the agents \
-                 of its people need"
-            } else {
-                return None;
-            };
-            Some((server.clone(), why.to_string()))
-        })
-        .collect();
     let restart = restart(
         &state,
         user.id,
@@ -890,10 +995,10 @@ pub async fn enable(
         skills: placed.written,
         kept_skills: placed.kept,
         limits: raised,
-        mcp_servers: added,
-        kept_mcp_servers: kept,
+        mcp_servers: running,
+        kept_mcp_servers: servers.kept,
         mcp_turned_on,
-        chats_off,
+        chats_off: servers.chats_off,
         mcp_servers_off,
         restart,
     }))
@@ -936,19 +1041,10 @@ pub async fn disable(
     .map_err(joined)?
     .map_err(ApiError::Conflict)?;
 
-    let servers = enabled.mcp_servers.clone();
+    // The pack's MCP servers go with it: the agent's policy, resolved,
+    // gives them only to the agents the pack is enabled for.
     let written = repo::update_config(&state.db, agent.id, None, |current| {
         let mut config = current.as_object().cloned().unwrap_or_default();
-        if let Some(listed) = config
-            .get_mut("policy")
-            .and_then(Value::as_object_mut)
-            .and_then(|own| own.get_mut("mcp_servers"))
-            .and_then(Value::as_object_mut)
-        {
-            for server in &servers {
-                listed.remove(server);
-            }
-        }
         let mut packs = config
             .get(CONFIG_KEY)
             .and_then(Value::as_object)
@@ -977,7 +1073,6 @@ pub async fn disable(
             "version": enabled.version,
             "skills": removed,
             "skills_gone": gone,
-            "mcp_servers": enabled.mcp_servers,
             "mcp_left_on": mcp_left_on,
         }),
     )
@@ -993,7 +1088,6 @@ pub async fn disable(
         pack: name,
         skills: removed,
         skills_gone: gone,
-        mcp_servers: enabled.mcp_servers,
         mcp_left_on,
         restart,
     }))
@@ -1005,7 +1099,9 @@ mod tests {
 
     use super::*;
     use crate::packs::tests::{Host, SETTINGS, SKILL, installed, manifest};
+    use lanting_core::{RoleId, TeamId};
     use lanting_db::repo::agents::NewAgent;
+    use lanting_db::repo::roles;
 
     /// A pack of one skill that needs more than the default limits, with
     /// settings and two MCP servers, one of which would like the owner's
@@ -1056,11 +1152,7 @@ mod tests {
         }
     }
 
-    async fn agent_of_user(
-        state: &AppState,
-        owner: UserId,
-        team: Option<lanting_core::TeamId>,
-    ) -> Agent {
+    async fn agent_of_user(state: &AppState, owner: UserId, team: Option<TeamId>) -> Agent {
         repo::create(
             &state.db,
             NewAgent {
@@ -1074,10 +1166,20 @@ mod tests {
         .expect("agent")
     }
 
+    /// The agent's config replaced by `config`.
+    async fn set_config(state: &AppState, agent: &Agent, config: Value) {
+        repo::update_config(&state.db, agent.id, None, |_| {
+            Ok::<_, std::convert::Infallible>(config)
+        })
+        .await
+        .expect("config")
+        .unwrap();
+    }
+
     /// A user with the seeded role `role` in a team of their own, and the
     /// team.
-    async fn in_role(state: &AppState, role: &str) -> (UserId, lanting_core::TeamId) {
-        use lanting_db::repo::{roles, team_memberships, teams, users};
+    async fn in_role(state: &AppState, role: &str) -> (UserId, TeamId) {
+        use lanting_db::repo::{team_memberships, teams, users};
         let db = &state.db;
         let user = users::create(db, users::NewUser { display_name: "m" })
             .await
@@ -1105,6 +1207,22 @@ mod tests {
             .expect("find")
             .expect("agent")
             .config
+    }
+
+    /// The agent's policy as it is resolved now, by the installed packs.
+    async fn session(s: &Setup, agent: &Agent, multi_user: bool) -> Policy {
+        let agent = repo::find_by_id(&s.state.db, agent.id)
+            .await
+            .expect("find")
+            .expect("agent");
+        policy_resolver::resolve(&s.state.db, &agent, multi_user, Some(&s.state.mounts.packs)).await
+    }
+
+    /// The names of the MCP servers of `policy`, in order.
+    fn names(policy: &Policy) -> Vec<String> {
+        let mut names: Vec<String> = policy.mcp_servers.keys().cloned().collect();
+        names.sort();
+        names
     }
 
     fn on(agent: &Agent) -> Path<(String, String)> {
@@ -1149,7 +1267,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enabling_places_the_skill_raises_the_limits_and_adds_the_servers_without_chats() {
+    async fn enabling_places_the_skill_raises_the_limits_and_gives_the_servers_without_chats() {
         let s = setup(false).await;
         let agent = agent_of_user(&s.state, s.operator.id, None).await;
         let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
@@ -1174,6 +1292,7 @@ mod tests {
             ]
         );
         assert_eq!(done.mcp_servers, ["demo-chats", "demo-files"]);
+        assert!(done.kept_mcp_servers.is_empty());
         assert_eq!(done.chats_off, ["demo-chats"]);
         assert!(done.mcp_turned_on, "MCP was off for the agent");
         assert!(
@@ -1191,31 +1310,24 @@ mod tests {
         let policy = &config["policy"];
         assert_eq!(policy["resource_limits"]["memory_mb"], 1536);
         assert_eq!(policy["resource_limits"]["pids_max"], 256);
-        assert_eq!(
-            policy["mcp_servers"]["demo-chats"]["args"],
-            json!(["chats"])
-        );
-        assert!(
-            policy["mcp_servers"]["demo-chats"].get("chats").is_none(),
-            "the owner's chats are never turned on for them: {policy}"
-        );
         assert_eq!(policy["permissions"]["can_use_mcp"], true);
-        let session = policy_resolver::for_session(
-            &s.state.db,
-            &repo::find_by_id(&s.state.db, agent.id)
-                .await
-                .unwrap()
-                .unwrap(),
-            false,
-        )
-        .await;
-        assert!(!session.mcp_servers["demo-chats"].chats);
+        assert!(
+            policy.get("mcp_servers").is_none(),
+            "the pack's servers are not written in the agent's own policy: {policy}"
+        );
+        let session = session(&s, &agent, false).await;
         assert!(session.permissions.can_use_mcp);
         assert_eq!(session.resource_limits.memory_mb, 1536);
+        assert_eq!(names(&session), ["demo-chats", "demo-files"]);
+        assert_eq!(session.mcp_servers["demo-chats"].args, ["chats"]);
+        assert_eq!(session.mcp_servers["demo-files"].args, ["files"]);
+        assert!(
+            session.mcp_servers.values().all(|server| !server.chats),
+            "the owner's chats are never turned on for them"
+        );
         let enabled = &enabled_of(&config)["demo"];
         assert_eq!(enabled.version, "0.1.0");
         assert_eq!(enabled.skills, ["demo"]);
-        assert_eq!(enabled.mcp_servers, ["demo-chats", "demo-files"]);
         assert!(enabled.mcp_turned_on);
 
         // Enabled already: nothing more is done.
@@ -1234,56 +1346,96 @@ mod tests {
         assert_eq!(pack.agents[0].id, agent.id.to_string());
         assert!(!pack.agents[0].outdated);
         assert!(page.missing.is_empty());
+
+        // Not installed: 404.
+        let e = enable(
+            State(s.state.clone()),
+            s.operator.clone(),
+            Path((agent.id.to_string(), "other".into())),
+        )
+        .await
+        .expect_err("not installed");
+        assert!(matches!(e, ApiError::NotFound), "{e:?}");
     }
 
     #[tokio::test]
-    async fn the_owner_s_chats_stay_as_the_owner_set_them() {
+    async fn the_owner_s_chats_are_the_agent_s_own_entry_and_stay_as_the_owner_set_them() {
         let s = setup(false).await;
         let agent = agent_of_user(&s.state, s.operator.id, None).await;
-        repo::update_config(&s.state.db, agent.id, None, |_| {
-            Ok::<_, std::convert::Infallible>(json!({
-                "policy": {"mcp_servers": {
-                    "demo-chats": {"binary": "demo", "args": ["chats"], "chats": true}
-                }}
-            }))
-        })
-        .await
-        .expect("config")
-        .unwrap();
+        let own = json!({"demo-chats": {"binary": "demo", "args": ["chats"], "chats": true}});
+        set_config(
+            &s.state,
+            &agent,
+            json!({"policy": {"mcp_servers": own.clone()}}),
+        )
+        .await;
         let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
             .expect("enabled");
         assert_eq!(done.kept_mcp_servers, ["demo-chats"]);
-        assert_eq!(done.mcp_servers, ["demo-files"]);
+        assert_eq!(done.mcp_servers, ["demo-chats", "demo-files"]);
         assert!(done.chats_off.is_empty());
+        assert!(
+            done.mcp_servers_off.is_empty(),
+            "{:?}",
+            done.mcp_servers_off
+        );
         let config = config_of(&s.state, &agent).await;
-        assert_eq!(config["policy"]["mcp_servers"]["demo-chats"]["chats"], true);
+        assert_eq!(config["policy"]["mcp_servers"], own);
+        let session = session(&s, &agent, false).await;
+        assert!(
+            session.mcp_servers["demo-chats"].chats,
+            "the owner turned them on"
+        );
+        assert!(!session.mcp_servers["demo-files"].chats);
 
-        // Disabling removes only what enabling added.
+        // Disabling leaves the agent's own servers as they are.
         let Json(undone) = disable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
             .expect("disabled");
-        assert_eq!(undone.mcp_servers, ["demo-files"]);
+        assert_eq!(undone.skills, ["demo"]);
         let config = config_of(&s.state, &agent).await;
-        assert!(config["policy"]["mcp_servers"].get("demo-files").is_none());
-        assert_eq!(config["policy"]["mcp_servers"]["demo-chats"]["chats"], true);
+        assert_eq!(config["policy"]["mcp_servers"], own);
+        assert_eq!(names(&session(&s, &agent, false).await), ["demo-chats"]);
     }
 
     #[test]
-    fn servers_are_added_with_the_chats_off_and_one_of_the_same_name_must_run_as_it() {
+    fn a_server_of_the_same_name_must_run_as_the_pack_s() {
         let pack = installed(&demo()).manifest.mcp_servers;
-        let added = add_servers(HashMap::new(), &pack, "demo").expect("added");
-        assert!(added.servers.values().all(|s| !s.chats));
-        assert_eq!(added.chats_off, ["demo-chats"]);
-        let mut other: HashMap<String, McpServerConfig> = HashMap::new();
+        let none = check_servers(&HashMap::new(), &BTreeMap::new(), &pack, "demo").expect("none");
+        assert!(none.kept.is_empty());
+        assert_eq!(none.chats_off, ["demo-chats"]);
+
+        // The agent's own, as the pack has it but for the owner's chats:
+        // kept, with them.
+        let mut alike = pack["demo-chats"].clone();
+        alike.timeout_seconds = 5;
+        let own = HashMap::from([("demo-chats".to_string(), alike)]);
+        let kept = check_servers(&own, &BTreeMap::new(), &pack, "demo").expect("kept");
+        assert_eq!(kept.kept, ["demo-chats"]);
+        assert!(kept.chats_off.is_empty(), "{:?}", kept.chats_off);
+
         let mut elsewhere = pack["demo-files"].clone();
         elsewhere.args = vec!["everything".into()];
-        other.insert("demo-files".into(), elsewhere);
-        let e = add_servers(other, &pack, "demo").expect_err("another server");
+        let own = HashMap::from([("demo-files".to_string(), elsewhere.clone())]);
+        let e = check_servers(&own, &BTreeMap::new(), &pack, "demo").expect_err("another");
         assert!(
             e.contains("demo-files") && e.contains("not the demo pack's"),
             "{e}"
         );
+
+        // Another pack's, of the same name.
+        let others = BTreeMap::from([(
+            "tools".to_string(),
+            BTreeMap::from([("demo-files".to_string(), elsewhere)]),
+        )]);
+        let e = check_servers(&HashMap::new(), &others, &pack, "demo").expect_err("another's");
+        assert!(
+            e.contains("the tools pack") && e.contains("demo-files"),
+            "{e}"
+        );
+        let alike = BTreeMap::from([("tools".to_string(), pack.clone())]);
+        assert!(check_servers(&HashMap::new(), &alike, &pack, "demo").is_ok());
     }
 
     #[test]
@@ -1306,6 +1458,111 @@ mod tests {
             }]
         );
         assert!(below(&limits, &PackLimits::default()).is_empty());
+    }
+
+    #[test]
+    fn enabling_writes_only_what_it_changes_of_the_config_as_it_is_written() {
+        let owner = Policy::default();
+        let needs = PackLimits {
+            memory_mb: Some(1536),
+            pids_max: Some(256),
+        };
+        let enabled = Enabled {
+            version: "0.1.0".into(),
+            enabled_at: Utc::now(),
+            enabled_by: "operator".into(),
+            skills: Vec::new(),
+            mcp_turned_on: false,
+        };
+        // Changed since enabling began: the memory raised further, a server
+        // added, MCP turned on and the language set.
+        let current = json!({
+            "language": "zh",
+            "policy": {
+                "resource_limits": {"memory_mb": 4096},
+                "mcp_servers": {"notes": {"binary": "notes"}},
+                "permissions": {"can_use_mcp": true}
+            }
+        });
+        let (config, raised, turned_on) =
+            enabled_config(&current, &owner, "demo", &needs, true, enabled.clone())
+                .expect("config");
+        assert_eq!(
+            raised,
+            [Limit {
+                limit: "pids_max",
+                from: 64,
+                to: 256
+            }]
+        );
+        assert!(!turned_on, "MCP is on: it is not written again");
+        assert_eq!(config["language"], "zh");
+        assert_eq!(config["policy"]["resource_limits"]["memory_mb"], 4096);
+        assert_eq!(config["policy"]["resource_limits"]["pids_max"], 256);
+        assert_eq!(
+            config["policy"]["mcp_servers"],
+            current["policy"]["mcp_servers"]
+        );
+        assert_eq!(
+            config["policy"]["permissions"],
+            json!({"can_use_mcp": true})
+        );
+        assert_eq!(config[CONFIG_KEY]["demo"]["version"], "0.1.0");
+        assert_eq!(config[CONFIG_KEY]["demo"]["mcp_turned_on"], false);
+
+        // MCP off: turned on, and only that of the permissions.
+        let (config, raised, turned_on) =
+            enabled_config(&json!({}), &owner, "demo", &needs, true, enabled.clone())
+                .expect("config");
+        assert!(turned_on);
+        assert_eq!(raised.len(), 2);
+        assert_eq!(
+            config["policy"]["permissions"],
+            json!({"can_use_mcp": true})
+        );
+        assert!(config["policy"].get("mcp_servers").is_none(), "{config}");
+        assert_eq!(config[CONFIG_KEY]["demo"]["mcp_turned_on"], true);
+
+        // Nothing to raise or turn on: the agent's own policy untouched.
+        let enough = json!({"policy": {"resource_limits": {"memory_mb": 0, "pids_max": 512}}});
+        let (config, raised, turned_on) =
+            enabled_config(&enough, &owner, "demo", &needs, false, enabled).expect("config");
+        assert!(raised.is_empty() && !turned_on);
+        assert_eq!(config["policy"], enough["policy"]);
+    }
+
+    #[tokio::test]
+    async fn a_patch_made_while_a_pack_is_enabled_stays() {
+        let s = setup(false).await;
+        let agent = agent_of_user(&s.state, s.operator.id, None).await;
+        let patched = json!({
+            "language": "zh",
+            "policy": {"resource_limits": {"memory_mb": 4096}}
+        });
+        let (enabled, patch) = tokio::join!(
+            enable(State(s.state.clone()), s.operator.clone(), on(&agent)),
+            crate::api::agents::patch(
+                State(s.state.clone()),
+                s.operator.clone(),
+                Path(agent.id.to_string()),
+                Json(crate::api::agents::PatchAgentRequest {
+                    name: None,
+                    config: patched.as_object().cloned(),
+                }),
+            ),
+        );
+        let Json(done) = enabled.expect("enabled");
+        assert!(done.changed);
+        patch.expect("patched");
+        // Whichever was written first, neither undid the other: enabling
+        // raised nothing the patch had raised further.
+        let config = config_of(&s.state, &agent).await;
+        assert_eq!(config["language"], "zh", "{config}");
+        assert!(enabled_of(&config).contains_key("demo"), "{config}");
+        assert_eq!(
+            config["policy"]["resource_limits"]["memory_mb"], 4096,
+            "{config}"
+        );
     }
 
     #[tokio::test]
@@ -1340,14 +1597,15 @@ mod tests {
         assert!(e.to_string().contains("an owner in no team"), "{e}");
     }
 
-    /// A user in a team of their own, Sales, with a role of it, sales, of
-    /// the seeded member role's policy as `change` changes it, its limits
-    /// raised to the demo pack's least; and the team and the role.
-    async fn in_sales(
+    /// A role, sales, of a team of its own, Sales, of the seeded member
+    /// role's policy as `change` changes it, its limits raised to the demo
+    /// pack's least, given to `user`; and the team and the role.
+    async fn role_for(
         state: &AppState,
+        user: UserId,
         change: impl FnOnce(&mut Policy),
-    ) -> (UserId, lanting_core::TeamId, lanting_core::RoleId) {
-        use lanting_db::repo::{roles, team_memberships, teams, users};
+    ) -> (TeamId, RoleId) {
+        use lanting_db::repo::{team_memberships, teams};
         let db = &state.db;
         let mut policy = roles::find_by_team_and_name(db, None, "member")
             .await
@@ -1357,9 +1615,6 @@ mod tests {
         policy.resource_limits.memory_mb = 2048;
         policy.resource_limits.pids_max = 512;
         change(&mut policy);
-        let user = users::create(db, users::NewUser { display_name: "m" })
-            .await
-            .expect("user");
         let team = teams::create(db, teams::NewTeam { name: "Sales" })
             .await
             .expect("team");
@@ -1373,10 +1628,25 @@ mod tests {
         )
         .await
         .expect("role");
-        team_memberships::add(db, user.id, team.id, role.id)
+        team_memberships::add(db, user, team.id, role.id)
             .await
             .expect("membership");
-        (user.id, team.id, role.id)
+        (team.id, role.id)
+    }
+
+    /// A user with the role [`role_for`] makes, and the team and the role.
+    async fn in_sales(
+        state: &AppState,
+        change: impl FnOnce(&mut Policy),
+    ) -> (UserId, TeamId, RoleId) {
+        let user = lanting_db::repo::users::create(
+            &state.db,
+            lanting_db::repo::users::NewUser { display_name: "m" },
+        )
+        .await
+        .expect("user");
+        let (team, role) = role_for(state, user.id, change).await;
+        (user.id, team, role)
     }
 
     /// The demo pack's MCP servers as a role lists them: with the owner's
@@ -1425,7 +1695,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_server_the_role_does_not_list_is_refused_and_one_it_lists_runs() {
+    async fn a_server_the_role_does_not_list_as_the_pack_has_it_is_refused_and_one_it_lists_runs() {
         let s = setup(true).await;
         let (member, team, role) = in_sales(&s.state, |policy| {
             policy.permissions.can_use_mcp = true;
@@ -1446,16 +1716,10 @@ mod tests {
 
         // Listed, but off: it does not run either.
         let db = &s.state.db;
-        let mut policy = lanting_db::repo::roles::find_by_id(db, role)
-            .await
-            .unwrap()
-            .unwrap()
-            .policy;
+        let mut policy = roles::find_by_id(db, role).await.unwrap().unwrap().policy;
         policy.mcp_servers = listed(&["demo-chats", "demo-files"]);
         policy.mcp_servers.get_mut("demo-chats").unwrap().enabled = false;
-        lanting_db::repo::roles::set_policy(db, role, &policy)
-            .await
-            .expect("policy");
+        roles::set_policy(db, role, &policy).await.expect("policy");
         let why = forbidden(
             enable(State(s.state.clone()), s.operator.clone(), on(&agent))
                 .await
@@ -1463,11 +1727,24 @@ mod tests {
         );
         assert!(why.contains("MCP server demo-chats would not run"), "{why}");
 
-        // Listed and on: enabled, with MCP on in the agent's own policy.
+        // Listed by its name, but run otherwise than the pack runs it.
         policy.mcp_servers = listed(&["demo-chats", "demo-files"]);
-        lanting_db::repo::roles::set_policy(db, role, &policy)
-            .await
-            .expect("policy");
+        policy.mcp_servers.get_mut("demo-files").unwrap().args = vec!["everything".into()];
+        roles::set_policy(db, role, &policy).await.expect("policy");
+        let why = forbidden(
+            enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+                .await
+                .expect_err("refused"),
+        );
+        assert!(why.contains("MCP server demo-files would not run"), "{why}");
+        assert!(why.contains("as the pack has it"), "{why}");
+        assert!(config_of(&s.state, &agent).await.get(CONFIG_KEY).is_none());
+
+        // Listed as the pack has them, the owner's chats aside: enabled,
+        // with nothing of the agent's own policy written, MCP and the
+        // limits being the role's already.
+        policy.mcp_servers = listed(&["demo-chats", "demo-files"]);
+        roles::set_policy(db, role, &policy).await.expect("policy");
         let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
             .expect("enabled");
@@ -1477,17 +1754,30 @@ mod tests {
             "{:?}",
             done.mcp_servers_off
         );
+        assert_eq!(done.mcp_servers, ["demo-chats", "demo-files"]);
+        assert!(!done.mcp_turned_on, "the role has MCP on");
+        assert!(done.limits.is_empty(), "the role's limits are enough");
         let config = config_of(&s.state, &agent).await;
-        assert_eq!(config["policy"]["permissions"]["can_use_mcp"], true);
-        let session = policy_resolver::for_session(
-            db,
-            &repo::find_by_id(db, agent.id).await.unwrap().unwrap(),
-            true,
-        )
-        .await;
+        assert!(config.get("policy").is_none(), "{config}");
+        let session = session(&s, &agent, true).await;
         assert!(session.permissions.can_use_mcp);
         assert!(session.mcp_servers["demo-files"].enabled);
         assert!(session.mcp_servers["demo-chats"].enabled);
+        assert!(session.mcp_servers.values().all(|server| !server.chats));
+
+        // Run otherwise in the role later: the pack's does not run, and
+        // why is said.
+        policy.mcp_servers.get_mut("demo-files").unwrap().args = vec!["everything".into()];
+        roles::set_policy(db, role, &policy).await.expect("policy");
+        let after = session(&s, &agent, true).await;
+        let mine = crate::secrets::own_mcp_servers(&config, &after);
+        let pack = installed(&demo()).manifest.mcp_servers;
+        let why = why_off(&after, &mine, "demo-files", &pack["demo-files"], true).expect("off");
+        assert!(why.contains("runs in its place"), "{why}");
+        assert_eq!(
+            why_off(&after, &mine, "demo-chats", &pack["demo-chats"], true),
+            None
+        );
     }
 
     #[test]
@@ -1507,6 +1797,13 @@ mod tests {
         );
         owner.mcp_servers = listed(&["demo-chats", "demo-files"]);
         assert_eq!(mcp_short(&owner, &pack), None);
+        // A server of the name that runs otherwise is not the pack's.
+        owner.mcp_servers.get_mut("demo-files").unwrap().env =
+            HashMap::from([("MODE".to_string(), "all".to_string())]);
+        assert_eq!(
+            mcp_short(&owner, &pack),
+            Some(McpShort::Unlisted(vec!["demo-files".into()]))
+        );
     }
 
     #[tokio::test]
@@ -1553,7 +1850,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabling_takes_out_the_skill_and_the_servers_and_keeps_the_limits() {
+    async fn skills_placed_for_a_config_that_cannot_be_written_are_deleted_not_archived() {
+        let s = setup(false).await;
+        let agent = agent_of_user(&s.state, s.operator.id, None).await;
+        // Written another way than PATCH, which refuses it: enabling, which
+        // would raise its limits, refuses it too, after placing the skill.
+        set_config(
+            &s.state,
+            &agent,
+            json!({"policy": {"permissions": {"can_use_shell": "yes"}}}),
+        )
+        .await;
+        let e = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect_err("a malformed policy");
+        assert!(matches!(e, ApiError::BadRequest(_)), "{e:?}");
+        assert!(!skills_dir(&s.state, &agent).join("demo").exists());
+        let workspace = crate::api::agents::workspace_for(&s.state, agent.id);
+        let archived = std::fs::read_dir(workspace.join(".archive")).map_or(0, |dir| dir.count());
+        assert_eq!(archived, 0, "deleted, not archived");
+        assert!(config_of(&s.state, &agent).await.get(CONFIG_KEY).is_none());
+    }
+
+    #[tokio::test]
+    async fn disabling_takes_out_the_skill_and_the_servers_go_with_the_pack_and_the_limits_stay() {
         let s = setup(false).await;
         let agent = agent_of_user(&s.state, s.operator.id, None).await;
         let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
@@ -1564,7 +1884,6 @@ mod tests {
             .await
             .expect("disabled");
         assert_eq!(undone.skills, ["demo"]);
-        assert_eq!(undone.mcp_servers, ["demo-chats", "demo-files"]);
         assert!(!skills_dir(&s.state, &agent).join("demo").exists());
         let archived = std::fs::read_dir(
             crate::api::agents::workspace_for(&s.state, agent.id).join(".archive"),
@@ -1574,13 +1893,15 @@ mod tests {
         assert_eq!(archived, 1);
         let config = config_of(&s.state, &agent).await;
         assert!(config.get(CONFIG_KEY).is_none());
-        assert_eq!(config["policy"]["mcp_servers"], json!({}));
+        assert!(config["policy"].get("mcp_servers").is_none(), "{config}");
         assert_eq!(config["policy"]["resource_limits"]["memory_mb"], 1536);
         assert!(
             undone.mcp_left_on,
             "MCP stays on, as the limits stay raised"
         );
         assert_eq!(config["policy"]["permissions"]["can_use_mcp"], true);
+        let session = session(&s, &agent, false).await;
+        assert!(session.mcp_servers.is_empty(), "{:?}", names(&session));
         let e = disable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
             .expect_err("not enabled");
@@ -1588,7 +1909,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pack_removed_while_enabled_is_missing_and_still_disabled() {
+    async fn disabling_leaves_the_agent_s_policy_as_it_was_before_enabling() {
+        let s = setup(false).await;
+        let agent = agent_of_user(&s.state, s.operator.id, None).await;
+        let before = json!({"policy": {
+            "permissions": {"can_use_mcp": true},
+            "resource_limits": {"memory_mb": 4096, "pids_max": 1024},
+            "mcp_servers": {"notes": {"binary": "notes"}}
+        }});
+        set_config(&s.state, &agent, before.clone()).await;
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("enabled");
+        assert!(done.limits.is_empty());
+        assert!(!done.mcp_turned_on, "MCP was on: it is not written again");
+        let mut config = config_of(&s.state, &agent).await;
+        assert!(config.as_object_mut().unwrap().remove(CONFIG_KEY).is_some());
+        assert_eq!(config, before, "nothing of the agent's own policy written");
+        assert_eq!(
+            names(&session(&s, &agent, false).await),
+            ["demo-chats", "demo-files", "notes"]
+        );
+
+        let Json(undone) = disable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("disabled");
+        assert!(!undone.mcp_left_on);
+        assert_eq!(config_of(&s.state, &agent).await, before);
+        assert_eq!(names(&session(&s, &agent, false).await), ["notes"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_the_owner_s_policy_stops_giving_is_gone_for_the_agent() {
+        let s = setup(false).await;
+        let notes: McpServerConfig =
+            serde_json::from_value(json!({"binary": "notes"})).expect("server");
+        let (_, role) = role_for(&s.state, s.operator.id, |policy| {
+            policy.permissions.can_use_mcp = true;
+            policy.mcp_servers = HashMap::from([("notes".to_string(), notes)]);
+        })
+        .await;
+        let agent = agent_of_user(&s.state, s.operator.id, None).await;
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("enabled");
+        assert!(done.changed);
+        assert!(!done.mcp_turned_on, "the owner's role has MCP on");
+        let config = config_of(&s.state, &agent).await;
+        assert!(
+            config.pointer("/policy/mcp_servers").is_none(),
+            "the owner's servers are not copied into the agent's own policy: {config}"
+        );
+        assert_eq!(
+            names(&session(&s, &agent, false).await),
+            ["demo-chats", "demo-files", "notes"]
+        );
+
+        let db = &s.state.db;
+        let mut policy = roles::find_by_id(db, role).await.unwrap().unwrap().policy;
+        policy.mcp_servers.clear();
+        roles::set_policy(db, role, &policy).await.expect("policy");
+        assert_eq!(
+            names(&session(&s, &agent, false).await),
+            ["demo-chats", "demo-files"],
+            "gone from the owner's role, gone for the agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pack_removed_while_enabled_is_missing_gives_no_servers_and_is_still_disabled() {
         let s = setup(false).await;
         let agent = agent_of_user(&s.state, s.operator.id, None).await;
         let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
@@ -1604,6 +1993,8 @@ mod tests {
         assert_eq!(page.missing.len(), 1);
         assert_eq!(page.missing[0].name, "demo");
         assert_eq!(page.missing[0].agents[0].id, agent.id.to_string());
+        let session = session(&s, &agent, false).await;
+        assert!(session.mcp_servers.is_empty(), "{:?}", names(&session));
         assert!(skills_dir(&s.state, &agent).join("demo/SKILL.md").exists());
         let Json(undone) = disable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
@@ -1647,6 +2038,22 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(s.host.at("/opt/lanting/tool/settings.conf")).unwrap(),
             "# How hard it tries.\nlevel=3\n"
+        );
+        let audited = lanting_db::repo::audit::list(
+            &s.state.db,
+            lanting_db::repo::audit::ListFilter {
+                action_prefix: Some("pack.settings".into()),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("audit");
+        assert_eq!(audited.len(), 1);
+        assert_eq!(
+            audited[0].details,
+            json!({"pack": "demo", "version": "0.1.0", "settings": ["level"]}),
+            "the names of the settings, never their values"
         );
         let e = settings_put(
             State(s.state.clone()),
