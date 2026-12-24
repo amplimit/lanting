@@ -300,6 +300,13 @@ pub struct ChannelQuery {
     /// older adapter does not ask, and gets replies once written.
     #[serde(default)]
     pub writing: bool,
+    /// On the WebSocket upgrade: the adapter runs in managed mode (issue
+    /// #519), for a chat app the gateway keeps: it is sent
+    /// [`ChannelFrame::Settings`], and says how it is doing with
+    /// [`ChannelFrame::Status`]. Refused for config.toml's accounts, whose
+    /// adapters keep their own config files.
+    #[serde(default)]
+    pub managed: bool,
 }
 
 /// HTTP handler for the WebSocket upgrade. Authenticates the request
@@ -307,16 +314,60 @@ pub struct ChannelQuery {
 pub async fn handler(
     State(state): State<AppState>,
     Query(q): Query<ChannelQuery>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let token = authenticate(&state, &state.channel_router.tables(), &q, &headers).await?;
+    let tables = state.channel_router.tables();
+    let token = authenticate(&state, &tables, &q, &headers).await?;
     let account_id = q.account.clone();
     let channel_id = q.channel.clone();
-    let (since, writing) = (q.since, q.writing);
+    let managed = if q.managed {
+        if !tables
+            .from_dashboard
+            .contains_key(&AccountKey::new(&channel_id, &account_id))
+        {
+            warn!(
+                channel = %channel_id,
+                account = %account_id,
+                "refusing a managed channel WS: the account is config.toml's, not a chat app the \
+                 gateway keeps"
+            );
+            return Err(ApiError::Conflict(format!(
+                "{channel_id}/{account_id} is an account of config.toml: its adapter keeps its \
+                 own settings, so it connects without managed=true"
+            )));
+        }
+        let peer = peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip());
+        Some(
+            crate::auth::private_transport(
+                state.trusted_proxies.as_deref().map(Vec::as_slice),
+                peer,
+                &headers,
+            )
+            .err(),
+        )
+    } else {
+        None
+    };
+    let session = Session {
+        since: q.since,
+        writing: q.writing,
+        managed,
+    };
     Ok(ws.on_upgrade(move |socket| {
-        handle_session(socket, state, channel_id, account_id, token, since, writing)
+        handle_session(socket, state, channel_id, account_id, token, session)
     }))
+}
+
+/// What an adapter asked for on the upgrade.
+#[derive(Debug)]
+struct Session {
+    since: Option<u64>,
+    writing: bool,
+    /// Managed mode (issue #519): `Some`, with why its secrets are left
+    /// out when its connection is neither loopback nor TLS.
+    managed: Option<Option<String>>,
 }
 
 /// `GET /api/v1/channel/files/:agent/:file?channel=&account=` — a file an
@@ -425,6 +476,7 @@ pub async fn upload(
         account: q.account.clone(),
         since: None,
         writing: false,
+        managed: false,
     };
     let tables = state.channel_router.tables();
     authenticate(&state, &tables, &account, &headers).await?;
@@ -901,10 +953,20 @@ async fn handle_session(
     channel_id: String,
     account_id: String,
     (token_ref, token_revision): (String, u64),
-    since: Option<u64>,
-    writing: bool,
+    session: Session,
 ) {
-    info!(channel = %channel_id, account = %account_id, writing, "channel WS opened");
+    let Session {
+        since,
+        writing,
+        managed,
+    } = session;
+    info!(
+        channel = %channel_id,
+        account = %account_id,
+        writing,
+        managed = managed.is_some(),
+        "channel WS opened"
+    );
 
     let key = AccountKey::new(&channel_id, &account_id);
     let (frame_tx, mut frame_rx) = mpsc::channel::<ChannelFrame>(ADAPTER_OUTBOUND_CAPACITY);
@@ -921,6 +983,51 @@ async fn handle_session(
     if let Err(e) = frame_tx.try_send(commands) {
         warn!(channel = %channel_id, account = %account_id, error = %e, "could not send the command menu");
     }
+    // Managed mode (issue #519): the settings right after the commands,
+    // before anything the router sends once the session is registered.
+    let opening = match &managed {
+        Some(withheld) => {
+            let read = crate::api::chat_apps::settings_frame(
+                &state,
+                &channel_id,
+                &account_id,
+                withheld.clone(),
+            )
+            .await;
+            let settings = match read {
+                Ok(Some(settings)) => settings,
+                Ok(None) => {
+                    warn!(channel = %channel_id, account = %account_id, "closing a managed channel WS: the chat app is gone");
+                    return;
+                }
+                Err(e) => {
+                    warn!(channel = %channel_id, account = %account_id, error = ?e, "closing a managed channel WS: its settings could not be read");
+                    return;
+                }
+            };
+            if let Some(why) = &settings.withheld {
+                warn!(
+                    channel = %channel_id,
+                    account = %account_id,
+                    reason = %why,
+                    "sent a managed channel adapter its settings without the secrets"
+                );
+                crate::api::chat_apps::keep_error(
+                    &state,
+                    &key,
+                    Some(&format!("secrets withheld: {why}")),
+                )
+                .await;
+            }
+            let sent = settings.clone();
+            if frame_tx.try_send(ChannelFrame::Settings(settings)).is_err() {
+                warn!(channel = %channel_id, account = %account_id, "could not send a managed channel adapter its settings");
+                return;
+            }
+            Some(sent)
+        }
+        None => None,
+    };
     // Resuming from `since`: new replies only wait in the buffer until the
     // replay below has sent what came before them. Refused when a reload
     // dropped the account, or gave it another adapter token, while this
@@ -940,6 +1047,16 @@ async fn handle_session(
             "closing channel WS: the account was dropped or given another adapter token as it connected"
         );
         return;
+    }
+    // Then the settings of any change made while the first were read.
+    if let Some(sent) = &opening
+        && let Some(tx) = registered.upgrade()
+        && state
+            .channel_router
+            .manage(&key, &tx, sent.withheld.clone(), sent)
+            .await
+    {
+        crate::api::chat_apps::push_settings(&state, &channel_id, &account_id).await;
     }
 
     // Separate mpsc for raw WS control frames (Pong replies to
@@ -1111,6 +1228,37 @@ async fn handle_session(
             }
             ChannelFrame::Commands(_) => {
                 warn!(channel = %channel_id, account = %account_id, "dropping Commands frame from adapter (wrong direction)");
+            }
+            ChannelFrame::Settings(_) => {
+                warn!(channel = %channel_id, account = %account_id, "dropping Settings frame from adapter (wrong direction)");
+            }
+            ChannelFrame::Status(status) => {
+                let Some(tx) = registered.upgrade() else {
+                    break;
+                };
+                let Some(tables) = state.channel_router.holds(&key, &tx).await else {
+                    break;
+                };
+                if status.account_id != account_id {
+                    mismatch_count = mismatch_count.saturating_add(1);
+                    warn!(
+                        ws_account = %account_id,
+                        frame_account = %status.account_id,
+                        mismatches = mismatch_count,
+                        "rejecting Status: account_id mismatch"
+                    );
+                    if mismatch_count >= MAX_ACCOUNT_MISMATCHES {
+                        warn!(
+                            channel = %channel_id,
+                            account = %account_id,
+                            limit = MAX_ACCOUNT_MISMATCHES,
+                            "closing channel WS: too many account_id mismatches"
+                        );
+                        break;
+                    }
+                    continue;
+                }
+                crate::api::chat_apps::note_status(&state, &tables, &key, &tx, status).await;
             }
             // ChannelFrame is non_exhaustive; what an adapter sends is
             // never a reason to stop the gateway.

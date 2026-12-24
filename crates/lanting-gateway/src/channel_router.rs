@@ -37,7 +37,8 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use lanting_proto::channel::{
-    ChannelFrame, ChannelMessageContent, ChannelOutbound, ChannelWriting,
+    ChannelFrame, ChannelMessageContent, ChannelOutbound, ChannelSettings, ChannelState,
+    ChannelWriting,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc};
@@ -160,6 +161,42 @@ struct AccountState {
     /// Groups kept in the DB as used while the account was open, so each
     /// is written once, not on every message.
     open_groups: std::collections::HashSet<String>,
+    /// The adapter holding `tx` runs in managed mode (issue #519): it is
+    /// sent the chat app's settings.
+    managed: Option<Managed>,
+    /// What the adapter holding `tx` last said of its side of the platform
+    /// (issue #519), its error as the gateway keeps it.
+    status: Option<(ChannelState, Option<String>)>,
+}
+
+/// A session in managed mode (issue #519).
+#[derive(Debug, Clone)]
+struct Managed {
+    /// Why its secrets are left out, when they are: its connection is
+    /// neither loopback nor TLS.
+    withheld: Option<String>,
+    /// The revision of the settings last sent, and what they said
+    /// ([`settings_digest`]).
+    sent: (u64, Vec<u8>),
+}
+
+/// What a session of an account is now (issue #519), for the chat apps'
+/// page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionView {
+    pub managed: bool,
+    pub withheld: Option<String>,
+    pub state: Option<ChannelState>,
+}
+
+/// What `settings` say, to tell settings that changed from those sent
+/// again at a later revision: a digest, so the secrets are not kept.
+#[must_use]
+pub fn settings_digest(settings: &ChannelSettings) -> Vec<u8> {
+    use sha2::Digest as _;
+    let said = serde_json::to_vec(&(&settings.settings, &settings.secrets, &settings.withheld))
+        .unwrap_or_default();
+    sha2::Sha256::digest(said).to_vec()
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +247,8 @@ impl AccountState {
             reaches: HashMap::new(),
             writing: false,
             open_groups: std::collections::HashSet::new(),
+            managed: None,
+            status: None,
         }
     }
 
@@ -602,7 +641,138 @@ impl ChannelRouter {
         state.replaying = resuming.then(|| tx.clone());
         state.tx = Some(tx);
         state.writing = writing;
+        state.managed = None;
+        state.status = None;
         true
+    }
+
+    /// Note that the session `tx` of `key`, registered already, runs in
+    /// managed mode (issue #519), sent `sent` as it opened; its secrets left
+    /// out for `withheld`, when they were. Whether it still holds the
+    /// account.
+    pub async fn manage(
+        &self,
+        key: &AccountKey,
+        tx: &mpsc::Sender<ChannelFrame>,
+        withheld: Option<String>,
+        sent: &ChannelSettings,
+    ) -> bool {
+        let mut map = self.inner.lock().await;
+        let tables = self.tables.load();
+        let Some(state) = map.get_mut(key).filter(|s| held(s, &tables, key, tx)) else {
+            return false;
+        };
+        state.managed = Some(Managed {
+            withheld,
+            sent: (sent.revision, settings_digest(sent)),
+        });
+        true
+    }
+
+    /// The session of `key` in managed mode, and why its secrets are left
+    /// out, when they are; `None` when no such session holds the account.
+    pub async fn managed_session(
+        &self,
+        key: &AccountKey,
+    ) -> Option<(mpsc::Sender<ChannelFrame>, Option<String>)> {
+        let map = self.inner.lock().await;
+        let tables = self.tables.load();
+        let state = map.get(key)?;
+        let tx = state.tx.as_ref()?;
+        if !held(state, &tables, key, tx) {
+            return None;
+        }
+        let managed = state.managed.as_ref()?;
+        Some((tx.clone(), managed.withheld.clone()))
+    }
+
+    /// Send `settings` to `tx`, the session of `key` in managed mode, when
+    /// it still holds the account and they are of a later revision than
+    /// those it was sent and say something else: whether they went. Settings
+    /// read before others already sent are never sent after them. A session
+    /// whose queue is full is let go, as one that is not reading, and gets
+    /// the settings as it connects again.
+    pub async fn send_settings(
+        &self,
+        key: &AccountKey,
+        tx: &mpsc::Sender<ChannelFrame>,
+        settings: ChannelSettings,
+    ) -> bool {
+        let mut map = self.inner.lock().await;
+        let tables = self.tables.load();
+        let Some(state) = map.get_mut(key).filter(|s| held(s, &tables, key, tx)) else {
+            return false;
+        };
+        let Some(managed) = state.managed.as_mut() else {
+            return false;
+        };
+        if settings.revision <= managed.sent.0 {
+            return false;
+        }
+        let digest = settings_digest(&settings);
+        if digest == managed.sent.1 {
+            managed.sent.0 = settings.revision;
+            return false;
+        }
+        let revision = settings.revision;
+        match tx.try_send(ChannelFrame::Settings(settings)) {
+            Ok(()) => {
+                managed.sent = (revision, digest);
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                warn!(
+                    channel = %key.channel,
+                    account = %key.account_id,
+                    revision,
+                    "channel adapter is not reading; disconnecting it so it gets the settings as it \
+                     connects again"
+                );
+                state.tx = None;
+                state.replaying = None;
+                state.managed = None;
+                state.status = None;
+                false
+            }
+        }
+    }
+
+    /// Note what the session `tx` of `key` says of its side of the platform
+    /// (issue #519): whether that is not what it said last. Nothing for a
+    /// session that no longer holds the account.
+    pub async fn note_status(
+        &self,
+        key: &AccountKey,
+        tx: &mpsc::Sender<ChannelFrame>,
+        state_now: ChannelState,
+        error: Option<String>,
+    ) -> bool {
+        let mut map = self.inner.lock().await;
+        let tables = self.tables.load();
+        let Some(state) = map.get_mut(key).filter(|s| held(s, &tables, key, tx)) else {
+            return false;
+        };
+        let now = Some((state_now, error));
+        if state.status == now {
+            return false;
+        }
+        state.status = now;
+        true
+    }
+
+    /// What the session holding `key` is now; `None` when none does.
+    pub async fn session(&self, key: &AccountKey) -> Option<SessionView> {
+        let map = self.inner.lock().await;
+        let state = map.get(key)?;
+        if !state.tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
+            return None;
+        }
+        Some(SessionView {
+            managed: state.managed.is_some(),
+            withheld: state.managed.as_ref().and_then(|m| m.withheld.clone()),
+            state: state.status.as_ref().map(|(s, _)| *s),
+        })
     }
 
     /// Where a `Resume` from `since_seq` through `tx` starts: there, unless
@@ -634,6 +804,8 @@ impl ChannelRouter {
         {
             state.tx = None;
             state.replaying = None;
+            state.managed = None;
+            state.status = None;
         }
     }
 
@@ -1352,6 +1524,129 @@ async fn group_permitted(
 mod tests {
     #![allow(clippy::expect_used)]
     use super::*;
+
+    fn lark_settings(revision: u64, secret: &str) -> ChannelSettings {
+        let mut settings = serde_json::Map::new();
+        settings.insert("app_id".into(), "cli_a1".into());
+        ChannelSettings {
+            account_id: "sales".into(),
+            revision,
+            settings,
+            secrets: [("app_secret".to_string(), secret.to_string())].into(),
+            withheld: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_managed_session_is_sent_only_later_settings_that_say_something_else() {
+        let router = ChannelRouter::with_accounts(&[("lark", "sales")]);
+        let key = AccountKey::new("lark", "sales");
+        let (tx, mut rx) = mpsc::channel(8);
+        assert!(!router.send_settings(&key, &tx, lark_settings(2, "a")).await);
+        assert!(router.register(key.clone(), tx.clone()).await);
+        assert!(
+            router.managed_session(&key).await.is_none(),
+            "a session that did not ask is not managed"
+        );
+        assert!(!router.send_settings(&key, &tx, lark_settings(2, "a")).await);
+        assert_eq!(
+            router.session(&key).await,
+            Some(SessionView {
+                managed: false,
+                withheld: None,
+                state: None
+            })
+        );
+
+        assert!(router.manage(&key, &tx, None, &lark_settings(1, "a")).await);
+        let (held, withheld) = router.managed_session(&key).await.expect("managed");
+        assert!(held.same_channel(&tx) && withheld.is_none());
+        assert!(
+            !router.send_settings(&key, &tx, lark_settings(2, "a")).await,
+            "the same settings at a later revision are not sent again"
+        );
+        assert!(router.send_settings(&key, &tx, lark_settings(4, "b")).await);
+        for stale in [lark_settings(3, "c"), lark_settings(4, "c")] {
+            assert!(
+                !router.send_settings(&key, &tx, stale).await,
+                "settings read before those sent never go after them"
+            );
+        }
+        let mut sent = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            sent.push(frame);
+        }
+        assert!(
+            matches!(sent.as_slice(), [ChannelFrame::Settings(s)]
+                if s.revision == 4 && s.secrets["app_secret"] == "b"),
+            "{sent:?}"
+        );
+
+        assert!(
+            router
+                .note_status(&key, &tx, ChannelState::AuthFailed, Some("bad".into()))
+                .await
+        );
+        assert!(
+            !router
+                .note_status(&key, &tx, ChannelState::AuthFailed, Some("bad".into()))
+                .await,
+            "said again, nothing changed"
+        );
+        assert_eq!(
+            router.session(&key).await.and_then(|s| s.state),
+            Some(ChannelState::AuthFailed)
+        );
+
+        // A new connection is neither managed nor said anything yet, and
+        // the old one is sent nothing and noted for nothing.
+        let (newer, _newer_rx) = mpsc::channel(8);
+        assert!(router.register(key.clone(), newer.clone()).await);
+        assert_eq!(
+            router.session(&key).await,
+            Some(SessionView {
+                managed: false,
+                withheld: None,
+                state: None
+            })
+        );
+        assert!(!router.send_settings(&key, &tx, lark_settings(9, "d")).await);
+        assert!(
+            !router
+                .note_status(&key, &tx, ChannelState::Connected, None)
+                .await
+        );
+        assert!(
+            router
+                .manage(
+                    &key,
+                    &newer,
+                    Some("plain HTTP".into()),
+                    &lark_settings(5, "")
+                )
+                .await
+        );
+        assert_eq!(
+            router.managed_session(&key).await.map(|(_, w)| w),
+            Some(Some("plain HTTP".to_string()))
+        );
+        router.unregister(&key, &newer).await;
+        assert_eq!(router.session(&key).await, None);
+        assert!(router.managed_session(&key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_managed_session_not_reading_is_let_go_as_settings_change() {
+        let router = ChannelRouter::with_accounts(&[("lark", "sales")]);
+        let key = AccountKey::new("lark", "sales");
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(router.register(key.clone(), tx.clone()).await);
+        assert!(router.manage(&key, &tx, None, &lark_settings(1, "a")).await);
+        tx.try_send(ChannelFrame::Ping).expect("fills the queue");
+        assert!(!router.send_settings(&key, &tx, lark_settings(2, "b")).await);
+        assert!(!router.is_live(&key).await);
+        assert!(router.managed_session(&key).await.is_none());
+    }
 
     #[tokio::test]
     async fn what_reaches_a_bot_is_kept_without_kinds_it_does_not_know() {

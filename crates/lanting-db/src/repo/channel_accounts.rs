@@ -366,6 +366,30 @@ pub async fn set_credential(
     Ok((now, was))
 }
 
+/// Keep `error` as what last kept the account's adapter from its platform,
+/// with the time, or clear it with `None`. Neither a change the operator
+/// made nor one to its revision. Whether it changed: the same error again
+/// keeps the time it was first kept.
+pub async fn set_last_error(
+    pool: &SqlitePool,
+    channel: &str,
+    account_id: &str,
+    error: Option<&str>,
+) -> Result<bool> {
+    let done = sqlx::query(
+        "UPDATE channel_accounts SET last_error = ?3, \
+         last_error_at = CASE WHEN ?3 IS NULL THEN NULL \
+         ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END \
+         WHERE channel = ?1 AND account_id = ?2 AND last_error IS NOT ?3",
+    )
+    .bind(channel)
+    .bind(account_id)
+    .bind(error)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 async fn changed(
     pool: &SqlitePool,
     channel: &str,
@@ -740,6 +764,62 @@ mod tests {
             Err(DbError::NotFound)
         ));
         assert!(list(&pool).await.expect("list").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_last_error_is_kept_and_cleared_without_a_revision() {
+        let pool = connect_in_memory().await.expect("db");
+        let made = keep(&pool, "lark", "sales", &fields(None))
+            .await
+            .expect("create");
+        assert_eq!((made.last_error, made.last_error_at), (None, None));
+        assert!(
+            set_last_error(&pool, "lark", "sales", Some("auth_failed: bad secret"))
+                .await
+                .expect("set")
+        );
+        let failed = find(&pool, "lark", "sales").await.unwrap().unwrap();
+        assert_eq!(
+            failed.last_error.as_deref(),
+            Some("auth_failed: bad secret")
+        );
+        let at = failed.last_error_at.expect("when");
+        assert_eq!(
+            (failed.revision, failed.updated_at),
+            (made.revision, made.updated_at),
+            "not a change the operator made"
+        );
+        assert!(
+            !set_last_error(&pool, "lark", "sales", Some("auth_failed: bad secret"))
+                .await
+                .expect("again")
+        );
+        assert_eq!(
+            find(&pool, "lark", "sales")
+                .await
+                .unwrap()
+                .unwrap()
+                .last_error_at,
+            Some(at),
+            "the same error keeps its time"
+        );
+        assert!(
+            set_last_error(&pool, "lark", "sales", None)
+                .await
+                .expect("clear")
+        );
+        let cleared = find(&pool, "lark", "sales").await.unwrap().unwrap();
+        assert_eq!((cleared.last_error, cleared.last_error_at), (None, None));
+        assert!(
+            !set_last_error(&pool, "lark", "sales", None)
+                .await
+                .expect("clear again")
+        );
+        assert!(
+            !set_last_error(&pool, "lark", "gone", Some("x"))
+                .await
+                .expect("not kept")
+        );
     }
 
     #[tokio::test]
