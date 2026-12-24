@@ -2310,9 +2310,10 @@ mod tests {
     async fn an_mcp_server_of_the_agent_s_that_would_run_in_a_pack_s_place_is_refused() {
         let s = setup(false).await;
         let agent = agent_of_user(&s.state, s.operator.id, None).await;
-        enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
             .expect("enabled");
+        assert!(done.changed);
         let patch = |servers: HashMap<String, McpServerConfig>| {
             crate::api::mcp::patch(
                 State(s.state.clone()),
@@ -2345,9 +2346,10 @@ mod tests {
         // chats.
         let mut chats = installed(&demo()).manifest.mcp_servers["demo-chats"].clone();
         chats.timeout_seconds = 5;
-        patch(HashMap::from([("demo-chats".to_string(), chats)]))
+        let Json(view) = patch(HashMap::from([("demo-chats".to_string(), chats)]))
             .await
             .expect("as the pack's");
+        assert!(view.servers.contains_key("demo-chats"));
         let session = resolved(&s, &agent, false).await;
         assert!(session.mcp_servers["demo-chats"].chats);
 
@@ -2356,7 +2358,7 @@ mod tests {
         let mut config = config_of(&s.state, &agent).await;
         config["policy"]["mcp_servers"] = json!({"demo-files": otherwise("demo-files")});
         set_config(&s.state, &agent, config).await;
-        patch(HashMap::from([
+        let Json(kept) = patch(HashMap::from([
             ("demo-files".to_string(), otherwise("demo-files")),
             (
                 "notes".to_string(),
@@ -2365,6 +2367,11 @@ mod tests {
         ]))
         .await
         .expect("kept");
+        assert!(kept.servers.contains_key("notes"));
+        assert_eq!(
+            config_of(&s.state, &agent).await["policy"]["mcp_servers"]["demo-files"]["args"],
+            json!(["everything"])
+        );
     }
 
     #[tokio::test]
@@ -2404,9 +2411,10 @@ mod tests {
     async fn sessions_get_the_servers_of_the_packs_installed_now() {
         let s = setup(false).await;
         let agent = agent_of_user(&s.state, s.operator.id, None).await;
-        enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
             .expect("enabled");
+        assert!(done.changed);
         // As the gateway sets it at startup; no other test sets it.
         policy_resolver::set_installed_packs(s.state.mounts.packs.clone());
         let agent = repo::find_by_id(&s.state.db, agent.id)

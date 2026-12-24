@@ -557,11 +557,6 @@ impl Packs {
         self.installed.load().get(name).cloned()
     }
 
-    /// The records of the installed packs, by name.
-    pub fn records(&self) -> Vec<InstalledPack> {
-        self.installed.load().values().cloned().collect()
-    }
-
     /// Why `dir`, at `shown`, may be written by someone but the owner of the
     /// records, if it may.
     fn owned(&self, dir: &WorkspaceDir, shown: &str) -> std::io::Result<()> {
