@@ -162,13 +162,6 @@ export function UpdateSetting() {
     load();
   }, [load]);
 
-  // Opened from the sidebar's word of a newer release: the part is shown
-  // once it is there.
-  const loaded = view !== null;
-  useEffect(() => {
-    if (loaded && location.hash === "#update") document.getElementById("update")?.scrollIntoView();
-  }, [loaded]);
-
   // The components are checked in the background: asked after until done.
   const pending = view?.check.components_pending ?? false;
   useEffect(() => {

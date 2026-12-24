@@ -1,4 +1,4 @@
-// The dashboard's English words for components: Confirm, SetupChecklist, Widgets, RestoreFiles, InstallSkills, Markdown, SkeletonList: the keys every language has.
+// The dashboard's English words for components: Confirm, SetupChecklist, Widgets, RestoreFiles, InstallSkills, Markdown, SkeletonList, Contents: the keys every language has.
 const widgets = {
   confirm: {
     typeToConfirm: "Type <code>{name}</code> to confirm.",
@@ -113,6 +113,9 @@ const widgets = {
   },
   skeleton: {
     loading: "loading…",
+  },
+  contents: {
+    label: "on this page",
   },
 } as const;
 
