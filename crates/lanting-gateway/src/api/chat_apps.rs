@@ -2752,7 +2752,7 @@ mod tests {
         assert!(!shown.contains('\n'), "{shown}");
         // A start shorter than that is taken for a word.
         assert_eq!(
-            shown_error("ends with 0123456", &[other.clone()]),
+            shown_error("ends with 0123456", std::slice::from_ref(&other)),
             "ends with 0123456"
         );
         assert_eq!(shown_error("", &[String::new()]), "");
@@ -3019,7 +3019,7 @@ mod tests {
             )
             .await
             .expect("create");
-            set_secret(
+            let Json(_) = set_secret(
                 State(f.state.clone()),
                 f.operator.clone(),
                 Path(("lark".into(), account.into(), "app_secret".into())),
@@ -3247,7 +3247,7 @@ mod tests {
             let connecting = held_at_opening(local, "early", token, &reached).await;
             // Changed after the first settings were read, before the session
             // is managed: no session is sent them yet.
-            update(
+            let Json(_) = update(
                 State(f.state.clone()),
                 f.operator.clone(),
                 path("lark", "early"),
@@ -3290,7 +3290,7 @@ mod tests {
             let (reached, go) = hold("renewed");
             let local = served(f.state.clone(), None).await;
             let connecting = held_at_opening(local, "renewed", token, &reached).await;
-            regenerate_token(
+            let Json(_) = regenerate_token(
                 State(f.state.clone()),
                 f.operator.clone(),
                 path("lark", "renewed"),
