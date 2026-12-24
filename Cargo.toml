@@ -164,6 +164,9 @@ getrandom = "0.4"
 sha2 = "0.11"
 # The passwords of the dashboard's login (issue #453).
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+# Signatures of the official releases `lanting pack` installs (issue
+# #520): minisign's, verified only. No dependencies of its own.
+minisign-verify = "0.3.2"
 
 # Testing
 tempfile = "3"

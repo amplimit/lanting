@@ -16,17 +16,25 @@ mod backup;
 mod channel_access;
 mod credential;
 mod doctor;
+#[cfg(unix)]
+mod download;
 mod gateway;
+#[cfg(unix)]
+mod lock;
 mod login;
 mod logs;
 mod model;
 #[cfg(target_os = "linux")]
 mod nested_ns;
+#[cfg(unix)]
+mod pack;
 mod paths;
 #[cfg(unix)]
 mod progress;
 mod role;
 mod setup;
+#[cfg(unix)]
+mod signature;
 mod start;
 mod status;
 mod team;
@@ -118,6 +126,12 @@ enum Command {
         #[arg(long, hide = true, value_name = "USER_ID", requires = "from_dashboard")]
         started_by: Option<uuid::Uuid>,
     },
+    /// Capability packs (issue #520): install one of amplimit's or one
+    /// from a file, update, list and remove them. Changing them needs root.
+    Pack {
+        #[command(subcommand)]
+        action: PackAction,
+    },
     /// Back up the gateway's and agents' databases, the agents' directories
     /// and config.toml to one archive; the gateway may keep running.
     Backup {
@@ -195,6 +209,53 @@ enum Command {
     Access {
         #[command(subcommand)]
         action: AccessAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PackAction {
+    /// Install a pack: one of amplimit's by name (browser, video or
+    /// semantic), its latest release or NAME@VERSION, or a pack's .tar.gz.
+    /// Says what it asks for, and once you agree runs its installer as root.
+    Install {
+        /// browser, video or semantic, with @VERSION for a release other
+        /// than the latest; or the path of a pack's .tar.gz.
+        pack: String,
+        /// Install a pack's file though its signature is not verified with
+        /// a key this Lanting ships, or it has none. An official release
+        /// takes it only while Lanting ships no release key; never over a
+        /// version that verified.
+        #[arg(long)]
+        unsigned_ok: bool,
+        /// Agree without being asked.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Install the newer release of an installed pack, or of each; their
+    /// settings files are kept.
+    Update {
+        /// The pack; every installed one when left out.
+        name: Option<String>,
+        /// Install a release though its signature is not verified: only
+        /// while Lanting ships no release key, and never over a version
+        /// that verified.
+        #[arg(long)]
+        unsigned_ok: bool,
+        /// Agree without being asked.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// The installed packs: version, where from, signature, and whether a
+    /// newer release is out.
+    List,
+    /// Remove a pack: its uninstaller runs, then its files and the
+    /// directories only it installed are deleted. System packages its
+    /// installer added stay.
+    Remove {
+        name: String,
+        /// Agree without being asked.
+        #[arg(long, short)]
+        yes: bool,
     },
 }
 
@@ -684,6 +745,7 @@ fn main() -> anyhow::Result<()> {
             only.is_some(),
             from_dashboard.map(|run_id| (run_id, started_by)),
         )),
+        Command::Pack { action } => async_runtime()?.block_on(run_pack(action)),
         Command::Backup {
             output,
             from_dashboard,
@@ -933,6 +995,32 @@ async fn run_update(
 }
 
 #[cfg(unix)]
+async fn run_pack(action: PackAction) -> anyhow::Result<()> {
+    let machine = pack::Machine::system();
+    let http = download::client()?;
+    let github = download::releases();
+    match action {
+        PackAction::Install {
+            pack: wanted,
+            unsigned_ok,
+            yes,
+        } => pack::install(&machine, &http, &github, &wanted, unsigned_ok, yes).await,
+        PackAction::Update {
+            name,
+            unsigned_ok,
+            yes,
+        } => pack::update(&machine, &http, &github, name.as_deref(), unsigned_ok, yes).await,
+        PackAction::List => pack::list(&machine, &http, &github).await,
+        PackAction::Remove { name, yes } => pack::remove(&machine, &name, yes),
+    }
+}
+
+#[cfg(not(unix))]
+async fn run_pack(_action: PackAction) -> anyhow::Result<()> {
+    anyhow::bail!("lanting pack runs on the gateway's host")
+}
+
+#[cfg(unix)]
 fn run_restore(archive: &std::path::Path, force: bool) -> anyhow::Result<()> {
     let install = backup::Install::from_config()?;
     let restored = backup::restore(&install, archive, force)?;
@@ -1151,6 +1239,61 @@ mod tests {
                 "bot",
                 "tg:1",
             ][..],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_pack_is_installed_by_name_or_file() {
+        let cli = Cli::try_parse_from(["lanting", "pack", "install", "browser@0.1.0", "--yes"])
+            .expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Pack {
+                action: PackAction::Install {
+                    ref pack,
+                    unsigned_ok: false,
+                    yes: true,
+                },
+            } if pack == "browser@0.1.0"
+        ));
+        let cli = Cli::try_parse_from([
+            "lanting",
+            "pack",
+            "install",
+            "/root/pack.tar.gz",
+            "--unsigned-ok",
+        ])
+        .expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Pack {
+                action: PackAction::Install {
+                    unsigned_ok: true,
+                    yes: false,
+                    ..
+                },
+            }
+        ));
+        let cli = Cli::try_parse_from(["lanting", "pack", "update"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Pack {
+                action: PackAction::Update { name: None, .. },
+            }
+        ));
+        let cli = Cli::try_parse_from(["lanting", "pack", "remove", "video", "-y"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Pack {
+                action: PackAction::Remove { yes: true, .. },
+            }
+        ));
+        for bad in [
+            &["lanting", "pack", "install"][..],
+            &["lanting", "pack", "remove"][..],
+            &["lanting", "pack", "list", "browser"][..],
         ] {
             assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
         }
