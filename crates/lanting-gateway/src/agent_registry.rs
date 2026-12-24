@@ -1,9 +1,10 @@
 //! In-memory registry of running agents.
 //!
 //! Two-stage lifecycle:
-//! 1. [`AgentRegistry::register`] — called by the lifecycle endpoint after the
-//!    spawner returns a process handle. The agent is "registered but not yet
-//!    connected" — its Unix socket connection has not arrived.
+//! 1. [`AgentRegistry::register_with_mounts`] — called by the lifecycle
+//!    endpoint after the spawner returns a process handle, with the mounts
+//!    it was spawned with. The agent is "registered but not yet connected" —
+//!    its Unix socket connection has not arrived.
 //! 2. [`AgentRegistry::attach`] — called by the agent socket handler after a
 //!    successful Hello/Welcome handshake. Wires the outbound channel.
 //!
