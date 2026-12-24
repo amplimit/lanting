@@ -141,20 +141,15 @@ pub struct AgentSocketCtx {
     /// agent only from a process in that cgroup. With the unisolated
     /// subprocess spawner there is nothing to check against.
     pub verify_peer_cgroup: bool,
-    /// Operator-declared extra bind-mounts shipped to each runtime in
-    /// Welcome so it can add Landlock entries. Cloned
-    /// from `GatewayConfig::extra_mounts` at startup. The namespace
-    /// spawner binds these and the host's tool directories
-    /// (`lanting_spawner::agent_mounts`) and has lanting-init apply the Landlock
-    /// rules for both itself.
-    pub extra_mounts: Vec<lanting_spawner::ExtraMount>,
-    /// The directory of the skills for every agent, one of `extra_mounts`.
+    /// The directory of the skills for every agent, one of every agent's
+    /// mounts. The mounts themselves (`[[extra_mounts]]`, this directory
+    /// and the installed packs', and the tmpfs mounts) are the ones the
+    /// instance was spawned with, kept in the registry
+    /// ([`AgentRegistry::mounts_of`]); its Welcome says them, so the runtime
+    /// adds their Landlock entries. The namespace spawner binds these and
+    /// the host's tool directories (`lanting_spawner::agent_mounts`) and has
+    /// lanting-init apply the Landlock rules for both itself.
     pub shared_skills: Arc<std::path::PathBuf>,
-    /// Operator-declared in-namespace tmpfs mounts. The
-    /// runtime needs the paths in the Welcome frame so it can add them
-    /// to its Landlock rw-allowlist; the actual `mount tmpfs` happens
-    /// in lanting-init before the runtime starts.
-    pub tmpfs_mounts: Vec<lanting_spawner::TmpfsMount>,
     /// Operator-declared seccomp allowances. The runtime
     /// validates names against `libc::SYS_*` and removes them from the
     /// blocklist. Empty list = the v0.6 baseline blocklist applies.
@@ -821,6 +816,12 @@ async fn handle_connection(
         }
     };
     let (secrets, own_mcp_servers) = secrets;
+    // What this instance was spawned with, whatever packs were installed
+    // or removed since.
+    let Some(mounts) = ctx.registry.mounts_of(agent_id, &tx).await else {
+        ctx.registry.detach(agent_id, &tx).await;
+        anyhow::bail!("agent {agent_id}: another instance took this one's place");
+    };
 
     let session_token = Uuid::now_v7().to_string();
     let welcome = GatewayToAgent::Welcome {
@@ -829,25 +830,8 @@ async fn handle_connection(
         agent_name,
         model,
         max_tokens,
-        // Wire form is `{path: String, mode: "ro"|"rw"}`; we
-        // translate from the spawner type once at handshake. Empty
-        // when the operator didn't configure any.
-        extra_mounts: ctx
-            .extra_mounts
-            .iter()
-            .map(|m| lanting_proto::ExtraMountWire {
-                path: m.path.display().to_string(),
-                mode: m.mode.as_wire_str().to_string(),
-            })
-            .collect(),
-        tmpfs_mounts: ctx
-            .tmpfs_mounts
-            .iter()
-            .map(|m| lanting_proto::TmpfsMountWire {
-                path: m.path.display().to_string(),
-                size_mb: m.size_mb,
-            })
-            .collect(),
+        extra_mounts: mounts.extra_wire(),
+        tmpfs_mounts: mounts.tmpfs_wire(),
         seccomp_allow_extra: ctx.seccomp_allow_extra.clone(),
         egress_proxy: egress_proxy_for(&ctx, agent_id).await,
         gateway_tools,
@@ -4514,9 +4498,7 @@ mod tests {
                 crate::model_catalog::ModelCatalog::default(),
             )),
             verify_peer_cgroup,
-            extra_mounts: Vec::new(),
             shared_skills: Arc::new(std::path::PathBuf::from("/nowhere/shared-skills")),
-            tmpfs_mounts: Vec::new(),
             seccomp_allow_extra: Vec::new(),
             keyring: None,
             secrets,
@@ -8552,6 +8534,85 @@ mod tests {
             "{err:#}"
         );
         assert!(reply.is_none(), "no Welcome may be sent: {reply:?}");
+    }
+
+    #[tokio::test]
+    async fn the_welcome_says_the_mounts_the_agent_was_spawned_with() {
+        use crate::packs::tests::{Host, record};
+
+        let ctx = ctx_with(false, false).await;
+        let host = Host::new();
+        host.make("/opt/lanting/node");
+        host.install(
+            "browser",
+            &record("browser", &["/opt/lanting/node"], Some(1024)),
+        );
+        let mounts = crate::packs::Mounts::new(
+            vec![lanting_spawner::ExtraMount {
+                path: "/srv/shared-skills".into(),
+                mode: lanting_spawner::MountMode::Ro,
+            }],
+            Vec::new(),
+            host.packs(),
+        );
+        // As `start_agent` does: worked out once, handed to the spawner
+        // and kept with the instance.
+        let spawned = mounts.for_agent().await;
+        let spawn_config = (
+            spawned
+                .extra_mounts
+                .iter()
+                .map(|m| {
+                    (
+                        m.path.display().to_string(),
+                        m.mode.as_wire_str().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            spawned
+                .tmpfs_mounts
+                .iter()
+                .map(|m| (m.path.display().to_string(), m.size_mb))
+                .collect::<Vec<_>>(),
+        );
+        let agent = AgentId::new();
+        ctx.registry
+            .register_with_mounts(AgentHandle::new(agent, 1), Arc::clone(&spawned))
+            .await;
+        // Removed after the spawn, before the runtime said Hello.
+        std::fs::remove_file(host.dir().join("browser.toml")).expect("rm");
+        assert!(mounts.packs.reload());
+        assert!(mounts.for_agent().await.tmpfs_mounts.is_empty());
+
+        let (_, reply) = hello(&ctx, agent).await;
+
+        let Some(GatewayToAgent::Welcome {
+            extra_mounts,
+            tmpfs_mounts,
+            ..
+        }) = reply
+        else {
+            panic!("no Welcome");
+        };
+        let welcome = (
+            extra_mounts
+                .into_iter()
+                .map(|m| (m.path, m.mode))
+                .collect::<Vec<_>>(),
+            tmpfs_mounts
+                .into_iter()
+                .map(|m| (m.path, m.size_mb))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(welcome, spawn_config);
+        assert_eq!(
+            welcome.0,
+            [
+                ("/srv/shared-skills".to_string(), "ro".to_string()),
+                ("/opt/lanting/node".to_string(), "ro".to_string()),
+            ]
+        );
+        assert_eq!(welcome.1, [("/dev/shm".to_string(), 1024)]);
     }
 
     #[tokio::test]

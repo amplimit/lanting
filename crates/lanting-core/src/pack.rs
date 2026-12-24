@@ -1,8 +1,10 @@
 //! Capability packs (issue #520): `pack.toml`, the manifest each pack
 //! ships, and the record `lanting pack install` keeps of a pack it
-//! installed. Only the types and their checks are here: reading a pack,
-//! running its installer and applying its manifest are the CLI's and the
-//! gateway's, which know no pack by name.
+//! installed. The types and their checks are here, and the reading of the
+//! records and of what their mounts resolve to, which the gateway and
+//! `lanting doctor` share: reading a pack, running its installer and
+//! applying its manifest are the CLI's and the gateway's, which know no
+//! pack by name.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -974,6 +976,252 @@ impl InstalledPack {
         }
         Ok(())
     }
+}
+
+/// Bytes of a record, at most: its manifest and the fields around it.
+pub const MAX_RECORD_BYTES: u64 = 2 * MAX_MANIFEST_BYTES as u64;
+
+/// A record in the registry, and what reading it gave.
+#[derive(Debug)]
+pub struct RecordFile {
+    pub path: PathBuf,
+    pub read: crate::Result<InstalledPack>,
+}
+
+/// The name of the pack whose record `file_name` would be: `<name>.toml`
+/// of a name a pack may have. Other files (an editor's or an installer's
+/// files beside the records) are not records.
+#[must_use]
+pub fn record_name(file_name: &str) -> Option<&str> {
+    file_name
+        .strip_suffix(".toml")
+        .filter(|name| pack_name(name))
+}
+
+/// Reads the records in `dir` ([`REGISTRY_DIR`] on a host): every
+/// `<name>.toml` that is a regular file (not a symbolic link) owned by
+/// `owner` (root on a host) and writable by no one else, holding a record
+/// that checks, of the pack its file is named for. A file that is not is
+/// returned with why; no directory is no pack installed. The directory
+/// itself must be owned by `owner` and writable by no one else, or none
+/// of its records is read: anyone who could write in it could replace one.
+#[cfg(unix)]
+pub fn read_registry(dir: &std::path::Path, owner: u32) -> std::io::Result<Vec<RecordFile>> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o022 != 0 {
+        return Err(std::io::Error::other(format!(
+            "{} is not a directory owned by uid {owner} that no one else may write in",
+            dir.display()
+        )));
+    }
+    let mut records = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str().and_then(record_name) else {
+            continue;
+        };
+        let path = entry.path();
+        let read = read_record(&path, name, owner);
+        records.push(RecordFile { path, read });
+    }
+    records.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(records)
+}
+
+#[cfg(unix)]
+fn read_record(path: &std::path::Path, name: &str, owner: u32) -> crate::Result<InstalledPack> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let shown = path.display();
+    let io = |e: std::io::Error| invalid(format!("{shown}: {e}"));
+    let link = std::fs::symlink_metadata(path).map_err(io)?;
+    if !link.file_type().is_file() {
+        return Err(invalid(format!("{shown} is not a regular file")));
+    }
+    let file = std::fs::File::open(path).map_err(io)?;
+    let meta = file.metadata().map_err(io)?;
+    // The file opened is the one looked at, not one put in its place since.
+    if meta.dev() != link.dev() || meta.ino() != link.ino() {
+        return Err(invalid(format!("{shown} changed while it was read")));
+    }
+    if meta.uid() != owner {
+        return Err(invalid(format!(
+            "{shown} is owned by uid {}, not {owner}",
+            meta.uid()
+        )));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(invalid(format!(
+            "{shown} may be written by others than its owner (mode {:o})",
+            meta.mode() & 0o7777
+        )));
+    }
+    let mut text = String::new();
+    file.take(MAX_RECORD_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(io)?;
+    if text.len() as u64 > MAX_RECORD_BYTES {
+        return Err(invalid(format!(
+            "{shown} is larger than {} KiB",
+            MAX_RECORD_BYTES / 1024
+        )));
+    }
+    let record = InstalledPack::parse(&text).map_err(|e| match e {
+        crate::Error::InvalidPack(why) => invalid(format!("{shown}: {why}")),
+        other => invalid(format!("{shown}: {other}")),
+    })?;
+    if record.manifest.name != name {
+        return Err(invalid(format!(
+            "{shown} is the record of the pack {:?}",
+            record.manifest.name
+        )));
+    }
+    Ok(record)
+}
+
+/// What the mount `path` of a manifest resolves to on the host whose `/`
+/// is `root` (`/` itself on a host; a directory in tests): the directory
+/// it is, once every symbolic link on the way is followed, checked again
+/// to be below one of [`MOUNT_ROOTS`] (as they resolve themselves). Every
+/// directory in which a part of the path, or of a link's target, is looked
+/// up, and the one resolved, must be owned by `owner` (root on a host) and
+/// writable by no one else: anyone else who could write in one could point
+/// the mount anywhere. A mount that resolves elsewhere, to anything but a
+/// directory, or through a directory someone else may write in is refused;
+/// one that does not exist is too, with [`std::io::ErrorKind::NotFound`].
+///
+/// These are checks of the host as it is when they are made: the spawner
+/// binds the path later and follows its links again. Only who may write
+/// in those directories, `owner` alone once they pass, could change them
+/// in between.
+#[cfg(unix)]
+pub fn resolve_mount(root: &std::path::Path, path: &str, owner: u32) -> std::io::Result<PathBuf> {
+    let root = std::fs::canonicalize(root)?;
+    let on_host = |path: &str| root.join(path.trim_start_matches('/'));
+    let resolved = follow_links(&root, &on_host(path), owner)?;
+    let below_a_root = MOUNT_ROOTS.iter().any(|mount_root| {
+        let host_root = on_host(mount_root);
+        let resolved_root = follow_links(&root, &host_root, owner).unwrap_or(host_root);
+        resolved != resolved_root && resolved.starts_with(&resolved_root)
+    });
+    if !below_a_root || !resolved.starts_with(&root) {
+        return Err(std::io::Error::other(format!(
+            "{path} resolves to {}, which is not below {OPT_ROOT} or {SHARE_ROOT}",
+            resolved.display()
+        )));
+    }
+    if !std::fs::metadata(&resolved)?.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{path} resolves to {}, which is not a directory",
+            resolved.display()
+        )));
+    }
+    only_owner_writes(&resolved, owner).map_err(|why| {
+        std::io::Error::other(format!(
+            "{path} resolves to {}, and {why}",
+            resolved.display()
+        ))
+    })?;
+    Ok(resolved)
+}
+
+/// `path` with every symbolic link on the way followed, as `realpath`
+/// does, refusing to look anything up in a directory someone but `owner`
+/// may write in (but for those above `root`, which tests do not own).
+#[cfg(unix)]
+fn follow_links(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    owner: u32,
+) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+    const MAX_LINKS: usize = 40;
+
+    /// The parts of `path` onto `pending`, the first last, as they are taken.
+    fn push(pending: &mut Vec<PathBuf>, path: &std::path::Path) {
+        let parts: Vec<PathBuf> = path
+            .components()
+            .map(|part| PathBuf::from(part.as_os_str()))
+            .collect();
+        pending.extend(parts.into_iter().rev());
+    }
+
+    let mut pending = Vec::new();
+    push(&mut pending, path);
+    let mut current = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        match part.components().next() {
+            Some(Component::RootDir) => current = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                current.pop();
+            }
+            Some(Component::Normal(name)) => {
+                let next = current.join(name);
+                let above_root = current != root && root.starts_with(&current);
+                if !above_root {
+                    only_owner_writes(&current, owner).map_err(|why| {
+                        std::io::Error::other(format!("{}: {why}", next.display()))
+                    })?;
+                }
+                let with_path = |e: std::io::Error| {
+                    std::io::Error::new(e.kind(), format!("{}: {e}", next.display()))
+                };
+                let meta = std::fs::symlink_metadata(&next).map_err(with_path)?;
+                if !meta.file_type().is_symlink() {
+                    // The kernel goes no further than a file.
+                    if !pending.is_empty() && !meta.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::NotADirectory,
+                            format!("{} is not a directory", next.display()),
+                        ));
+                    }
+                    current = next;
+                    continue;
+                }
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(std::io::Error::other(format!(
+                        "{}: more than {MAX_LINKS} symbolic links",
+                        path.display()
+                    )));
+                }
+                push(&mut pending, &std::fs::read_link(&next).map_err(with_path)?);
+            }
+            Some(Component::CurDir | Component::Prefix(_)) | None => {}
+        }
+    }
+    Ok(current)
+}
+
+/// Why `dir` may be written by someone but `owner`, if it may.
+#[cfg(unix)]
+fn only_owner_writes(dir: &std::path::Path, owner: u32) -> std::result::Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if meta.uid() != owner {
+        return Err(format!(
+            "{} is owned by uid {}, not {owner}",
+            dir.display(),
+            meta.uid()
+        ));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{} may be written by others than its owner (mode {:o})",
+            dir.display(),
+            meta.mode() & 0o7777
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

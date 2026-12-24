@@ -1,9 +1,10 @@
 //! In-memory registry of running agents.
 //!
 //! Two-stage lifecycle:
-//! 1. [`AgentRegistry::register`] — called by the lifecycle endpoint after the
-//!    spawner returns a process handle. The agent is "registered but not yet
-//!    connected" — its Unix socket connection has not arrived.
+//! 1. [`AgentRegistry::register_with_mounts`] — called by the lifecycle
+//!    endpoint after the spawner returns a process handle, with the mounts
+//!    it was spawned with. The agent is "registered but not yet connected" —
+//!    its Unix socket connection has not arrived.
 //! 2. [`AgentRegistry::attach`] — called by the agent socket handler after a
 //!    successful Hello/Welcome handshake. Wires the outbound channel.
 //!
@@ -65,6 +66,8 @@ struct Entry {
     busy_since: Option<Instant>,
     /// How its MCP servers started, as the connected runtime said.
     mcp: Option<lanting_proto::McpStatus>,
+    /// The mounts the instance was spawned with, which its Welcome says.
+    mounts: Arc<crate::packs::AgentMounts>,
 }
 
 /// How long an instance may stay quiet before it counts as hung.
@@ -177,9 +180,20 @@ impl AgentRegistry {
         Self::default()
     }
 
-    /// Record the spawner-returned handle. Subsequent `attach` will wire the
-    /// tx. Returns the generation that identifies this instance.
+    /// [`Self::register_with_mounts`] with no mounts.
+    #[cfg(test)]
     pub async fn register(&self, handle: AgentHandle) -> u64 {
+        self.register_with_mounts(handle, Arc::default()).await
+    }
+
+    /// Record the spawner-returned handle, and the mounts it was spawned
+    /// with. Subsequent `attach` will wire the tx. Returns the generation
+    /// that identifies this instance.
+    pub async fn register_with_mounts(
+        &self,
+        handle: AgentHandle,
+        mounts: Arc<crate::packs::AgentMounts>,
+    ) -> u64 {
         let id = handle.agent_id;
         let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
         let replaced = self.inner.lock().await.insert(
@@ -198,6 +212,7 @@ impl AgentRegistry {
                 tool_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_TOOL_CALLS)),
                 disconnect: None,
                 mcp: None,
+                mounts,
             },
         );
         // Nothing can reach a connection of the replaced entry any more.
@@ -294,6 +309,18 @@ impl AgentRegistry {
         entry.disconnect = Some(Arc::new(Notify::new()));
         entry.mcp = None;
         Ok(())
+    }
+
+    /// The mounts the instance that connection `tx` attached to was spawned
+    /// with; `None` once another instance has taken its place.
+    pub async fn mounts_of(
+        &self,
+        agent_id: AgentId,
+        tx: &mpsc::Sender<GatewayToAgent>,
+    ) -> Option<Arc<crate::packs::AgentMounts>> {
+        let map = self.inner.lock().await;
+        let entry = map.get(&agent_id)?;
+        entry.is_connection(tx).then(|| Arc::clone(&entry.mounts))
     }
 
     /// The reader of connection `tx` received a frame and starts handling
