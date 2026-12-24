@@ -54,14 +54,6 @@ const team = {
   },
   audit: {
     notAdmin: "You don't have admin permission on this team — audit log is admin-only.",
-    filter: "filter:",
-    all: "(all)",
-    noEntries: "no entries.",
-    by: "by {user}…",
-    byAgent: "by {user}… · agent {agent}…",
-    details: "details",
-    loading: "loading…",
-    loadOlder: "load older",
   },
   credentials: {
     notMember: "Members only — you're not in this team.",

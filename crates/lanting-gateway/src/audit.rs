@@ -21,6 +21,37 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use tracing::warn;
 
+/// The gateway's own events, of no team and of no agent, which its operators
+/// read (issue #512): its updates and backups, sign-ins and accounts, the
+/// settings of the whole gateway and its teams being made. A name that ends
+/// with `.` stands for every action it begins. Named rather than taken for
+/// having no team and no agent, as an event of a team or an agent deleted
+/// since has neither any more.
+pub const GATEWAY_ACTIONS: &[&str] = &[
+    "update.",
+    "backup.",
+    "login.",
+    "user.added",
+    "user.disabled",
+    "user.enabled",
+    "user.operator_made",
+    "user.operator_removed",
+    "user.line.",
+    "user.reach_list.updated",
+    "team.created",
+    "team.deleted",
+    "team.opened",
+    "team.lead_set",
+    "llm.models.updated",
+    "settings.",
+    "secrets.protect.changed",
+    "skill_rules.updated",
+    "shared_skill.",
+    "dreaming.defaults.changed",
+    "workspace.browse.changed",
+    "tasks.switched",
+];
+
 /// Record one event. Returns `()` regardless of outcome — failures
 /// log a warning and are dropped. Use `record_or_log` if a caller
 /// needs the row id back (rare).

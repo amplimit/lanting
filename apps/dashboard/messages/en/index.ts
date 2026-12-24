@@ -1,3 +1,4 @@
+import audit from "./audit";
 import common from "./common";
 import errors from "./errors";
 import sidebar from "./sidebar";
@@ -22,6 +23,7 @@ import team from "./team";
 import widgets from "./widgets";
 
 const en = {
+  audit,
   common,
   errors,
   sidebar,
