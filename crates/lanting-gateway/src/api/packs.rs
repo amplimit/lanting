@@ -1210,7 +1210,7 @@ mod tests {
     }
 
     /// The agent's policy as it is resolved now, by the installed packs.
-    async fn session(s: &Setup, agent: &Agent, multi_user: bool) -> Policy {
+    async fn resolved(s: &Setup, agent: &Agent, multi_user: bool) -> Policy {
         let agent = repo::find_by_id(&s.state.db, agent.id)
             .await
             .expect("find")
@@ -1315,7 +1315,7 @@ mod tests {
             policy.get("mcp_servers").is_none(),
             "the pack's servers are not written in the agent's own policy: {policy}"
         );
-        let session = session(&s, &agent, false).await;
+        let session = resolved(&s, &agent, false).await;
         assert!(session.permissions.can_use_mcp);
         assert_eq!(session.resource_limits.memory_mb, 1536);
         assert_eq!(names(&session), ["demo-chats", "demo-files"]);
@@ -1382,7 +1382,7 @@ mod tests {
         );
         let config = config_of(&s.state, &agent).await;
         assert_eq!(config["policy"]["mcp_servers"], own);
-        let session = session(&s, &agent, false).await;
+        let session = resolved(&s, &agent, false).await;
         assert!(
             session.mcp_servers["demo-chats"].chats,
             "the owner turned them on"
@@ -1396,7 +1396,7 @@ mod tests {
         assert_eq!(undone.skills, ["demo"]);
         let config = config_of(&s.state, &agent).await;
         assert_eq!(config["policy"]["mcp_servers"], own);
-        assert_eq!(names(&session(&s, &agent, false).await), ["demo-chats"]);
+        assert_eq!(names(&resolved(&s, &agent, false).await), ["demo-chats"]);
     }
 
     #[test]
@@ -1759,7 +1759,7 @@ mod tests {
         assert!(done.limits.is_empty(), "the role's limits are enough");
         let config = config_of(&s.state, &agent).await;
         assert!(config.get("policy").is_none(), "{config}");
-        let session = session(&s, &agent, true).await;
+        let session = resolved(&s, &agent, true).await;
         assert!(session.permissions.can_use_mcp);
         assert!(session.mcp_servers["demo-files"].enabled);
         assert!(session.mcp_servers["demo-chats"].enabled);
@@ -1769,7 +1769,7 @@ mod tests {
         // why is said.
         policy.mcp_servers.get_mut("demo-files").unwrap().args = vec!["everything".into()];
         roles::set_policy(db, role, &policy).await.expect("policy");
-        let after = session(&s, &agent, true).await;
+        let after = resolved(&s, &agent, true).await;
         let mine = crate::secrets::own_mcp_servers(&config, &after);
         let pack = installed(&demo()).manifest.mcp_servers;
         let why = why_off(&after, &mine, "demo-files", &pack["demo-files"], true).expect("off");
@@ -1900,7 +1900,7 @@ mod tests {
             "MCP stays on, as the limits stay raised"
         );
         assert_eq!(config["policy"]["permissions"]["can_use_mcp"], true);
-        let session = session(&s, &agent, false).await;
+        let session = resolved(&s, &agent, false).await;
         assert!(session.mcp_servers.is_empty(), "{:?}", names(&session));
         let e = disable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
@@ -1927,7 +1927,7 @@ mod tests {
         assert!(config.as_object_mut().unwrap().remove(CONFIG_KEY).is_some());
         assert_eq!(config, before, "nothing of the agent's own policy written");
         assert_eq!(
-            names(&session(&s, &agent, false).await),
+            names(&resolved(&s, &agent, false).await),
             ["demo-chats", "demo-files", "notes"]
         );
 
@@ -1936,7 +1936,7 @@ mod tests {
             .expect("disabled");
         assert!(!undone.mcp_left_on);
         assert_eq!(config_of(&s.state, &agent).await, before);
-        assert_eq!(names(&session(&s, &agent, false).await), ["notes"]);
+        assert_eq!(names(&resolved(&s, &agent, false).await), ["notes"]);
     }
 
     #[tokio::test]
@@ -1961,7 +1961,7 @@ mod tests {
             "the owner's servers are not copied into the agent's own policy: {config}"
         );
         assert_eq!(
-            names(&session(&s, &agent, false).await),
+            names(&resolved(&s, &agent, false).await),
             ["demo-chats", "demo-files", "notes"]
         );
 
@@ -1970,7 +1970,7 @@ mod tests {
         policy.mcp_servers.clear();
         roles::set_policy(db, role, &policy).await.expect("policy");
         assert_eq!(
-            names(&session(&s, &agent, false).await),
+            names(&resolved(&s, &agent, false).await),
             ["demo-chats", "demo-files"],
             "gone from the owner's role, gone for the agent"
         );
@@ -1993,7 +1993,7 @@ mod tests {
         assert_eq!(page.missing.len(), 1);
         assert_eq!(page.missing[0].name, "demo");
         assert_eq!(page.missing[0].agents[0].id, agent.id.to_string());
-        let session = session(&s, &agent, false).await;
+        let session = resolved(&s, &agent, false).await;
         assert!(session.mcp_servers.is_empty(), "{:?}", names(&session));
         assert!(skills_dir(&s.state, &agent).join("demo/SKILL.md").exists());
         let Json(undone) = disable(State(s.state.clone()), s.operator.clone(), on(&agent))
