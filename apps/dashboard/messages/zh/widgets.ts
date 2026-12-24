@@ -114,6 +114,9 @@ const widgets = {
   skeleton: {
     loading: "加载中…",
   },
+  contents: {
+    label: "本页目录",
+  },
 } as const satisfies Dictionary["widgets"];
 
 export default widgets;

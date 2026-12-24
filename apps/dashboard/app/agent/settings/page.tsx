@@ -5,7 +5,8 @@
  * question (which model, how often a heartbeat, what memory holds, what
  * waits on the owner), each opening a sheet with its settings. The sheet
  * in view is in the address (`#memory`), and the page's former groups
- * (`#basics`, `#tools`, ...) still open theirs.
+ * (`#basics`, `#tools`, ...) still open theirs, as a section does its
+ * sheet (`#mcp`).
  *
  * The PATCH endpoint shallow-merges config keys, so saving "model" doesn't
  * disturb "heartbeat" or any per-agent policy override set elsewhere.
@@ -28,6 +29,7 @@ import {
   Zap,
   type LucideIcon,
 } from "lucide-react";
+import { Contents, FEWEST } from "@/components/Contents";
 import { Sheet, Tile } from "@/components/Widgets";
 import Link from "next/link";
 import { useFormatter, useTranslations } from "use-intl";
@@ -708,11 +710,27 @@ const FORMER_GROUPS: Record<string, SheetId> = {
   secrets: "secrets",
 };
 
+/** The sheets' sections, as the address names them. */
+const SECTIONS: Record<string, SheetId> = {
+  timezone: "general",
+  titles: "general",
+  dreaming: "memory",
+  pairing: "chat-apps",
+  "bot-access": "chat-apps",
+  approvals: "tools",
+  access: "tools",
+  "web-access": "tools",
+  workspace: "tools",
+  capabilities: "tools",
+  mcp: "tools",
+  "shell-env": "secrets",
+};
+
 /** The sheet the address names, if any. */
 function sheetOfHash(hash: string): SheetId | null {
   const name = hash.replace(/^#/, "");
   if ((SHEETS as readonly string[]).includes(name)) return name as SheetId;
-  return FORMER_GROUPS[name] ?? null;
+  return FORMER_GROUPS[name] ?? SECTIONS[name] ?? null;
 }
 
 /** What the tiles show: each read on its own, and again when a sheet closes. */
@@ -946,7 +964,7 @@ function ScheduleTile({ jobs, onOpen }: { jobs: CronJobView[] | undefined; onOpe
   );
 }
 
-/** A settings sheet: its footer says how its parts save. */
+/** A settings sheet: its footer says how its parts save; a long one has its contents at the top. */
 function SettingsSheet(props: {
   id: SheetId;
   title: string;
@@ -956,7 +974,12 @@ function SettingsSheet(props: {
   children: React.ReactNode;
 }) {
   const t = useTranslations("agentSettings");
-  return <Sheet {...props} note={t("sections.note")} />;
+  return (
+    <Sheet {...props} note={t("sections.note")}>
+      <Contents reserve={Object.values(SECTIONS).filter((sheet) => sheet === props.id).length >= FEWEST} />
+      {props.children}
+    </Sheet>
+  );
 }
 
 /**
@@ -1215,7 +1238,7 @@ function BotAccess({ agentId }: { agentId: string }) {
   const when = (at: string) => format.dateTime(new Date(at), { dateStyle: "medium", timeStyle: "short" });
   if (view && view.accounts.length === 0) return null;
   return (
-    <section className="mt-10 card px-4 py-4" aria-labelledby="bot-access-title">
+    <section id="bot-access" className="mt-10 card px-4 py-4" aria-labelledby="bot-access-title">
       <h3 id="bot-access-title" className="display-h3 mb-2">
         {t("botAccess.title")}
       </h3>
@@ -1686,7 +1709,7 @@ function ChannelPairing({ agentId }: { agentId: string }) {
   }
   const muted = { color: "var(--color-body)" };
   return (
-    <section className="mt-10 card px-4 py-4" aria-labelledby="pairing-title">
+    <section id="pairing" className="mt-10 card px-4 py-4" aria-labelledby="pairing-title">
       <h3 id="pairing-title" className="display-h3 mb-2">
         {t("pairing.title")}
       </h3>
@@ -1794,7 +1817,7 @@ function WorkspaceAccessEditor({ agentId }: { agentId: string }) {
   }
   if (!view) return error ? <p className="mt-10 text-sm" role="alert">{error}</p> : null;
   return (
-    <section className="mt-10 card px-4 py-4" aria-labelledby="workspace-title">
+    <section id="workspace" className="mt-10 card px-4 py-4" aria-labelledby="workspace-title">
       <h3 id="workspace-title" className="display-h3 mb-2">
         {t("workspace.title")}
       </h3>
@@ -1857,7 +1880,7 @@ function TitlesEditor({ agentId }: { agentId: string }) {
   }
   if (!view) return error ? <p className="mt-10 text-sm" role="alert">{error}</p> : null;
   return (
-    <section className="mt-10 card px-4 py-4" aria-labelledby="titles-title">
+    <section id="titles" className="mt-10 card px-4 py-4" aria-labelledby="titles-title">
       <h3 id="titles-title" className="display-h3 mb-2">
         {t("titles.title")}
       </h3>
@@ -2070,7 +2093,7 @@ function DreamingEditor({ agentId }: { agentId: string }) {
   }
   const off = (every ?? defaults?.every_hours) === 0;
   return (
-    <section className="mt-10 card px-4 py-4" aria-labelledby="dreaming-title">
+    <section id="dreaming" className="mt-10 card px-4 py-4" aria-labelledby="dreaming-title">
       <h3 id="dreaming-title" className="display-h3 mb-2">
         {t("dreaming.title")}
       </h3>
@@ -2344,7 +2367,7 @@ function AccessEditor({ agentId }: { agentId: string }) {
   );
   const muted = { color: "var(--color-body)" };
   return (
-    <section className="mt-10 card px-4 py-4" aria-labelledby="access-title">
+    <section id="access" className="mt-10 card px-4 py-4" aria-labelledby="access-title">
       <h3 id="access-title" className="display-h3 mb-2">
         {t("access.title")}
       </h3>
@@ -2505,7 +2528,7 @@ function CapabilitiesEditor({ agentId }: { agentId: string }) {
     },
   ];
   return (
-    <section className="mt-10 card px-4 py-4" aria-labelledby="capabilities-title">
+    <section id="capabilities" className="mt-10 card px-4 py-4" aria-labelledby="capabilities-title">
       <h3 id="capabilities-title" className="display-h3 mb-2">
         {t("capabilities.title")}
       </h3>
@@ -2633,7 +2656,7 @@ function ApprovalsEditor({ agentId }: { agentId: string }) {
   }
   if (!view) return error ? <p className="mt-10 text-sm" role="alert">{error}</p> : null;
   return (
-    <section className="mt-10 card px-4 py-4" aria-labelledby="approvals-title">
+    <section id="approvals" className="mt-10 card px-4 py-4" aria-labelledby="approvals-title">
       <h3 id="approvals-title" className="display-h3 mb-2">
         {t("approvals.title")}
       </h3>
@@ -3048,7 +3071,7 @@ function TimezoneEditor() {
   }
   if (!view) return error ? <p className="mt-10 text-sm" role="alert">{error}</p> : null;
   return (
-    <section className="mt-10 card px-4 py-4" aria-labelledby="timezone-title">
+    <section id="timezone" className="mt-10 card px-4 py-4" aria-labelledby="timezone-title">
       <h3 id="timezone-title" className="display-h3 mb-2">
         {t("timezone.title")}
       </h3>
@@ -3160,7 +3183,7 @@ function WebAccessEditor({ agentId }: { agentId: string }) {
   const egressLocked = saving || (view !== null && !view.egress_permitted && !view.egress_allowed);
 
   return (
-    <section className="mt-10 card px-4 py-4" aria-labelledby="web-access-title">
+    <section id="web-access" className="mt-10 card px-4 py-4" aria-labelledby="web-access-title">
       <h3 id="web-access-title" className="display-h3 mb-2">
         {t("web.title")}
       </h3>
@@ -3779,8 +3802,10 @@ function McpEditor({ agentId }: { agentId: string }) {
     draftUrl.trim().startsWith("http://") && (draftAuth !== "none" || draftHeaders.trim() !== "");
 
   return (
-    <section className="mt-10 card px-4 py-4">
-      <h3 className="display-h3 mb-2">{t("mcp.title")}</h3>
+    <section id="mcp" className="mt-10 card px-4 py-4" aria-labelledby="mcp-title">
+      <h3 id="mcp-title" className="display-h3 mb-2">
+        {t("mcp.title")}
+      </h3>
       <p className="mb-3 text-sm" style={{ color: "var(--color-body)" }}>
         {t.rich("mcp.about", {
           pattern: "mcp__<server>__<tool>",
@@ -4817,7 +4842,7 @@ function SecretsEditor({ agentId }: { agentId: string }) {
         </p>
       </section>
 
-      <section className="mt-10 card px-4 py-4" aria-labelledby="shell-env-title">
+      <section id="shell-env" className="mt-10 card px-4 py-4" aria-labelledby="shell-env-title">
         <h3 id="shell-env-title" className="display-h3 mb-2">
           {t("secrets.shellTitle")}
         </h3>

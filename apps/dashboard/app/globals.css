@@ -1300,6 +1300,196 @@
   }
 }
 
+/*
+ * The contents of a long settings page or sheet (components/Contents.tsx):
+ * a bar at the top of it, its list opening below; beside the page, in a
+ * column of its own, where the page has room for one. The section read is
+ * marked on a rail, in purple, as the sidebar marks the page.
+ */
+@layer components {
+  .toc-page {
+    container: toc / inline-size;
+  }
+  .toc-frame {
+    position: relative;
+    margin-inline: auto;
+    max-width: 48rem;
+    padding: 2rem 1.5rem;
+  }
+  .toc-frame :where(section[id]) {
+    scroll-margin-top: calc(44px + 1rem);
+  }
+  .toc {
+    --toc-bleed: 1.5rem;
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    margin: 0 calc(-1 * var(--toc-bleed)) 1.5rem;
+    padding-inline: var(--toc-bleed);
+    background-color: var(--color-surface);
+    border-bottom: 1px solid var(--color-border-default);
+  }
+  .toc[hidden] {
+    display: none;
+  }
+  .toc[data-pending] {
+    visibility: hidden;
+  }
+  .toc-title {
+    display: none;
+  }
+  .toc-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    font-size: 14px;
+    line-height: 20px;
+    text-align: left;
+    color: var(--color-body);
+  }
+  .toc-toggle:focus-visible {
+    outline-offset: -2px;
+  }
+  .toc-toggle-label {
+    flex: none;
+  }
+  .toc-toggle-dot {
+    flex: none;
+    color: var(--color-body);
+  }
+  .toc-toggle-current {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+    color: var(--color-heading);
+  }
+  .toc-toggle > svg {
+    flex: none;
+    margin-left: auto;
+    color: var(--color-label);
+    transition: transform 120ms ease;
+  }
+  .toc[data-open] .toc-toggle > svg {
+    transform: rotate(180deg);
+  }
+  .toc-list {
+    display: none;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .toc[data-open] .toc-list {
+    display: block;
+    position: absolute;
+    top: calc(100% + 4px);
+    left: var(--toc-bleed);
+    right: var(--toc-bleed);
+    max-height: min(60vh, 420px);
+    overflow-y: auto;
+    padding: 6px 0;
+    background-color: var(--color-surface-raised);
+    border: 1px solid var(--color-border-default);
+    border-radius: var(--radius-comfortable);
+    box-shadow: var(--shadow-standard);
+  }
+  .toc-link {
+    display: block;
+    padding: 10px 16px 10px 14px;
+    border-left: 2px solid transparent;
+    font-size: 14px;
+    line-height: 20px;
+    color: var(--color-text);
+    transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+  }
+  .toc-link:hover {
+    background-color: var(--color-hover);
+  }
+  .toc-link:focus-visible {
+    outline-offset: -2px;
+  }
+  .toc-link[aria-current] {
+    border-left-color: var(--color-purple);
+    color: var(--color-purple);
+    font-weight: 500;
+  }
+
+  /* Under the header a phone's page has. */
+  @media (max-width: 767px) {
+    .toc {
+      top: 3.75rem;
+    }
+    .toc-frame :where(section[id]) {
+      scroll-margin-top: calc(3.75rem + 44px + 1rem);
+    }
+  }
+
+  @container toc (min-width: 960px) {
+    .toc-frame {
+      max-width: 60rem;
+      padding-left: 13.5rem;
+    }
+    .toc-frame :where(section[id]) {
+      scroll-margin-top: 1rem;
+    }
+    .toc {
+      position: absolute;
+      top: 2rem;
+      bottom: 2rem;
+      left: 1.5rem;
+      width: 10rem;
+      margin: 0;
+      padding: 0;
+      background: none;
+      border: 0;
+    }
+    .toc-inner {
+      position: sticky;
+      top: 2rem;
+    }
+    .toc-title {
+      display: block;
+      margin: 3px 0 10px;
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 20px;
+      color: var(--color-label);
+    }
+    .toc-toggle {
+      display: none;
+    }
+    .toc-list,
+    .toc[data-open] .toc-list {
+      display: block;
+      position: static;
+      max-height: none;
+      overflow: visible;
+      padding: 0;
+      background: none;
+      border: 0;
+      border-left: 1px solid var(--color-border-default);
+      border-radius: 0;
+      box-shadow: none;
+    }
+    .toc-link {
+      margin-left: -1px;
+      padding: 5px 0 5px 12px;
+      color: var(--color-body);
+    }
+    .toc-link:hover {
+      background: none;
+      color: var(--color-heading);
+    }
+    .toc-link[aria-current] {
+      color: var(--color-purple);
+    }
+  }
+}
+
 /* Movement only: a sheet is never part-transparent over the page. */
 /*
  * An editor in a sheet: a part of the sheet, not a card in it. Unlayered,
@@ -1329,6 +1519,26 @@
 .sheet-body h3.display-h3 + p {
   font-size: 13px;
   line-height: 1.5;
+}
+/* A long sheet's contents: a bar across the top of its body. */
+.sheet-body > .toc {
+  --toc-bleed: 20px;
+  top: -4px;
+  margin-bottom: 0;
+  background-color: var(--color-surface-raised);
+}
+.sheet-body > .toc + * {
+  margin-top: 16px;
+  padding-top: 0;
+  border-top: 0;
+}
+.sheet-body > .toc[hidden] + * {
+  margin-top: 0;
+}
+@media (max-width: 600px) {
+  .sheet-body > .toc {
+    --toc-bleed: 16px;
+  }
 }
 
 @keyframes sheet-in {

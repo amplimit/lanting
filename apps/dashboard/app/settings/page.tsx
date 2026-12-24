@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useTranslations } from "use-intl";
+import { Contents } from "@/components/Contents";
 import { LoginSetting } from "@/components/LoginSetting";
 import { UpdateSetting } from "@/components/UpdateSetting";
 import {
@@ -37,48 +38,51 @@ export default function SettingsPage() {
   }
   const muted = { color: "var(--color-body)" };
   return (
-    <div className="mx-auto max-w-3xl px-6 py-8">
-      <h1 className="display-h2 mb-2">{t("title")}</h1>
-      <p className="mb-8 text-sm" style={muted}>
-        {t("intro")}
-      </p>
-      {error && (
-        <p className="mb-4 text-sm" role="alert" style={{ color: "var(--color-danger)" }}>
-          {error}
+    <div className="toc-page">
+      <div className="toc-frame">
+        <h1 className="display-h2 mb-2">{t("title")}</h1>
+        <p className="mb-8 text-sm" style={muted}>
+          {t("intro")}
         </p>
-      )}
-      <LoginSetting />
-      <TasksSwitch />
-      {browse && (
-        <section className="card px-4 py-4" aria-labelledby="browse-title">
-          <h2 id="browse-title" className="display-h3 mb-2">
-            {t("browse.title")}
-          </h2>
-          <p className="mb-3 text-sm" style={muted}>
-            {t.rich("browse.body", {
-              code: (chunks) => <span className="font-mono">{chunks}</span>,
-            })}
+        {error && (
+          <p className="mb-4 text-sm" role="alert" style={{ color: "var(--color-danger)" }}>
+            {error}
           </p>
-          <label className="inline-flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={browse.browse}
-              disabled={saving || !browse.editable}
-              onChange={(e) => void toggle(e.target.checked)}
-            />
-            {t("browse.toggle")}
-          </label>
-          {!browse.editable && (
-            <p className="mt-1 text-xs" style={muted}>
-              {t("setInConfig")}
+        )}
+        <Contents reserve />
+        <LoginSetting />
+        <TasksSwitch />
+        {browse && (
+          <section id="browse" className="card px-4 py-4" aria-labelledby="browse-title">
+            <h2 id="browse-title" className="display-h3 mb-2">
+              {t("browse.title")}
+            </h2>
+            <p className="mb-3 text-sm" style={muted}>
+              {t.rich("browse.body", {
+                code: (chunks) => <span className="font-mono">{chunks}</span>,
+              })}
             </p>
-          )}
-        </section>
-      )}
-      <ProtectAll />
-      <DreamingDefaults />
-      <UpdateSetting />
-      <AuditLink />
+            <label className="inline-flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={browse.browse}
+                disabled={saving || !browse.editable}
+                onChange={(e) => void toggle(e.target.checked)}
+              />
+              {t("browse.toggle")}
+            </label>
+            {!browse.editable && (
+              <p className="mt-1 text-xs" style={muted}>
+                {t("setInConfig")}
+              </p>
+            )}
+          </section>
+        )}
+        <ProtectAll />
+        <DreamingDefaults />
+        <UpdateSetting />
+        <AuditLink />
+      </div>
     </div>
   );
 }
@@ -132,7 +136,7 @@ function TasksSwitch() {
   const muted = { color: "var(--color-body)" };
   if (!view && !error) return null;
   return (
-    <section className="card mb-6 px-4 py-4" aria-labelledby="tasks-title">
+    <section id="tasks" className="card mb-6 px-4 py-4" aria-labelledby="tasks-title">
       <h2 id="tasks-title" className="display-h3 mb-2">
         {t("tasks.title")}
       </h2>
@@ -199,7 +203,7 @@ function ProtectAll() {
     ) : null;
   }
   return (
-    <section className="mt-6 card px-4 py-4" aria-labelledby="protect-title">
+    <section id="protect" className="mt-6 card px-4 py-4" aria-labelledby="protect-title">
       <h2 id="protect-title" className="display-h3 mb-2">
         {t("protect.title")}
       </h2>
@@ -307,7 +311,7 @@ function DreamingDefaults() {
     }
   };
   return (
-    <section className="mt-6 card px-4 py-4" aria-labelledby="dreaming-title">
+    <section id="dreaming" className="mt-6 card px-4 py-4" aria-labelledby="dreaming-title">
       <h2 id="dreaming-title" className="display-h3 mb-2">
         {t("dreaming.title")}
       </h2>
