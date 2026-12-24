@@ -41,8 +41,6 @@ pub static PREFIX: HeaderName = HeaderName::from_static("x-forwarded-prefix");
 /// which each file served has in place of the request's prefix.
 const MARK: &[u8] = b"/__lanting_base_path__";
 
-const MAX_PREFIX: usize = 128;
-
 /// By the hash of a file's content, where in it the mark stands: the same
 /// for every prefix, so a caller naming prefixes of its own gains nothing
 /// kept.
@@ -121,22 +119,6 @@ pub fn base_path(headers: &HeaderMap) -> &str {
         .unwrap_or_default()
 }
 
-/// Whether `prefix` may be a path the dashboard is served under: it is
-/// written into pages, scripts, `Location` and `Set-Cookie` as it is. One
-/// segment only, as the browser sends a cookie of `Path=/a` to `/a/b` too:
-/// no instance is under another's.
-fn valid_prefix(prefix: &str) -> bool {
-    prefix.len() <= MAX_PREFIX
-        && prefix.strip_prefix('/').is_some_and(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
-        })
-}
-
 /// Takes `X-Forwarded-Prefix` from the proxies that may name the caller
 /// with `trust_header`, else from this host, and drops it from anyone else.
 /// A path on this host the answer sends the browser to gets the prefix.
@@ -167,7 +149,9 @@ pub async fn forwarded_prefix(
             let value = value.to_str().map(|v| v.strip_suffix('/').unwrap_or(v));
             match value {
                 Ok("") => None,
-                Ok(prefix) if valid_prefix(prefix) => Some(prefix.to_string()),
+                Ok(prefix) if lanting_core::dashboard::valid_prefix(prefix) => {
+                    Some(prefix.to_string())
+                }
                 _ => return by_prefix(bad_prefix(), true),
             }
         }
@@ -462,25 +446,6 @@ mod tests {
         assert_eq!(moved("/teams/__next._full.txt", None), None);
         assert_eq!(moved(&format!("/agents/{id}/a/b"), None), None);
         assert_eq!(moved("/models", None), None);
-    }
-
-    #[test]
-    fn a_prefix_is_a_plain_path() {
-        for prefix in [
-            "/schen",
-            "/01a1d3a5-0000-4000-8000-000000000000",
-            "/a.b_c~d",
-            "/..a",
-        ] {
-            assert!(valid_prefix(prefix), "{prefix}");
-        }
-        let long = format!("/{}", "a".repeat(MAX_PREFIX));
-        for prefix in [
-            "", "/", "schen", "/schen/", "//schen", "/a/b", "/a//b", "/.", "/..", "/./a", "/a/..",
-            "/a b", "/a;b", "/a\"b", "/a<b", "/a%2Fb", "/a?b", "/a#b", "/a\\b", "/é", &long,
-        ] {
-            assert!(!valid_prefix(prefix), "{prefix}");
-        }
     }
 
     #[test]

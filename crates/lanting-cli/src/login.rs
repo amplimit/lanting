@@ -62,9 +62,31 @@ async fn note_with(
     Ok(())
 }
 
-/// Where the dashboard is opened: under the public names it is given, or on
-/// this host.
-fn addresses(cfg: &CliConfig) -> Vec<String> {
+/// Where the dashboard is opened, as the links printed start with it.
+#[derive(Debug)]
+struct Addresses {
+    at: Vec<String>,
+    /// Whether they are origins of `allowed_origins`, which have no path:
+    /// the dashboard may be under one.
+    origins: bool,
+}
+
+/// `dashboard_urls`, path included (issue #518); else the public origins of
+/// `allowed_origins`; else this host.
+fn addresses(cfg: &CliConfig) -> anyhow::Result<Addresses> {
+    let urls =
+        lanting_core::dashboard::addresses(&cfg.dashboard_urls).map_err(anyhow::Error::msg)?;
+    if !urls.is_empty() {
+        if let Some(warning) =
+            lanting_core::dashboard::unlisted_warning(&urls, &cfg.allowed_origins)
+        {
+            eprintln!("warning: {warning}");
+        }
+        return Ok(Addresses {
+            at: urls,
+            origins: false,
+        });
+    }
     let local = |origin: &str| {
         let host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
         ["localhost", "127.", "[::1]"]
@@ -79,19 +101,28 @@ fn addresses(cfg: &CliConfig) -> Vec<String> {
         .collect();
     if public.is_empty() {
         let listen = cfg.dashboard_listen.as_deref().unwrap_or("127.0.0.1:3000");
-        vec![format!("http://{listen}")]
+        Ok(Addresses {
+            at: vec![format!("http://{listen}")],
+            origins: false,
+        })
     } else {
-        public
+        Ok(Addresses {
+            at: public,
+            origins: true,
+        })
     }
 }
 
-fn print_link(cfg: &CliConfig, user: &User, token: &str) {
+fn print_link(at: &Addresses, user: &User, token: &str) {
     println!(
         "{} chooses a password here, once and within 24 hours:",
         user.external_id.as_deref().unwrap_or(&user.display_name)
     );
-    for address in addresses(cfg) {
+    for address in &at.at {
         println!("  {address}/join#{token}");
+    }
+    if at.origins {
+        println!("Served under a path? Put it before /join, or set dashboard_urls in config.toml.");
     }
 }
 
@@ -102,6 +133,7 @@ pub async fn on(name: &str) -> anyhow::Result<()> {
             "trust_header is enabled: a proxy signs people in. The gateway uses one of the two"
         );
     }
+    let at = addresses(&cfg)?;
     let pool = open_db_pub().await?;
     // The user this host acts as, whose the agents so far are.
     let user = users::ensure_default(&pool).await?;
@@ -140,7 +172,7 @@ pub async fn on(name: &str) -> anyhow::Result<()> {
     }
     let token = logins::new_link(&pool, user.id).await?;
     note(&pool, "login.link_made", Some(&user)).await?;
-    print_link(&cfg, &user, &token);
+    print_link(&at, &user, &token);
     Ok(())
 }
 
@@ -159,7 +191,7 @@ pub async fn off() -> anyhow::Result<()> {
 }
 
 pub async fn link(who: &str) -> anyhow::Result<()> {
-    let cfg = load_config()?;
+    let at = addresses(&load_config()?)?;
     let pool = open_db_pub().await?;
     if !logins::is_on(&pool).await? {
         anyhow::bail!("the dashboard asks for no login: `lanting login on <name>` turns it on");
@@ -174,7 +206,7 @@ pub async fn link(who: &str) -> anyhow::Result<()> {
             e => e.into(),
         })?;
     note(&pool, "login.link_made", Some(&user)).await?;
-    print_link(&cfg, &user, &token);
+    print_link(&at, &user, &token);
     Ok(())
 }
 
@@ -210,7 +242,7 @@ pub async fn status() -> anyhow::Result<()> {
 /// `lanting user invite`.
 pub async fn invite(name: &str, display_name: Option<&str>) -> anyhow::Result<()> {
     let name = name.trim();
-    let cfg = load_config()?;
+    let at = addresses(&load_config()?)?;
     let pool = open_db_pub().await?;
     if !logins::is_on(&pool).await? {
         anyhow::bail!("the dashboard asks for no login: `lanting login on <name>` turns it on");
@@ -230,7 +262,7 @@ pub async fn invite(name: &str, display_name: Option<&str>) -> anyhow::Result<()
     note(&pool, "user.added", Some(&user)).await?;
     let token = logins::new_link(&pool, user.id).await?;
     note(&pool, "login.link_made", Some(&user)).await?;
-    print_link(&cfg, &user, &token);
+    print_link(&at, &user, &token);
     Ok(())
 }
 
@@ -541,14 +573,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_link_is_at_the_public_name_or_on_this_host() {
+    fn a_link_is_at_the_dashboard_s_address_the_public_name_or_on_this_host() {
         let mut cfg = CliConfig::default();
-        assert_eq!(addresses(&cfg), ["http://127.0.0.1:3000"]);
+        let at = |cfg: &CliConfig| {
+            let found = addresses(cfg).unwrap();
+            (found.at, found.origins)
+        };
+        assert_eq!(at(&cfg), (vec!["http://127.0.0.1:3000".into()], false));
         cfg.dashboard_listen = Some("127.0.0.1:8102".into());
         cfg.allowed_origins = vec!["http://localhost:3001".into()];
-        assert_eq!(addresses(&cfg), ["http://127.0.0.1:8102"]);
+        assert_eq!(at(&cfg), (vec!["http://127.0.0.1:8102".into()], false));
         cfg.allowed_origins
             .push("https://lanting.example.com/".into());
-        assert_eq!(addresses(&cfg), ["https://lanting.example.com"]);
+        assert_eq!(
+            at(&cfg),
+            (vec!["https://lanting.example.com".into()], true),
+            "an origin, which may lack the path"
+        );
+        cfg.dashboard_urls = vec![
+            "https://example.com/acme/".into(),
+            "https://lanting.example.com".into(),
+        ];
+        assert_eq!(
+            at(&cfg),
+            (
+                vec![
+                    "https://example.com/acme".into(),
+                    "https://lanting.example.com".into()
+                ],
+                false
+            )
+        );
+        cfg.dashboard_urls = vec!["example.com/acme".into()];
+        let why = addresses(&cfg).unwrap_err().to_string();
+        assert!(why.contains("dashboard_urls"), "{why}");
     }
 }

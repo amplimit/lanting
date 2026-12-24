@@ -102,8 +102,8 @@ export type LinkView = { name: string; display_name: string; min_password: numbe
 export type NewLink = {
   id: string;
   token: string;
-  /** The dashboard's public address, when it has one. */
-  origin?: string;
+  /** The dashboard's public address, path included, when it has one. */
+  address?: string;
 };
 
 /** A browser signed in; times in Unix seconds. */

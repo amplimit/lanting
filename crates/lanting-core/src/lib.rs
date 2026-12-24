@@ -6,6 +6,7 @@
 
 pub mod backup;
 pub mod calendar;
+pub mod dashboard;
 pub mod error;
 pub mod ids;
 pub mod message;

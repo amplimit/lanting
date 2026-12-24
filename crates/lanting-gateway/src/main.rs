@@ -159,6 +159,9 @@ struct AppState {
     /// Origins accepted on the `WebChat` WS endpoint. Hot-reloaded
     /// via the config watcher — readers swap-load atomically.
     pub allowed_origins: Arc<ArcSwap<Vec<String>>>,
+    /// `dashboard_urls`: where the links the people page makes are opened
+    /// (issue #518). Hot-reloaded.
+    pub dashboard_urls: Arc<ArcSwap<Vec<String>>>,
     /// Pending admin RPC senders for `MemoryForget` / `SkillPin` —
     /// the dashboard's write paths. See [`crate::admin_rpc`].
     pub admin_rpc: admin_rpc::AdminRpc,
@@ -676,6 +679,7 @@ async fn serve() -> anyhow::Result<()> {
         invite_attempt_limiter: crate::api::channel::InviteAttemptLimiter::new(),
         webchat_router: webchat_router.clone(),
         allowed_origins,
+        dashboard_urls: reload_handles.dashboard_urls.clone(),
         admin_rpc: admin_rpc.clone(),
         start_locks,
         keyring: keyring.clone(),

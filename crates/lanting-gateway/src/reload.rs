@@ -68,6 +68,11 @@ pub const RULES: &[ReloadRule] = &[
         prefix: "allowed_origins",
         kind: ReloadKind::Hot,
     },
+    // Read each time the people page makes a link (issue #518).
+    ReloadRule {
+        prefix: "dashboard_urls",
+        kind: ReloadKind::Hot,
+    },
     // New config fields default to "restart required". `[[bindings]]` stays
     // restart-class: an agent's routing is fixed while it runs.
     // `[channels]` is hot (issue #273): who may reach a bot is set from the
@@ -255,6 +260,8 @@ fn walk(old: &Value, new: &Value, prefix: &str, out: &mut Vec<String>) {
 #[derive(Clone)]
 pub struct ReloadHandles {
     pub allowed_origins: Arc<ArcSwap<Vec<String>>>,
+    /// `dashboard_urls`.
+    pub dashboard_urls: Arc<ArcSwap<Vec<String>>>,
     pub models: Arc<ArcSwap<crate::model_catalog::ModelCatalog>>,
     /// `[workspace] browse`.
     pub workspace_browse: Arc<std::sync::atomic::AtomicBool>,
@@ -288,6 +295,7 @@ impl ReloadHandles {
     pub fn from_config(cfg: &GatewayConfig) -> Self {
         Self {
             allowed_origins: Arc::new(ArcSwap::from_pointee(cfg.allowed_origins.clone())),
+            dashboard_urls: Arc::new(ArcSwap::from_pointee(cfg.dashboard_urls.clone())),
             models: Arc::new(ArcSwap::from_pointee(cfg.llm.catalog())),
             workspace_browse: Arc::new(std::sync::atomic::AtomicBool::new(cfg.workspace.browse)),
             tasks_enabled: Arc::new(std::sync::atomic::AtomicBool::new(cfg.tasks.enabled)),
@@ -332,6 +340,13 @@ impl ReloadHandles {
                 info!(
                     new_count = new.allowed_origins.len(),
                     "hot-reloaded allowed_origins"
+                );
+            } else if path.starts_with("dashboard_urls") {
+                self.dashboard_urls
+                    .store(Arc::new(new.dashboard_urls.clone()));
+                info!(
+                    dashboard_urls = ?new.dashboard_urls,
+                    "hot-reloaded the dashboard's addresses"
                 );
             } else if path.starts_with("llm.models")
                 || path.starts_with("llm.default_model")
@@ -781,6 +796,25 @@ mod tests {
         assert!(!handles.upgrade.dashboard_may_start());
         assert_eq!(handles.upgrade.backups_kept(), 3);
         assert!(handles.upgrade.auto_check, "as the gateway started");
+    }
+
+    #[test]
+    fn the_dashboard_s_addresses_apply_in_place() {
+        let old = GatewayConfig::default();
+        let handles = ReloadHandles::from_config(&old);
+        let new = GatewayConfig::from_toml("dashboard_urls = [\"https://example.com/acme/\"]")
+            .expect("config");
+        let plan = ReloadPlan::build(&diff_paths(
+            &serde_json::to_value(&old).expect("old"),
+            &serde_json::to_value(&new).expect("new"),
+        ));
+        assert_eq!(plan.hot_paths, ["dashboard_urls"]);
+        assert!(plan.restart_paths.is_empty());
+        handles.apply_hot(&new, &plan.hot_paths);
+        assert_eq!(
+            **handles.dashboard_urls.load(),
+            ["https://example.com/acme"]
+        );
     }
 
     #[test]

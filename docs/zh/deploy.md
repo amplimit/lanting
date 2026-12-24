@@ -71,7 +71,7 @@ nginx 的示例见[账号与多用户模式](accounts.md#accounts)。
 
 ### 放在共用主机名的一个路径下
 
-一个主机名下可以放多个兰亭，各占一个路径，例如 `https://app.lanting.dev/schen/`。兰亭里没有对应的配置项：代理在转发前去掉这个路径，并用 `X-Forwarded-Prefix` 请求头告诉网关，网关把它加在回复里的每个地址前面（页面、脚本、API、网页聊天、重定向、cookie）。不带这个请求头的请求按根路径回答，所以经隧道访问 `127.0.0.1:3000` 和以前一样。这个请求头只认来自回环地址的，启用 `trust_header` 时只认 `allowed_proxies` 里的，其他来源带来的一律丢弃；可信代理发来的值如果不是路径里的一段（由字母、数字和 `. _ ~ -` 组成；末尾的 `/` 会被去掉，单独一个 `/` 就是根路径），回答 400。只允许一段，是因为浏览器会把 `/a` 的 cookie 也发给 `/a/b`：不能有兰亭放在另一个兰亭的路径下面。
+一个主机名下可以放多个兰亭，各占一个路径，例如 `https://app.lanting.dev/schen/`。放在路径下不需要配置：代理在转发前去掉这个路径，并用 `X-Forwarded-Prefix` 请求头告诉网关，网关把它加在回复里的每个地址前面（页面、脚本、API、网页聊天、重定向、cookie）。不带这个请求头的请求按根路径回答，所以经隧道访问 `127.0.0.1:3000` 和以前一样。这个请求头只认来自回环地址的，启用 `trust_header` 时只认 `allowed_proxies` 里的，其他来源带来的一律丢弃；可信代理发来的值如果不是路径里的一段（由字母、数字和 `. _ ~ -` 组成；末尾的 `/` 会被去掉，单独一个 `/` 就是根路径），回答 400。只允许一段，是因为浏览器会把 `/a` 的 cookie 也发给 `/a/b`：不能有兰亭放在另一个兰亭的路径下面。
 
 ```nginx
 map $http_upgrade $connection_upgrade { default upgrade; '' close; }
@@ -107,7 +107,13 @@ server {
 
 在路径下，登录用的 cookie 是 `__Secure-lanting_session` 和 `__Secure-lanting_browser`，带 `Path=/schen`（仍然是 `HttpOnly`、`SameSite=Lax`、`Secure`），浏览器只把各个兰亭自己的 cookie 发给它自己；在根路径下仍是整个主机的 `__Host-` cookie，和以前一样。Dashboard 存在浏览器里的东西（主题、语言、草稿）也按路径分开。对浏览器来说，同一个主机名下的几个兰亭，连同这个主机名下的其他页面，仍是同一个源：其中任何一个页面里的脚本都能调用这里的任何一个兰亭，浏览器会带上那个兰亭的 cookie。所以它们是同一个信任域，任何一处有漏洞都会波及全部。和 `__Host-` 不同，`__Secure-` cookie 也能被这个域名及其子域名下的任何页面写入：同名的 cookie 来了两个时，兰亭两个都不认，这个浏览器会处于登出状态，直到另一个被清掉。这样的主机名，以及它所在的域名下，只放和 Dashboard 一样可信的东西。
 
-`lanting login on` 和 `lanting login link` 打印的链接用的是 `allowed_origins` 里的源，没有路径：打开时在 `/join` 前加上路径（`https://app.lanting.dev/schen/join#…`）。在**账号**页面生成的链接，只有页面本身是从路径地址打开的（`https://app.lanting.dev/schen/people`）才带路径；经隧道打开的账号页生成的链接用的是 `allowed_origins` 里的源，不带路径，同样要手动加上。
+登录链接是在没有请求告诉网关路径的地方生成的：`lanting login on`、`lanting login link` 和 `lanting user invite` 在服务器上打印链接，**账号**页面也可能是经隧道打开的。所以要在 `dashboard_urls` 里写上大家打开 Dashboard 用的地址，带路径：
+
+```toml
+dashboard_urls = ["https://app.lanting.dev/schen"]
+```
+
+每一项都是 http 或 https 地址，不带用户名密码、查询串或片段，在主机的根路径下，或者在路径的一段下（和上面的 `X-Forwarded-Prefix` 一样），末尾的 `/` 会被去掉；写成别的，网关拒绝启动，CLI 也拒绝打印链接。它的源仍然要写进 `allowed_origins`：不在其中时，网关和 CLI 会给出警告。写了多个时，CLI 每个地址打印一条链接，账号页面用它当前被打开的那个地址，不在其中就用第一个。修改后就地生效，不用重启；如果保存后它不合法，这次保存的整个新配置都不生效，同一次保存里的其他修改也一样，网关会记录原因并继续使用原来的配置。没有 `dashboard_urls` 时，链接以 `allowed_origins` 里的源开头，没有路径：CLI 会在链接下面提示这一点，打开时要手动在 `/join` 前加上路径（`https://app.lanting.dev/schen/join#…`）；账号页面会加上它被打开时所在的路径，经隧道打开时没有路径。
 
 ## 5. 添加人员、团队和 key
 
