@@ -350,22 +350,40 @@ where
 /// before their next is a sign-in again.
 const SIGN_IN_GAP: Duration = Duration::from_secs(12 * 60 * 60);
 
-/// When each person who signs in through single sign-on last made a request,
-/// and from where: `trust_header` has no session, so their first request, the
-/// first after [`SIGN_IN_GAP`] and the first from another address are taken
-/// for a sign-in. In memory: a restart counts each person's next one again.
+/// How many addresses of one person [`SignIns`] keeps; past it, the one
+/// seen longest ago is forgotten.
+const SIGN_IN_ADDRESSES: usize = 8;
+
+/// From where each person who signs in through single sign-on made requests,
+/// and when last: `trust_header` has no session, so a request from an address
+/// they made none from within [`SIGN_IN_GAP`] is taken for a sign-in. Several
+/// addresses a person goes back and forth between (both IPv4 and IPv6, a NAT
+/// with several exits, a relay) are each one sign-in. In memory: a restart
+/// counts each person's next request again.
 #[derive(Debug, Clone, Default)]
-pub struct SignIns(Arc<Mutex<HashMap<UserId, (Instant, Option<IpAddr>)>>>);
+pub struct SignIns(Arc<Mutex<HashMap<UserId, Vec<(Option<IpAddr>, Instant)>>>>);
 
 impl SignIns {
     /// Notes a request of `user` from `from` at `now`; whether it signs them in.
     pub fn note(&self, user: UserId, from: Option<IpAddr>, now: Instant) -> bool {
         let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let new = seen
-            .get(&user)
-            .is_none_or(|&(at, was)| now.duration_since(at) >= SIGN_IN_GAP || was != from);
-        seen.insert(user, (now, from));
-        new
+        let addresses = seen.entry(user).or_default();
+        addresses.retain(|&(_, at)| now.saturating_duration_since(at) < SIGN_IN_GAP);
+        if let Some(known) = addresses.iter_mut().find(|(ip, _)| *ip == from) {
+            known.1 = now;
+            return false;
+        }
+        if addresses.len() >= SIGN_IN_ADDRESSES
+            && let Some(oldest) = addresses
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(i, _)| i)
+        {
+            addresses.swap_remove(oldest);
+        }
+        addresses.push((from, now));
+        true
     }
 }
 
@@ -1235,6 +1253,32 @@ pub(crate) mod tests {
         assert!(!sign_ins.note(ada, away, at(120 + SIGN_IN_GAP.as_secs() - 1)));
         let later = 120 + 2 * SIGN_IN_GAP.as_secs();
         assert!(sign_ins.note(ada, away, at(later)));
+    }
+
+    #[test]
+    fn going_back_and_forth_between_addresses_is_a_sign_in_from_each() {
+        let sign_ins = SignIns::default();
+        let ada = UserId::new();
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let (a, b) = (Some(ip("203.0.113.5")), Some(ip("2001:db8::5")));
+        let noted = [a, b, a, b, a, b]
+            .into_iter()
+            .enumerate()
+            .filter(|&(i, from)| sign_ins.note(ada, from, at(60 * i as u64)))
+            .count();
+        assert_eq!(noted, 2);
+
+        // Only so many are kept: the one seen longest ago is forgotten.
+        let bob = UserId::new();
+        let many: Vec<Option<IpAddr>> = (1..=SIGN_IN_ADDRESSES + 1)
+            .map(|i| Some(ip(&format!("198.51.100.{i}"))))
+            .collect();
+        for (i, &from) in many.iter().enumerate() {
+            assert!(sign_ins.note(bob, from, at(i as u64)));
+        }
+        assert!(!sign_ins.note(bob, many[SIGN_IN_ADDRESSES], at(100)));
+        assert!(sign_ins.note(bob, many[0], at(101)), "forgotten");
     }
 
     #[tokio::test]
