@@ -10,6 +10,7 @@ pub mod dashboard;
 pub mod error;
 pub mod ids;
 pub mod message;
+pub mod pack;
 pub mod policy;
 pub mod release;
 pub mod secret_ref;

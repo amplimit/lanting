@@ -1,0 +1,23 @@
+# The pack.toml of amplimit/lanting-pack-video (issue #520), kept here
+# for lanting-core's tests until the pack's first release ships it.
+name = "video"
+version = "0.1.0"
+lanting = "0.4.0"
+installer = "setup.sh"
+uninstaller = "uninstall.sh"
+skills = ["SKILL.md"]
+
+[description]
+en = "Watch videos: frames and contact sheets, captions, the sound for transcribe, and clips (the /watch skill of claude-video, and ffmpeg)."
+zh = "看视频：帧与缩略图拼图、字幕、供 transcribe 转写的声音，以及截取片段（claude-video 的 /watch 技能与 ffmpeg）。"
+
+[limits]
+# An idle runtime holds about 53 of the default 64; yt-dlp and its
+# downloads beside ffmpeg need more.
+pids_max = 128
+
+[[mounts]]
+path = "/opt/lanting/ffmpeg"
+
+[[mounts]]
+path = "/opt/lanting/watch"
