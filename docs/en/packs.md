@@ -27,9 +27,9 @@ Each pack carries `pack.toml` at its top: what it needs, which Lanting applies w
 | `skills` | Paths in the pack, each a `SKILL.md` or a directory holding one, placed in the workspace of an agent the pack is enabled for |
 | `[limits]` | `memory_mb`, `pids_max`: the least an agent the pack is enabled for needs |
 | `[[mounts]]` | `path` below `/opt/lanting` or `/usr/share/lanting`, read-only, seen by every agent as `[[extra_mounts]]` are |
-| `[[tmpfs]]` | `path = "/dev/shm"`, `size_mb` up to 2048 |
+| `[[tmpfs]]` | `path = "/dev/shm"`, `size_mb` up to 2048 and no more than `limits.memory_mb`, which its pages count against |
 | `[[settings]]` | `name`, `file` (in one of the pack's mounts, `name=value` lines), `type` (`int`, `bool` or `string`), `default`, `min` and `max` for an `int`, `description` |
-| `[mcp_servers.<name>]` | As in a policy's `mcp_servers`: a `binary` the pack installs in `/usr/share/lanting/mcp-servers`, never a remote `url` or `extra_paths_rw` |
+| `[mcp_servers.<name>]` | As in a policy's `mcp_servers`, with less allowed: a `binary` the pack installs in `/usr/share/lanting/mcp-servers`, never a remote `url`; `extra_paths_ro` only below `/usr/share/lanting` or in the pack's mounts, no `extra_paths_rw`; no `enabled = false`; in `env`, no `secret:` value (secrets are the agent owner's to give) and none of `LD_*`, `DYLD_*`, `LANTING_*`, `PATH`, `HOME`, `ENV`, `BASH_ENV`, `GCONV_PATH`, `GLIBC_TUNABLES`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE`, `NODE_OPTIONS`, `NODE_PATH`, `PERL5LIB`, `PERL5OPT`, `PERLLIB`, `RUBYOPT`, `RUBYLIB` (in any case). `chats = true` grants nothing: enabling the pack adds the server with the owner's chats off, and only the agent's owner turns them on, in the agent's own settings (never a role) |
 
 The browser pack's, for example:
 
@@ -66,4 +66,4 @@ max = 100
 description = { en = "Browsers one agent may run at once; 0: no limit." }
 ```
 
-`lanting pack install` keeps a record of each pack it installs in `/etc/lanting/packs/<name>.toml`: the manifest, where the pack came from, its SHA-256, whether its signature was verified, and when and by whom it was installed.
+`lanting pack install` keeps each pack it installs, unpacked, in `/var/lib/lanting/packs/<name>/` (skills are copied from there, and `lanting pack remove` runs the uninstaller from there), and a record of it in `/etc/lanting/packs/<name>.toml`: the manifest, where the pack came from, its SHA-256, whether its signature was verified, when and by whom it was installed, and which of its mounts it created, the only ones removing it may delete, and then only if no other installed pack has them too.

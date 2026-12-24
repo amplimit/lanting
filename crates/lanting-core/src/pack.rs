@@ -19,6 +19,13 @@ pub const MANIFEST_FILE: &str = "pack.toml";
 /// Where the records of installed packs are, `<name>.toml` each.
 pub const REGISTRY_DIR: &str = "/etc/lanting/packs";
 
+/// Where installed packs are kept, unpacked, `<name>/` each, owned by root
+/// and written only by `lanting pack`: the files of the archive the
+/// record's `sha256` is of. Skills are copied into workspaces from here,
+/// and `lanting pack remove` runs the uninstaller from here before it
+/// deletes the directory; `update` replaces it.
+pub const FILES_DIR: &str = "/var/lib/lanting/packs";
+
 /// Where packs install what agents run.
 pub const OPT_ROOT: &str = "/opt/lanting";
 
@@ -27,7 +34,40 @@ pub const OPT_ROOT: &str = "/opt/lanting";
 pub const SHARE_ROOT: &str = "/usr/share/lanting";
 
 /// The directories a pack's mounts may be below.
+///
+/// The checks here are of the strings only, and a mount may be a symbolic
+/// link (the video pack's `/opt/lanting/ffmpeg` and `/opt/lanting/watch`
+/// are). Whoever mounts one canonicalizes it first and checks again that
+/// what it resolves to is below one of these, refusing it otherwise.
 pub const MOUNT_ROOTS: [&str; 2] = [OPT_ROOT, SHARE_ROOT];
+
+/// Environment variables a pack's MCP server may not set, by prefix,
+/// compared without regard to case: the dynamic loader's, and Lanting's
+/// own, which the runtime sets.
+pub const REFUSED_ENV_PREFIXES: [&str; 3] = ["LD_", "DYLD_", "LANTING_"];
+
+/// Environment variables a pack's MCP server may not set, compared without
+/// regard to case: each makes a program, or an interpreter it starts, load
+/// code from where the variable says.
+pub const REFUSED_ENV_KEYS: [&str; 17] = [
+    "PATH",
+    "HOME",
+    "ENV",
+    "BASH_ENV",
+    "GCONV_PATH",
+    "GLIBC_TUNABLES",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PERL5LIB",
+    "PERL5OPT",
+    "PERLLIB",
+    "RUBYOPT",
+    "RUBYLIB",
+];
 
 /// The paths a pack may put a tmpfs on: shared memory, which Chromium's
 /// renderers need.
@@ -108,6 +148,10 @@ pub struct PackManifest {
     pub uninstaller: Option<String>,
     /// Skills placed in the workspace of an agent the pack is enabled for:
     /// paths in the pack, each a `SKILL.md` or a directory holding one.
+    /// Whoever copies them, as root, from the pack's [`FILES_DIR`] into a
+    /// workspace refuses a symbolic link anywhere in them (and anything
+    /// but directories and regular files), and never follows one in the
+    /// workspace it writes into.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
     /// What the packs page says the pack is.
@@ -116,10 +160,13 @@ pub struct PackManifest {
     #[serde(default, skip_serializing_if = "PackLimits::is_empty")]
     pub limits: PackLimits,
     /// Bound read-only into every agent's sandbox, at the same path, as
-    /// `[[extra_mounts]]` are.
+    /// `[[extra_mounts]]` are, once canonicalized and checked again (see
+    /// [`MOUNT_ROOTS`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<PackMount>,
-    /// Mounted in every agent's sandbox, as `[[tmpfs_mounts]]` are.
+    /// Mounted in every agent's sandbox, as `[[tmpfs_mounts]]` are. Those
+    /// of all installed packs and of `config.toml` are merged by path, one
+    /// mount for each, of the largest size asked for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tmpfs: Vec<PackTmpfs>,
     /// The operator's settings of the pack, for all agents.
@@ -127,7 +174,16 @@ pub struct PackManifest {
     pub settings: Vec<PackSetting>,
     /// MCP servers put in the policy of an agent the pack is enabled for,
     /// as a policy's `mcp_servers` are written. Each runs a binary the pack
-    /// installs under `/usr/share/lanting/mcp-servers`.
+    /// installs under `/usr/share/lanting/mcp-servers`, with no `secret:`
+    /// value in its `env` and none of the variables of
+    /// [`REFUSED_ENV_PREFIXES`] and [`REFUSED_ENV_KEYS`].
+    ///
+    /// `chats = true` is allowed but grants nothing: the owner's chats
+    /// remain the agent owner's own switch, on the agent's settings page,
+    /// in the agent's own settings and never a role's. Enabling the pack
+    /// adds such a server to the agent's own settings with `chats` off
+    /// unless the owner has turned it on, and never turns it on for them;
+    /// [`Self::wants_chats`] says which servers would like it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
 }
@@ -176,7 +232,10 @@ pub struct PackTmpfs {
 }
 
 /// One setting: a `name=value` line of a file the pack's tools read, in
-/// one of its mounts, which the operator edits on the packs page.
+/// one of its mounts, which the operator edits on the packs page. `file`
+/// is checked as a string only: whoever writes it resolves no symbolic
+/// link on the way (opening each directory and the file with
+/// `O_NOFOLLOW`), and writes a new file beside it and renames it over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackSetting {
@@ -299,13 +358,18 @@ impl PackSetting {
     }
 }
 
-/// `major.minor.patch`, without a leading `v`, leading zeros, a
-/// pre-release or build: what `lanting pack update` compares.
+/// `major.minor.patch` of ASCII digits, without leading zeros, a leading
+/// `v`, spaces, a pre-release or build: what `lanting pack update`
+/// compares.
 fn plain_version(text: &str) -> Option<(u64, u64, u64)> {
-    let plain = text
-        .split('.')
-        .all(|part| part == "0" || !part.starts_with('0'));
-    if plain && !text.starts_with('v') {
+    let parts: Vec<&str> = text.split('.').collect();
+    let plain = parts.len() == 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (*part == "0" || !part.starts_with('0'))
+        });
+    if plain {
         crate::release::parse_version(text)
     } else {
         None
@@ -384,7 +448,7 @@ fn count(what: &str, n: usize) -> crate::Result<()> {
 }
 
 /// What deserialising cannot say: no `seccomp`, and no key an MCP server
-/// does not have.
+/// does not have, which may be one a newer Lanting knows.
 fn check_table(table: &toml::Table) -> crate::Result<()> {
     if table.contains_key("seccomp") {
         return Err(invalid(
@@ -399,14 +463,37 @@ fn check_table(table: &toml::Table) -> crate::Result<()> {
                     .keys()
                     .find(|key| !MCP_SERVER_KEYS.contains(&key.as_str()))
                 {
-                    return Err(invalid(format!(
-                        "mcp_servers.{server}: unknown field `{key}`"
-                    )));
+                    return Err(read_error(
+                        table,
+                        &format!("mcp_servers.{server}: unknown field `{key}`"),
+                    ));
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Why an MCP server's environment variable `key` is refused, if it is.
+fn refused_env(key: &str) -> Option<&'static str> {
+    let upper = key.to_ascii_uppercase();
+    let shaped = key
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && key.len() <= MAX_NAME_BYTES
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !shaped {
+        Some("is not a name of letters, digits and '_'")
+    } else if upper.starts_with("LANTING_") {
+        Some("is Lanting's to set")
+    } else if REFUSED_ENV_PREFIXES.iter().any(|p| upper.starts_with(p))
+        || REFUSED_ENV_KEYS.contains(&upper.as_str())
+    {
+        Some("would make the server load code from where it says")
+    } else {
+        None
+    }
 }
 
 /// A manifest that did not read, and what it says it needs where that is
@@ -458,6 +545,15 @@ impl PackManifest {
             (Some(wanted), Some(version)) => version >= wanted,
             _ => false,
         }
+    }
+
+    /// Whether one of the pack's MCP servers asks for the owner's chats
+    /// (`chats = true`). It grants nothing: such a server is added to an
+    /// agent's own settings with `chats` off unless the agent's owner has
+    /// turned it on there, and is never turned on for them.
+    #[must_use]
+    pub fn wants_chats(&self) -> bool {
+        self.mcp_servers.values().any(|server| server.chats)
     }
 
     /// Whether agents see `path`: below `/usr/share/lanting`, or in one of
@@ -574,6 +670,15 @@ impl PackManifest {
                     tmpfs.size_mb
                 )));
             }
+            if let Some(memory) = self.limits.memory_mb {
+                if tmpfs.size_mb > memory {
+                    return Err(invalid(format!(
+                        "tmpfs: {path} size_mb {} is above limits.memory_mb {memory}, which \
+                         its pages count against",
+                        tmpfs.size_mb
+                    )));
+                }
+            }
             if !seen.insert(path) {
                 return Err(invalid(format!("tmpfs: {path} twice")));
             }
@@ -667,6 +772,19 @@ impl PackManifest {
             if config.timeout_seconds == 0 {
                 return fail("timeout_seconds is 0".into());
             }
+            let mut env: Vec<_> = config.env.iter().collect();
+            env.sort_unstable();
+            for (key, value) in env {
+                if let Some(why) = refused_env(key) {
+                    return fail(format!("env {key:?} {why}"));
+                }
+                if value.starts_with("secret:") {
+                    return fail(format!(
+                        "env {key}: a secret (`secret:...`) is the agent owner's to give, \
+                         in the agent's own settings"
+                    ));
+                }
+            }
             config
                 .validate(server)
                 .map_err(|e| invalid(e.to_string()))?;
@@ -699,6 +817,7 @@ pub enum Signature {
 
 /// The record of an installed pack, `/etc/lanting/packs/<name>.toml`:
 /// written by `lanting pack install` and `update`, read by the gateway.
+/// The pack's files are in [`files_path`] of its name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstalledPack {
@@ -712,6 +831,13 @@ pub struct InstalledPack {
     pub installed_by: String,
     pub source: PackSource,
     pub signature: Signature,
+    /// The manifest's mounts that were not there before the pack was first
+    /// installed: the ones its removal may delete, and then only those no
+    /// other installed pack declares ([`Self::removable_mounts`]). A mount
+    /// that was there already, such as one installed by hand before packs
+    /// had manifests, is left where it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_mounts: Vec<String>,
     pub manifest: PackManifest,
 }
 
@@ -719,6 +845,13 @@ pub struct InstalledPack {
 #[must_use]
 pub fn record_path(name: &str) -> Option<PathBuf> {
     pack_name(name).then(|| PathBuf::from(REGISTRY_DIR).join(format!("{name}.toml")))
+}
+
+/// Where the files of the pack `name` are kept (see [`FILES_DIR`]); `None`
+/// for a name no pack has.
+#[must_use]
+pub fn files_path(name: &str) -> Option<PathBuf> {
+    pack_name(name).then(|| PathBuf::from(FILES_DIR).join(name))
 }
 
 impl InstalledPack {
@@ -747,6 +880,22 @@ impl InstalledPack {
         toml::to_string(self).map_err(|e| invalid(e.to_string()))
     }
 
+    /// The mounts removing this pack may delete: those it owns that none
+    /// of `others`, the other installed packs, declares too.
+    #[must_use]
+    pub fn removable_mounts<'a>(&'a self, others: &[InstalledPack]) -> Vec<&'a str> {
+        self.owned_mounts
+            .iter()
+            .filter(|path| {
+                !others.iter().any(|other| {
+                    other.manifest.name != self.manifest.name
+                        && other.manifest.mounts.iter().any(|m| m.path == **path)
+                })
+            })
+            .map(String::as_str)
+            .collect()
+    }
+
     /// Checks that deserialising cannot express; [`Self::parse`] runs it.
     pub fn validate(&self) -> crate::Result<()> {
         if self.format != RECORD_FORMAT {
@@ -756,6 +905,17 @@ impl InstalledPack {
             )));
         }
         self.manifest.validate()?;
+        let mut seen = BTreeSet::new();
+        for path in &self.owned_mounts {
+            if !self.manifest.mounts.iter().any(|m| m.path == *path) {
+                return Err(invalid(format!(
+                    "owned_mounts: {path:?} is not one of the manifest's mounts"
+                )));
+            }
+            if !seen.insert(path) {
+                return Err(invalid(format!("owned_mounts: {path} twice")));
+            }
+        }
         let hex = |text: &str, len: usize| {
             text.len() == len && text.bytes().all(|b| b.is_ascii_hexdigit())
         };
@@ -903,6 +1063,8 @@ mod tests {
         assert!(chats.chats && chats.enabled);
         assert!(!pack.mcp_servers["semantic-files"].chats);
         assert_eq!(pack.limits.pids_max, Some(128));
+        assert!(pack.wants_chats());
+        assert!(!PackManifest::parse(BROWSER).expect("browser").wants_chats());
     }
 
     #[test]
@@ -952,6 +1114,15 @@ mod tests {
             "01.1.0",
             "0.1.0.1",
             "",
+            " 0.1.0",
+            "0.1.0 ",
+            "0.1.0\n",
+            "+0.1.0",
+            "0.+1.0",
+            "0.-1.0",
+            "0..1",
+            "0.1.00",
+            "0.1.٣",
         ] {
             let mut pack = minimal();
             pack.version = bad.into();
@@ -1053,6 +1224,15 @@ mod tests {
         assert!(!e.contains("or later") && e.contains("flavour"), "{e}");
         let newer = PackManifest::parse(&text).expect("reads");
         assert!(!newer.runs_on(LANTING_VERSION));
+        let e = PackManifest::parse(&format!(
+            "{text}[mcp_servers.tool]\nbinary = \"tool\"\nsandbox = \"strict\"\n"
+        ))
+        .expect_err("unknown server key")
+        .to_string();
+        assert!(
+            e.contains("Lanting 999.0.0 or later") && e.contains("`sandbox`"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -1175,6 +1355,14 @@ mod tests {
         refused(
             "[[tmpfs]]\npath = \"/dev/shm\"\nsize_mb = 64\n[[tmpfs]]\npath = \"/dev/shm\"\nsize_mb = 64\n",
             "twice",
+        );
+        let pack =
+            with("[limits]\nmemory_mb = 512\n[[tmpfs]]\npath = \"/dev/shm\"\nsize_mb = 512\n")
+                .expect("tmpfs as large as the memory");
+        assert_eq!(pack.tmpfs[0].size_mb, 512);
+        refused(
+            "[limits]\nmemory_mb = 512\n[[tmpfs]]\npath = \"/dev/shm\"\nsize_mb = 513\n",
+            "above limits.memory_mb",
         );
     }
 
@@ -1305,7 +1493,7 @@ mod tests {
         let pack = with(&format!(
             "{MOUNT}{}",
             server(
-                "args = [\"serve\"]\nenv = { TOKEN = \"secret:tool\" }\n\
+                "args = [\"serve\"]\nenv = { TOOL_MODE = \"fast\", threads = \"2\" }\n\
                  extra_paths_ro = [\"/usr/share/lanting/tool\", \"/opt/lanting/tool/data\"]\n\
                  timeout_seconds = 120"
             )
@@ -1334,10 +1522,44 @@ mod tests {
         );
         refused(&server("enabled = false"), "enabled = false");
         refused(&server("timeout_seconds = 0"), "timeout_seconds");
-        refused(
-            &server("env = { TOKEN = \"secret:cred:github\" }"),
-            "gateway credential",
-        );
+        for value in ["secret:tool", "secret:cred:github", "secret:"] {
+            refused(
+                &server(&format!("env = {{ TOKEN = {value:?} }}")),
+                "the agent owner's to give",
+            );
+        }
+        for key in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "ld_audit",
+            "DYLD_INSERT_LIBRARIES",
+            "PATH",
+            "HOME",
+            "ENV",
+            "BASH_ENV",
+            "GLIBC_TUNABLES",
+            "PYTHONPATH",
+            "PythonStartup",
+            "NODE_OPTIONS",
+            "PERL5LIB",
+            "RUBYOPT",
+        ] {
+            refused(
+                &server(&format!("env = {{ {key} = \"/workspace/x\" }}")),
+                "load code",
+            );
+        }
+        for key in ["LANTING_WORKSPACE", "LANTING_CHATS_FD", "lanting_x"] {
+            refused(
+                &server(&format!("env = {{ {key} = \"x\" }}")),
+                "Lanting's to set",
+            );
+        }
+        for key in ["\"\"", "\"A-B\"", "\"1A\"", "\"A B\"", "\"A=B\""] {
+            refused(&server(&format!("env = {{ {key} = \"x\" }}")), "not a name");
+        }
+        let pack = with(&server("chats = true")).expect("chats");
+        assert!(pack.wants_chats());
         refused(
             &server("headers = { X = \"y\" }"),
             "transport, headers and auth",
@@ -1399,6 +1621,7 @@ mod tests {
             signature: Signature::Verified {
                 key_id: "0123456789ABCDEF".into(),
             },
+            owned_mounts: vec!["/opt/lanting/playwright-cli".into()],
             manifest: PackManifest::parse(BROWSER).expect("browser"),
         }
     }
@@ -1477,6 +1700,40 @@ mod tests {
             "key_id",
         );
         refuse(|r| r.manifest.name = "Bad".into(), "name");
+        refuse(
+            |r| r.owned_mounts = vec!["/opt/lanting/ffmpeg".into()],
+            "not one of the manifest's mounts",
+        );
+        refuse(
+            |r| r.owned_mounts = vec!["/opt/lanting/node".into(), "/opt/lanting/node".into()],
+            "twice",
+        );
+    }
+
+    #[test]
+    fn removing_a_pack_deletes_only_mounts_it_alone_owns() {
+        let mut browser = record();
+        browser.owned_mounts = vec![
+            "/opt/lanting/node".into(),
+            "/opt/lanting/playwright-cli".into(),
+        ];
+        assert_eq!(
+            browser.removable_mounts(&[]),
+            ["/opt/lanting/node", "/opt/lanting/playwright-cli"]
+        );
+        let mut other = record();
+        other.manifest = with("[[mounts]]\npath = \"/opt/lanting/node\"\n").expect("other");
+        other.owned_mounts = Vec::new();
+        assert_eq!(
+            browser.removable_mounts(&[browser.clone(), other]),
+            ["/opt/lanting/playwright-cli"]
+        );
+        let mut by_hand = record();
+        by_hand.owned_mounts = Vec::new();
+        assert!(by_hand.removable_mounts(&[]).is_empty());
+        let written = by_hand.text().expect("text");
+        assert!(!written.contains("owned_mounts"));
+        assert!(InstalledPack::parse(&written).is_ok());
     }
 
     #[test]
@@ -1508,5 +1765,11 @@ mod tests {
         );
         assert_eq!(record_path("../etc/passwd"), None);
         assert_eq!(record_path(""), None);
+        assert_eq!(
+            files_path("browser"),
+            Some(PathBuf::from("/var/lib/lanting/packs/browser"))
+        );
+        assert_eq!(files_path(".."), None);
+        assert_eq!(files_path("a/b"), None);
     }
 }

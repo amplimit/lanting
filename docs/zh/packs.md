@@ -29,9 +29,9 @@ Shell 命令会得到 `LANTING_CHAT`，即它们所服务的聊天的 id，在�
 | `skills` | 能力包中的路径，每个是一个 `SKILL.md` 或包含它的目录，放入启用了该能力包的 Agent 的工作区 |
 | `[limits]` | `memory_mb`、`pids_max`：启用了该能力包的 Agent 至少需要的限额 |
 | `[[mounts]]` | `/opt/lanting` 或 `/usr/share/lanting` 下的 `path`，只读，与 `[[extra_mounts]]` 一样对每个 Agent 可见 |
-| `[[tmpfs]]` | `path = "/dev/shm"`，`size_mb` 最多 2048 |
+| `[[tmpfs]]` | `path = "/dev/shm"`，`size_mb` 最多 2048，且不超过 `limits.memory_mb`（它的页面计入内存） |
 | `[[settings]]` | `name`、`file`（在能力包的某个挂载中，每行 `name=value`）、`type`（`int`、`bool` 或 `string`）、`default`、`int` 的 `min` 和 `max`、`description` |
-| `[mcp_servers.<name>]` | 与策略的 `mcp_servers` 相同：能力包安装在 `/usr/share/lanting/mcp-servers` 中的 `binary`，不能是远程 `url`，也不能有 `extra_paths_rw` |
+| `[mcp_servers.<name>]` | 与策略的 `mcp_servers` 写法相同，但限制更多：只能是能力包安装在 `/usr/share/lanting/mcp-servers` 中的 `binary`，不能是远程 `url`；`extra_paths_ro` 只能在 `/usr/share/lanting` 之下或能力包的挂载中，不能有 `extra_paths_rw`；不能写 `enabled = false`；`env` 中不能有 `secret:` 值（密钥由 Agent 所有者提供），也不能设置 `LD_*`、`DYLD_*`、`LANTING_*`、`PATH`、`HOME`、`ENV`、`BASH_ENV`、`GCONV_PATH`、`GLIBC_TUNABLES`、`PYTHONPATH`、`PYTHONHOME`、`PYTHONSTARTUP`、`PYTHONUSERBASE`、`NODE_OPTIONS`、`NODE_PATH`、`PERL5LIB`、`PERL5OPT`、`PERLLIB`、`RUBYOPT`、`RUBYLIB`（不区分大小写）。`chats = true` 本身不授予任何权限：启用能力包时，该服务器以关闭所有者聊天的状态加入，只有 Agent 的所有者能在 Agent 自己的设置中打开（角色中不行） |
 
 例如浏览器能力包的清单：
 
@@ -68,4 +68,4 @@ max = 100
 description = { en = "Browsers one agent may run at once; 0: no limit." }
 ```
 
-`lanting pack install` 为它安装的每个能力包在 `/etc/lanting/packs/<name>.toml` 中保留一条记录：清单、能力包的来源、它的 SHA-256、签名是否经过验证，以及安装的时间和安装者。
+`lanting pack install` 把它安装的每个能力包解压后保存在 `/var/lib/lanting/packs/<name>/`（技能从这里复制，`lanting pack remove` 从这里运行卸载脚本），并在 `/etc/lanting/packs/<name>.toml` 中保留一条记录：清单、能力包的来源、它的 SHA-256、签名是否经过验证、安装的时间和安装者，以及它的哪些挂载目录是它创建的：移除时只会删除这些目录，而且只在没有其他已安装的能力包也声明它们时才删除。
