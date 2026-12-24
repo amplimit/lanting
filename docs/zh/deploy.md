@@ -61,6 +61,7 @@ allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000", "https://la
 ```
 # Caddy
 lanting.example.com {
+    # Caddy 自己把 X-Forwarded-For 设为客户端的地址。
     reverse_proxy 127.0.0.1:3000 {
         header_up -X-Forwarded-Prefix
     }
@@ -90,6 +91,10 @@ server {
         proxy_set_header X-Forwarded-Prefix /schen;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
+        # 客户端的地址，供审计日志使用。不设置时，nginx 会原样转发客户端
+        # 自己在这两个头里写的内容，而网关信任本机。
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_read_timeout 1h;
     }
     # 如果用 webhook：转到网关的 listen 地址。
