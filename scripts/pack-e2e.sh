@@ -69,16 +69,18 @@ nothing_installed() {
 }
 
 # `demo_at <version> <setup edit>`: the demo pack at <version>, as an
-# archive in $work; <setup edit> is a sed script run on its setup.sh.
+# archive in $work/made (apart from the signed archive in $work, which an
+# archive of the same version would otherwise replace); <setup edit> is a
+# sed script run on its setup.sh.
 demo_at() {
     local dir="$work/build/lanting-pack-demo-$1"
     rm -rf "$dir"
-    mkdir -p "$dir"
+    mkdir -p "$dir" "$work/made"
     cp "$FIXTURE/demo/"* "$dir/"
     sed -i "s/^version = \"0.1.0\"$/version = \"$1\"/" "$dir/pack.toml"
     sed -i "$2" "$dir/setup.sh"
-    tar -C "$work/build" -czf "$work/lanting-pack-demo-$1.tar.gz" "lanting-pack-demo-$1"
-    printf '%s' "$work/lanting-pack-demo-$1.tar.gz"
+    tar -C "$work/build" -czf "$work/made/lanting-pack-demo-$1.tar.gz" "lanting-pack-demo-$1"
+    printf '%s' "$work/made/lanting-pack-demo-$1.tar.gz"
 }
 
 [ $# -eq 1 ] || die "usage: $0 <lanting>"
