@@ -1338,7 +1338,7 @@ mod tests {
                 .account("lark", "sales")
                 .is_none()
         );
-        resume(
+        let _ = resume(
             State(f.state.clone()),
             f.operator.clone(),
             path("lark", "sales"),
@@ -1570,7 +1570,7 @@ mod tests {
         );
 
         // config.toml read again keeps the chat apps of the database.
-        create(State(state.clone()), f.operator.clone(), Json(lark(None)))
+        let _ = create(State(state.clone()), f.operator.clone(), Json(lark(None)))
             .await
             .expect("create");
         let _ = state.channel_router.swap(ChannelTables::default());
@@ -1582,7 +1582,7 @@ mod tests {
     #[tokio::test]
     async fn the_agent_s_page_sets_a_chat_app_s_policies_in_the_database() {
         let f = fixture().await;
-        create(
+        let _ = create(
             State(f.state.clone()),
             f.operator.clone(),
             Json(lark(Some(f.agent))),
@@ -1717,7 +1717,7 @@ mod tests {
         }
         assert!(repo::list(&f.state.db).await.expect("list").is_empty());
         // A secret field the kind does not have.
-        create(State(f.state.clone()), f.operator.clone(), Json(lark(None)))
+        let _ = create(State(f.state.clone()), f.operator.clone(), Json(lark(None)))
             .await
             .expect("create");
         assert!(matches!(

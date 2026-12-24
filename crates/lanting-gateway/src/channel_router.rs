@@ -932,6 +932,7 @@ impl ChannelTables {
     }
 
     /// The `adapter_token_ref` of `key`'s account, when it is configured.
+    #[cfg(test)]
     #[must_use]
     pub fn token_ref(&self, key: &AccountKey) -> Option<&str> {
         self.token(key).map(|t| t.reference)
@@ -2276,7 +2277,7 @@ mod tests {
         );
 
         assert!(router.swap_dashboard(vec![app("app", 2, false)]).is_some());
-        assert_eq!(router.close_ended().await, [key.clone()]);
+        assert_eq!(router.close_ended().await, std::slice::from_ref(&key));
         assert!(router.holds(&key, &tx).await.is_none());
         assert!(
             router.kept(&key).await.is_empty(),
