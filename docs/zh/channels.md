@@ -39,13 +39,13 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 - **以 config.toml 为准。** config.toml 中有的账号归 config.toml 管。网关在同一渠道、同一 id 下保存的聊天应用会以 `shadowed: true` 列出，只要 config.toml 中还有这个账号，它就不会运行。对于 config.toml 的账号，通过这个 API 只能修改 `dm_policy` 和 `group_policy`，并像 Agent 页面那样写入 config.toml（见[谁能触达机器人](#who-can-reach-a-bot)）；其余设置请在 config.toml 中修改。若 `[[bindings]]` 中有某个聊天应用账号的条目，则以它为准，而不是聊天应用指定的 Agent。
 - **聊天应用包含什么。** 一个 `telegram`、`lark`（Lark 或飞书，仅支持长连接）或 `discord` 账号；一个由 1 到 64 个小写字母、数字、`-` 和 `_` 组成的 id；它绑定的 Agent；与 config.toml 账号相同的策略（`dm_policy`、`allow_from`、`group_policy`、`allow_groups`、`admins`、`bot_username`）；以及平台的非机密设置（Lark：`app_id`，以及 `domain`，取 `lark` 或 `feishu`）。Agent 页面设置其策略的方式与 config.toml 的账号相同，只是写入数据库。
 - **适配器令牌。** 由网关生成，保存为凭据 `channel:<kind>` / `<id>`（用 `LANTING_AGE_KEY` 加密；没有它就无法创建聊天应用），因此适配器的接入方式与 config.toml 的账号相同。令牌只在创建它的那次响应中显示一次。按需重新生成的令牌会结束旧令牌接入的会话，旧令牌随即被拒绝。它不会出现在凭据列表中（`GET /credentials`、`lanting credential list`），也不能在那里停用、删除或重新创建：只能由运维者在聊天应用的页面上操作。如果 config.toml 有同一 id 的账号，或者它的某个账号用这个凭据接入，这个令牌就归 config.toml：它会出现在凭据列表中，像其他凭据一样在那里修改。
-- **平台机密**（Telegram 和 Discord 的 `bot_token`、Lark 的 `app_secret`）逐个设置，加密保存为 `channel-app:<kind>` / `<id>.<field>`。任何响应都不会返回它们，只会说明每一项是 `set` 还是 `missing`；它们不会出现在凭据列表中（`GET /credentials`、`lanting credential list`），也不能在那里创建或修改，并且永远不能用来接入适配器。在适配器能从网关获取设置之前（#519 的后续步骤），请用适配器自己的配置文件和显示的适配器令牌运行它。
+- **平台机密**（Telegram 和 Discord 的 `bot_token`、Lark 的 `app_secret`）逐个设置，加密保存为 `channel-app:<kind>` / `<id>.<field>`。任何响应都不会返回它们，只会说明每一项是 `set` 还是 `missing`；它们不会出现在凭据列表中（`GET /credentials`、`lanting credential list`），也不能在那里创建或修改，并且永远不能用来接入适配器。网关会把它们连同设置一起发给以托管模式运行的该聊天应用的适配器，且只经由回环或 TLS 连接发送（见[托管模式的适配器](#managed-adapters)）。在适配器能从网关获取设置之前（#519 的后续步骤），请用适配器自己的配置文件和显示的适配器令牌运行它。
 - **当前版本不认识的策略**（由更新的版本写入）会让聊天应用无法运行；它会以 `unknown_policy: true` 和 `read_only: true` 列出，只能删除。
 - **暂停**后，聊天应用不再运行：其适配器的会话被关闭并被拒绝接入，它的消息也不会被路由，直到恢复为止。删除后，它的适配器令牌和机密也一并删除，它放行的人（通过邀请或作为群）以及在它上面记下的信息（被拒绝的发送者、他们以前的 id、它所在群的帖子）也一并删除：之后以同一 id 重新创建的聊天应用，即使换了机器人或 Agent，也不会继承其中任何一项；如果创建时发现有遗留的这些数据，会先清除。config.toml 的某个账号正在使用的令牌会保留，config.toml 中同一 id 的账号放行的人也会保留。
 
 | 请求 | 作用 |
 |------|------|
-| `GET /settings/chat-apps` | 聊天应用可选的类型及其设置和机密；config.toml 的账号（`source: "config"`、`read_only: true`）和聊天应用（`source: "dashboard"`），每一项都带有是否有适配器已连接（`connected`）、各机密是 `set` 还是 `missing`、`revision`、`paused`、`last_error` |
+| `GET /settings/chat-apps` | 聊天应用可选的类型及其设置和机密；config.toml 的账号（`source: "config"`、`read_only: true`）和聊天应用（`source: "dashboard"`），每一项都带有是否有适配器已连接（`connected`）、各机密是 `set` 还是 `missing`、`revision`、`paused`、`last_error` 和 `last_error_at`；对已连接的适配器，还有它是否以托管模式运行（`managed`）、它最近报告的平台状态（`adapter_state`），以及不给它发送机密的原因（`secrets_withheld`） |
 | `POST /settings/chat-apps` | 创建聊天应用：`channel`、`account_id`，以及按需提供的 `agent_id`、策略和 `settings`；返回 `{"chat_app", "adapter_token"}`（201）；若 config.toml 已有该账号或该聊天应用已存在，返回 409 |
 | `GET /settings/chat-apps/{channel}/{id}` | 单个：config.toml 有该账号时返回它，否则返回聊天应用 |
 | `PATCH /settings/chat-apps/{channel}/{id}` | 修改给出的字段；`settings` 会整体替换，`null` 清空 `agent_id` 或 `bot_username`；若给出 `revision`，基于旧版本读取所做的修改会被拒绝（409） |
@@ -55,6 +55,47 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 | `DELETE /settings/chat-apps/{channel}/{id}` | 删除（204） |
 
 每项修改都会记入审计：`chat_app.created`、`chat_app.updated`（附带修改了的字段名）、`chat_app.paused`、`chat_app.resumed`、`chat_app.secret.set`（附带字段）、`chat_app.token.regenerated` 和 `chat_app.deleted`；config.toml 的策略记为 `channel_account.policy.changed`。审计记录中从不包含机密。开启 `trust_header` 时，没有人是运维者：数据库中已有的聊天应用照常运行，但在关闭 `trust_header` 之前，没有人能在仪表盘上管理它们。
+
+<a id="managed-adapters"></a>
+### 托管模式的适配器
+
+以托管模式运行的适配器没有自己的配置文件：网关通过渠道 WebSocket 把聊天应用的设置和机密发给它，它则告诉网关自己在平台一侧的状态。本节面向适配器作者；不要求托管模式的适配器照旧工作，不会收到任何新内容。托管模式只适用于网关保存的聊天应用：config.toml 的账号仍由其适配器自己的配置文件管理，为这类账号要求托管模式的升级请求会被拒绝（409）。
+
+**升级请求。** `GET /api/v1/channel?channel=<kind>&account=<id>&managed=true`，带 `X-Adapter-Token`，与其他适配器的接入方式相同（也可以同时给出 `since` 和 `writing=true`）。
+
+**网关依次发送：**
+
+1. `commands`，与发给所有适配器的相同。
+2. 紧接着发送 `settings`：
+
+   ```json
+   {"kind": "settings", "account_id": "sales", "revision": 7,
+    "settings": {"app_id": "cli_a1", "domain": "feishu"},
+    "secrets": {"app_secret": "..."}}
+   ```
+
+   `settings` 是平台的非机密字段，`secrets` 是其中已设置的机密（Telegram 和 Discord：`bot_token`；Lark：`app_secret`），按字段名给出。`revision` 是读取这些设置时聊天应用的版本号：之后发送的每一个 `settings` 版本号都更大，但不一定逐一递增。不发送机密时，省略 `secrets`，并用 `withheld` 说明原因（见下文）。
+3. 发给所有适配器的内容：`since` 之后的重放、回复，以及要求时的 `writing`。
+
+每当聊天应用的设置或某个机密发生变化，网关都会在同一会话中再次发送 `settings`；修改谁能使用机器人则不会触发。适配器随后用收到的内容重新启动其平台一侧，WebSocket 保持不断：修改机密不会结束会话，因为适配器令牌没有变（重新生成适配器令牌才会结束会话）。适配器以最近收到的 `settings` 运行；若某个 `settings` 的 `revision` 不大于它当前运行的版本号，可以忽略。`settings` 既不编号也不重放：每个会话在打开时都会收到当时的设置。机密被扣下的会话，在只有机密变化时不会再收到 `settings`，因为发给它的内容没有变。
+
+**适配器发送：** 每当其平台一侧的状态变化时，发送 `status`：
+
+```json
+{"kind": "status", "account_id": "sales", "state": "auth_failed",
+ "error": "Lark refused the app's id or secret", "revision": 7}
+```
+
+`state` 取 `connecting`、`connected`、`auth_failed`（平台拒绝了收到的设置或机密）或 `failed`（其他使它连不上平台的原因：缺少某项设置或机密、平台无法访问）；对后两者，`error` 以运维者能读懂的方式说明出了什么问题。`error` 里绝不能出现机密，也不能出现适配器用机密换来的令牌（Lark 的 tenant access token、bearer token）：网关会去掉它认得出的部分，但不可能认得平台发出的每一种令牌。`revision` 是适配器当前运行的 `settings` 的版本号：如果某个 `status` 的 `revision` 小于网关最近一次发给该会话的 `settings` 的版本号，它说的是适配器已经不再使用的设置，会被丢弃，这样还在应用旧设置的适配器就不会覆盖新设置下显示的状态；每个 `status` 都应带上它。`auth_failed` 和 `failed` 会保存为聊天应用的 `last_error`（`<state>: <error>`，合并为一行，最多 500 个字符），并记下 `last_error_at`；`connected` 会清除它们；`connecting` 两者都不改变。网关只读取 `error` 的前 4 KiB，并把以下内容替换为 `[secret]`：聊天应用的机密、适配器令牌，以及之前发给该会话的每一个机密，无论是原样、百分号编码还是 base64 形式（单独编码，或与其他内容一起编码，如 `id:secret`）；看起来像 bearer token、Basic 凭据、Telegram 机器人令牌或 Lark tenant access token 的内容；以及出现在错误末尾、至少 8 个字符的机密开头（错误被截断时就会这样）。与上一个 `status` 内容相同的 `status` 在读取任何数据之前就被丢弃；`last_error` 每秒最多写入一次：更早到来的会在这一秒过去后写入，只写其中最后一个，即使适配器在此之前已经断开或重新连接。已连接适配器的最近状态显示为 `adapter_state`。不以托管模式运行的适配器发来的 `status` 同样会被接收；旧版网关会把它当作不认识的帧丢弃。
+
+**机密只经由回环或 TLS 发送。** 网关本身提供的是明文 HTTP，因此只有在适配器与网关之间没有人能读到时，才会发送机密：
+
+- 连接来自本机回环地址（`127.0.0.0/8`、`::1`），且没有经过代理转发（不带 `Forwarded`、`X-Forwarded-For`、`X-Forwarded-Host`、`X-Forwarded-Proto`、`X-Real-IP` 中的任何一个）；或者
+- 由网关信任的代理转发，且其 `X-Forwarded-Proto` 对每一跳都是 `https`（或 `wss`）。受信任的代理与可以声明客户端身份的代理相同：开启 `trust_header` 时为 `trust_header.allowed_proxies`，否则为本机回环地址。请把适配器放在网关所在主机上一个终结 TLS 的代理之后，或者把它运行在网关所在主机上。代理必须自己设置 `X-Forwarded-Proto`，覆盖请求带来的值，绝不能原样转发：nginx 写 `proxy_set_header X-Forwarded-Proto $scheme;`（[部署](deploy.md)和[账号](accounts.md#accounts)里的示例都这样做了）；Caddy 的 `reverse_proxy` 会自己设置它。没有这一行的 nginx 会原样转发客户端（或它前面的 CDN）写的值：如果 CDN 用明文 HTTP 连接源站却写上 `https`，机密就会以明文发送。
+
+否则，`settings` 不带机密发送，并用 `withheld` 说明原因；网关会记录日志，把原因保存为聊天应用的 `last_error`（`secrets withheld: ...`），并在该适配器保持连接期间显示为 `secrets_withheld`。没有设置 `LANTING_AGE_KEY` 的网关同样不发送机密。机密不会写入网关日志或审计日志，API 也不会返回它们。
+
+**本机上的转发程序会让网络连接看起来像回环连接。** 从回环地址到达网关、且不带转发请求头的连接，会被当作在本机发起。主机上任何把网络上的 TCP 连接转到网关端口、又不加上这些请求头的程序（nginx 的 `stream` 块、`socat`、LXD 的 proxy 设备、开启 `GatewayPorts` 的 `ssh -R`），都会让来自任何地方的明文连接看起来像来自回环地址，机密就会经由它以明文发送。不要对网关的端口运行这样的转发程序；从别处访问网关，只能经过一个终结 TLS、并按上面的方式设置请求头的 HTTP 代理。
 
 <a id="chat-commands"></a>
 ## 聊天命令

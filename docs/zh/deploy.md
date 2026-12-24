@@ -61,7 +61,7 @@ allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000", "https://la
 ```
 # Caddy
 lanting.example.com {
-    # Caddy 自己把 X-Forwarded-For 设为客户端的地址。
+    # Caddy 自己把 X-Forwarded-For 设为客户端的地址，也自己设置 X-Forwarded-Proto。
     reverse_proxy 127.0.0.1:3000 {
         header_up -X-Forwarded-Prefix
     }
@@ -95,11 +95,15 @@ server {
         # 自己在这两个头里写的内容，而网关信任本机。
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Real-IP $remote_addr;
+        # 客户端是否经由 TLS 连接，供聊天应用的适配器判断：在这里设置，
+        # 覆盖客户端或 CDN 发来的值，不要原样转发。
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 1h;
     }
     # 如果用 webhook：转到网关的 listen 地址。
     location /schen/hooks/ {
         proxy_pass http://127.0.0.1:8080/hooks/;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Prefix "";
     }

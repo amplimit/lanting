@@ -38,13 +38,13 @@ Besides the accounts in config.toml, the gateway keeps chat apps that the operat
 - **config.toml wins.** An account config.toml has is config.toml's. A chat app the gateway keeps under the same channel and id is listed with `shadowed: true` and does not run while config.toml has the account. Of config.toml's account, only `dm_policy` and `group_policy` change through this API, written to config.toml as the agent's page writes them (see [Who can reach a bot](#who-can-reach-a-bot)); the rest is changed in config.toml. A `[[bindings]]` entry for a chat app's account wins over the agent the chat app names.
 - **What a chat app is.** A `telegram`, `lark` (Lark or Feishu, over the long connection only) or `discord` account; an id of 1 to 64 lowercase letters, digits, `-` and `_`; the agent it is bound to; the policies a config.toml account has (`dm_policy`, `allow_from`, `group_policy`, `allow_groups`, `admins`, `bot_username`); and the platform's settings that are not secret (Lark: `app_id`, and `domain`, `lark` or `feishu`). The agent's page sets its policies as it does for config.toml's accounts, in the database.
 - **Its adapter token.** The gateway makes it and keeps it as the credential `channel:<kind>` / `<id>` (encrypted with `LANTING_AGE_KEY`, without which no chat app is made), so the adapter connects as config.toml's do. It is shown once, in the answer that made it. A new one, made on request, ends the session the old one let in, and the old one is refused. It is not listed with the credentials (`GET /credentials`, `lanting credential list`), and cannot be disabled, removed or made anew there: only on the chat app's page, by the operator. While config.toml has an account of the same id, or one of its accounts connects with that credential, it is config.toml's token: it is listed with the credentials and changed there, as any other.
-- **The platform's secrets** (Telegram's and Discord's `bot_token`, Lark's `app_secret`) are set one at a time and kept encrypted as `channel-app:<kind>` / `<id>.<field>`. No answer gives one back, only whether each is `set` or `missing`; they are not listed with the credentials (`GET /credentials`, `lanting credential list`), cannot be made or changed there, and never let an adapter in. Until the adapters take their settings from the gateway (later steps of #519), run the adapter with its own config file and the adapter token shown.
+- **The platform's secrets** (Telegram's and Discord's `bot_token`, Lark's `app_secret`) are set one at a time and kept encrypted as `channel-app:<kind>` / `<id>.<field>`. No answer gives one back, only whether each is `set` or `missing`; they are not listed with the credentials (`GET /credentials`, `lanting credential list`), cannot be made or changed there, and never let an adapter in. The gateway sends them, with the settings, to the chat app's adapter in managed mode, only over loopback or TLS (see [Managed adapters](#managed-adapters)). Until the adapters take their settings from the gateway (later steps of #519), run the adapter with its own config file and the adapter token shown.
 - **A policy this version does not know**, written by a later one, keeps a chat app from running; it is listed with `unknown_policy: true` and `read_only: true`, and can only be removed.
 - **Paused**, a chat app is not run: its adapter's session is closed and it is refused, and its messages are not routed, until it is resumed. Removed, its adapter token and secrets go too, and so does who it let in (by invite or as a group) and what was noted on it (senders turned away, their earlier ids, the threads of its groups): a chat app made again under that id, for another bot or agent, starts with none of it, and one made where something was left behind clears it first. A token one of config.toml's accounts uses stays, and so does who config.toml's account of that id let in.
 
 | Request | Does |
 |---------|------|
-| `GET /settings/chat-apps` | the kinds a chat app can be, with their settings and secrets; config.toml's accounts (`source: "config"`, `read_only: true`) and the chat apps (`source: "dashboard"`), each with whether an adapter is connected (`connected`), its secrets `set` or `missing`, `revision`, `paused`, `last_error` |
+| `GET /settings/chat-apps` | the kinds a chat app can be, with their settings and secrets; config.toml's accounts (`source: "config"`, `read_only: true`) and the chat apps (`source: "dashboard"`), each with whether an adapter is connected (`connected`), its secrets `set` or `missing`, `revision`, `paused`, `last_error` and `last_error_at`; of the adapter connected, whether it is `managed`, what it last said of its platform (`adapter_state`), and why it is not sent the secrets (`secrets_withheld`) |
 | `POST /settings/chat-apps` | make a chat app: `channel`, `account_id`, and `agent_id`, the policies and `settings` as wanted; answers `{"chat_app", "adapter_token"}` (201); 409 when config.toml has the account or the chat app is there already |
 | `GET /settings/chat-apps/{channel}/{id}` | one: config.toml's account when it has it, else the chat app |
 | `PATCH /settings/chat-apps/{channel}/{id}` | change what is given; `settings` replaces them all, `null` clears `agent_id` or `bot_username`, and `revision`, given, refuses a change made from an older read (409) |
@@ -54,6 +54,47 @@ Besides the accounts in config.toml, the gateway keeps chat apps that the operat
 | `DELETE /settings/chat-apps/{channel}/{id}` | remove it (204) |
 
 Each change is audited: `chat_app.created`, `chat_app.updated` (with the names of the fields changed), `chat_app.paused`, `chat_app.resumed`, `chat_app.secret.set` (with the field), `chat_app.token.regenerated` and `chat_app.deleted`; config.toml's policies as `channel_account.policy.changed`. No secret is ever in one. With `trust_header` on, nobody is the operator: the chat apps already in the database keep running as they are, but nobody can manage them from the dashboard until `trust_header` is off.
+
+<a id="managed-adapters"></a>
+### Managed adapters
+
+An adapter in managed mode keeps no config file of its own: the gateway sends it the chat app's settings and secrets over the channel WebSocket, and it tells the gateway how its side of the platform is doing. This is for adapter authors; an adapter that does not ask for it works as before and is sent nothing new. Managed mode is only for chat apps the gateway keeps: config.toml's accounts keep their adapters' own config files, and an upgrade asking for managed mode for one is refused with 409.
+
+**The upgrade.** `GET /api/v1/channel?channel=<kind>&account=<id>&managed=true`, with `X-Adapter-Token`, as any adapter connects (`since` and `writing=true` may be given too).
+
+**What the gateway sends, in order:**
+
+1. `commands`, as to every adapter.
+2. `settings`, at once:
+
+   ```json
+   {"kind": "settings", "account_id": "sales", "revision": 7,
+    "settings": {"app_id": "cli_a1", "domain": "feishu"},
+    "secrets": {"app_secret": "..."}}
+   ```
+
+   `settings` holds the platform's fields that are not secret, `secrets` those of its secrets that are set (Telegram and Discord: `bot_token`; Lark: `app_secret`), by field. `revision` is the chat app's revision they were read at: each `settings` sent after has a greater one, though not by one. When the secrets are not sent, `secrets` is left out and `withheld` says why (see below).
+3. What any adapter is sent: the replay after `since`, replies, `writing` when asked for.
+
+`settings` is sent again whenever the chat app's settings or one of its secrets change, in the same session, and not for a change of who may use the bot. The adapter then starts its side of the platform again with what it was sent, and keeps its WebSocket: a secret changed does not end the session, as the adapter token is the same (a new adapter token does end it). An adapter runs with the last `settings` it was sent, and may skip one whose `revision` is not greater than the one it runs with. `settings` is neither numbered nor replayed: each session is sent the settings as it opens. A session whose secrets are withheld is not sent `settings` again when only a secret changes, as what it is sent stays the same.
+
+**What the adapter sends:** `status`, whenever its side of the platform changes:
+
+```json
+{"kind": "status", "account_id": "sales", "state": "auth_failed",
+ "error": "Lark refused the app's id or secret", "revision": 7}
+```
+
+`state` is `connecting`, `connected`, `auth_failed` (the platform refused what it was sent) or `failed` (anything else that keeps it from the platform: a setting or secret missing, the platform not reachable); `error`, for the last two, says what went wrong as the operator should read it. `error` must never hold a secret, nor a token the adapter got with one (a Lark tenant access token, a bearer token): the gateway removes what it can recognize, but cannot know every token a platform hands out. `revision` is that of the `settings` the adapter runs with: a `status` whose `revision` is lower than that of the last `settings` the gateway sent the session is about settings it no longer has, and is dropped, so an adapter still applying older settings cannot overwrite what is shown for the newer ones; send it on every `status`. `auth_failed` and `failed` are kept as the chat app's `last_error` (`<state>: <error>`, on one line, at most 500 characters), with `last_error_at`; `connected` clears them; `connecting` changes neither. Of `error`, the gateway reads the first 4 KiB, and replaces with `[secret]` any of the chat app's secrets, its adapter token and every secret sent to the session before, as they are, percent-encoded or in base64, alone or within more (as in `id:secret`); what looks like a bearer token, Basic credentials, a Telegram bot token or a Lark tenant access token; and the start of a secret, of 8 characters or more, that the error ends with, as an error cut short does. A `status` that says what the last one said is dropped before anything is read, and `last_error` is written at most once a second: one that comes sooner is written when the second has passed, the last of them only, though the adapter disconnected or connected again by then. The adapter connected's last state is shown as `adapter_state`. A `status` is taken from an adapter that does not run in managed mode too; an older gateway drops one as a frame it does not know.
+
+**Secrets only over loopback or TLS.** The gateway serves plain HTTP, so it sends the secrets only when no one between the adapter and it could read them:
+
+- the connection comes from this host's loopback (`127.0.0.0/8`, `::1`) and no proxy passed it on (none of `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`); or
+- a proxy the gateway trusts passed it on, and its `X-Forwarded-Proto` says `https` (or `wss`) for every hop. The proxies trusted are those that may name the client: `trust_header.allowed_proxies` with `trust_header` on, this host's loopback otherwise. Put the adapter behind a proxy that terminates TLS on the gateway's host, or run it on the gateway's host. The proxy must set `X-Forwarded-Proto` itself, overwriting any the request came with, never pass it on: nginx with `proxy_set_header X-Forwarded-Proto $scheme;` (as the examples in [Deploy](deploy.md) and [Accounts](accounts.md#accounts) do); Caddy's `reverse_proxy` sets it itself. An nginx without that line passes on whatever the client, or a CDN before it, wrote: a CDN that reaches the origin over plain HTTP but writes `https` would have the secrets sent in the clear.
+
+Otherwise `settings` is sent without the secrets and with `withheld`, why; the gateway logs it, keeps it as the chat app's `last_error` (`secrets withheld: ...`), and shows it as `secrets_withheld` while that adapter is connected. A gateway without `LANTING_AGE_KEY` withholds them too. No secret is written to the gateway's log or the audit log, or given back by the API.
+
+**A forwarder on this host makes the network look like loopback.** A connection that reaches the gateway from loopback, without forwarding headers, is taken as made on this host. Anything on the host that relays TCP connections from the network to the gateway's port without adding those headers (an nginx `stream` block, `socat`, an LXD proxy device, `ssh -R` with `GatewayPorts`) makes a plain connection from anywhere look like one from loopback, and the secrets are sent over it in the clear. Do not run such a forwarder to the gateway's port; reach the gateway from elsewhere only through an HTTP proxy that terminates TLS and sets the headers above.
 
 ## Chat commands
 

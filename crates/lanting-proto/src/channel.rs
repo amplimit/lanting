@@ -46,6 +46,99 @@ pub enum ChannelFrame {
     /// (`writing=true`, issue #325): a reply as it is being written, for
     /// the adapter to show in a message it edits.
     Writing(ChannelWriting),
+    /// Gateway -> adapter, only to one that asked for it on the upgrade
+    /// (`managed=true`, issue #519) for a chat app the gateway keeps: what
+    /// the adapter needs of the platform, right after `Commands`, and again
+    /// whenever the chat app's settings or secrets change. An adapter that
+    /// does not ask is sent none.
+    Settings(ChannelSettings),
+    /// Adapter -> gateway, from one in managed mode (issue #519): how its
+    /// side of the platform is doing, sent as that changes. The gateway
+    /// shows the last error on the chat app's page.
+    Status(ChannelStatus),
+}
+
+/// Gateway -> adapter: see [`ChannelFrame::Settings`]. Not numbered nor
+/// kept for a `Resume`: a session is sent the settings as it opens.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelSettings {
+    pub account_id: String,
+    /// The chat app's revision these were read at: greater in each one
+    /// sent after, though not by one. An adapter runs with the last one it
+    /// was sent, and may skip one whose revision is not greater than the
+    /// one it runs with.
+    pub revision: u64,
+    /// The platform's fields that are not secret, by name, as the kind of
+    /// chat app has them (Lark: `app_id`, and `domain`, `lark` or `feishu`).
+    #[serde(default)]
+    pub settings: serde_json::Map<String, serde_json::Value>,
+    /// The platform's secrets that are set, by field (Lark: `app_secret`;
+    /// Telegram and Discord: `bot_token`). Empty when `withheld`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub secrets: std::collections::BTreeMap<String, String>,
+    /// Why the secrets were left out: the gateway sends them only over a
+    /// connection that is loopback or TLS. `None` when they were sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
+}
+
+impl std::fmt::Debug for ChannelSettings {
+    // The secrets stay out of logs: only their names.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelSettings")
+            .field("account_id", &self.account_id)
+            .field("revision", &self.revision)
+            .field("settings", &self.settings)
+            .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
+            .field("withheld", &self.withheld)
+            .finish()
+    }
+}
+
+/// Adapter -> gateway: see [`ChannelFrame::Status`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelStatus {
+    pub account_id: String,
+    pub state: ChannelState,
+    /// What went wrong, for `auth_failed` and `failed`, as the operator
+    /// should read it. Never a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The revision of the [`ChannelSettings`] the adapter runs with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+}
+
+/// How a managed adapter's side of the platform is doing (issue #519).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ChannelState {
+    /// Connecting to the platform, or connecting again.
+    Connecting,
+    /// Connected: messages come and go. Clears the last error.
+    Connected,
+    /// The platform refused the settings or secrets it was given.
+    AuthFailed,
+    /// Anything else that keeps it from the platform: settings missing,
+    /// the platform unreachable.
+    Failed,
+    /// One this gateway does not know, from a newer adapter.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ChannelState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::AuthFailed => "auth_failed",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// Gateway -> adapter: see [`ChannelFrame::Commands`].
@@ -536,6 +629,90 @@ mod tests {
         match parsed {
             ChannelFrame::Resume(r) => assert_eq!(r.since_seq, 99),
             other => panic!("expected Resume, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settings_round_trip_and_keep_their_secrets_out_of_debug() {
+        let mut settings = serde_json::Map::new();
+        settings.insert("app_id".into(), "cli_a1".into());
+        settings.insert("domain".into(), "feishu".into());
+        let frame = ChannelFrame::Settings(ChannelSettings {
+            account_id: "sales".into(),
+            revision: 7,
+            settings,
+            secrets: [("app_secret".to_string(), "s3cr3t-value".to_string())].into(),
+            withheld: None,
+        });
+        let s = serde_json::to_string(&frame).expect("json");
+        assert_eq!(
+            s,
+            r#"{"kind":"settings","account_id":"sales","revision":7,"settings":{"app_id":"cli_a1","domain":"feishu"},"secrets":{"app_secret":"s3cr3t-value"}}"#
+        );
+        let parsed: ChannelFrame = serde_json::from_str(&s).expect("parse");
+        let ChannelFrame::Settings(parsed) = parsed else {
+            panic!("settings");
+        };
+        assert_eq!(parsed.secrets["app_secret"], "s3cr3t-value");
+        let shown = format!("{:?}", ChannelFrame::Settings(parsed));
+        assert!(!shown.contains("s3cr3t-value"), "{shown}");
+        assert!(shown.contains("app_secret"), "{shown}");
+
+        // Withheld: no secrets, and why.
+        let withheld: ChannelFrame = serde_json::from_str(
+            r#"{"kind":"settings","account_id":"sales","revision":8,
+                "withheld":"the connection is neither loopback nor TLS"}"#,
+        )
+        .expect("withheld");
+        let ChannelFrame::Settings(withheld) = withheld else {
+            panic!("settings");
+        };
+        assert!(withheld.secrets.is_empty() && withheld.settings.is_empty());
+        let s = serde_json::to_string(&withheld).expect("json");
+        assert!(!s.contains("secrets"), "{s}");
+        assert!(s.contains("withheld"), "{s}");
+    }
+
+    #[test]
+    fn a_status_round_trips_and_a_state_unknown_here_reads() {
+        let frame = ChannelFrame::Status(ChannelStatus {
+            account_id: "sales".into(),
+            state: ChannelState::AuthFailed,
+            error: Some("app_id or app_secret is wrong".into()),
+            revision: Some(7),
+        });
+        let s = serde_json::to_string(&frame).expect("json");
+        assert_eq!(
+            s,
+            r#"{"kind":"status","account_id":"sales","state":"auth_failed","error":"app_id or app_secret is wrong","revision":7}"#
+        );
+        let parsed: ChannelFrame = serde_json::from_str(&s).expect("parse");
+        assert!(matches!(
+            parsed,
+            ChannelFrame::Status(ChannelStatus {
+                state: ChannelState::AuthFailed,
+                ..
+            })
+        ));
+        let connected: ChannelStatus =
+            serde_json::from_str(r#"{"account_id":"sales","state":"connected"}"#)
+                .expect("connected");
+        assert_eq!(connected.state, ChannelState::Connected);
+        assert_eq!((connected.error, connected.revision), (None, None));
+        let later: ChannelStatus =
+            serde_json::from_str(r#"{"account_id":"sales","state":"throttled"}"#)
+                .expect("a newer adapter's state");
+        assert_eq!(later.state, ChannelState::Unknown);
+        for state in [
+            ChannelState::Connecting,
+            ChannelState::Connected,
+            ChannelState::AuthFailed,
+            ChannelState::Failed,
+        ] {
+            assert_eq!(
+                serde_json::to_value(state).expect("json"),
+                serde_json::Value::String(state.as_str().into())
+            );
         }
     }
 

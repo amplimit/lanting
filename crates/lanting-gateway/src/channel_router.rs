@@ -37,8 +37,10 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use lanting_proto::channel::{
-    ChannelFrame, ChannelMessageContent, ChannelOutbound, ChannelWriting,
+    ChannelFrame, ChannelMessageContent, ChannelOutbound, ChannelSettings, ChannelState,
+    ChannelWriting,
 };
+use secrecy::{ExposeSecret as _, SecretString};
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{info, warn};
@@ -93,6 +95,10 @@ pub struct ChannelRouter {
     /// writing them to applying them, so a change read before another is
     /// never applied after it.
     dashboard_changes: Arc<Mutex<()>>,
+    /// For tests: held, writes waiting in [`Self::wait_to_write`] wait for
+    /// it too ([`Self::hold_writes`]).
+    #[cfg(test)]
+    writes_held: Arc<Mutex<()>>,
 }
 
 /// The two sources of the tables: config.toml's accounts and bindings, and
@@ -160,6 +166,121 @@ struct AccountState {
     /// Groups kept in the DB as used while the account was open, so each
     /// is written once, not on every message.
     open_groups: std::collections::HashSet<String>,
+    /// The adapter holding `tx` runs in managed mode (issue #519): it is
+    /// sent the chat app's settings.
+    managed: Option<Managed>,
+    /// What the adapter holding `tx` last said of its side of the platform
+    /// (issue #519), its error as it said it (cut at
+    /// [`MAX_STATUS_ERROR_BYTES`]).
+    status: Option<(ChannelState, Option<String>)>,
+    /// The last of those that sets or clears the chat app's last error,
+    /// not written yet ([`ChannelRouter::status_to_write`]): kept when the
+    /// session ends, so it is written still.
+    unwritten: Option<Unwritten>,
+    /// A write of `unwritten` is waiting for [`STATUS_WRITE_EVERY`] to
+    /// pass: kept across sessions, as the wait is.
+    write_waiting: bool,
+    /// When the account's last error was last written from a status: kept
+    /// across sessions.
+    status_written: Option<tokio::time::Instant>,
+}
+
+/// What a session said that sets or clears the chat app's last error, not
+/// written yet, with every secret the session had been sent.
+#[derive(Debug)]
+struct Unwritten {
+    status: (ChannelState, Option<String>),
+    said: SentSecrets,
+}
+
+/// Every secret a session was sent, shared with what it said, not copied.
+pub type SentSecrets = Arc<Vec<SecretString>>;
+
+/// A session in managed mode (issue #519).
+#[derive(Debug, Clone)]
+struct Managed {
+    /// Why its secrets are left out, when they are: its connection is
+    /// neither loopback nor TLS.
+    withheld: Option<String>,
+    /// The latest revision of the settings read for it, sent or not: none
+    /// read before goes after it.
+    read: u64,
+    /// The revision of the settings last sent, and what they said
+    /// ([`settings_digest`]).
+    sent: (u64, Vec<u8>),
+    /// Every secret it was sent, to keep out of what it says: secrets
+    /// changed since are still the ones it may echo.
+    said: SentSecrets,
+}
+
+impl Managed {
+    fn sent_secrets(&mut self, secrets: impl IntoIterator<Item = String>) {
+        let mut new: Vec<SecretString> = Vec::new();
+        for secret in secrets {
+            let known = |s: &SecretString| s.expose_secret() == secret.as_str();
+            if !secret.is_empty() && !self.said.iter().any(known) && !new.iter().any(known) {
+                new.push(SecretString::from(secret));
+            }
+        }
+        if new.is_empty() {
+            return;
+        }
+        // What a status not written yet holds of them stays as it is.
+        let mut said = Arc::try_unwrap(std::mem::take(&mut self.said)).unwrap_or_else(|shared| {
+            shared
+                .iter()
+                .map(|s| SecretString::from(s.expose_secret().to_owned()))
+                .collect()
+        });
+        said.extend(new);
+        let over = said.len().saturating_sub(SECRETS_KEPT);
+        self.said = Arc::new(said.into_iter().skip(over).collect());
+    }
+}
+
+/// Secrets sent to a session that the router keeps at most, the oldest let
+/// go past that.
+const SECRETS_KEPT: usize = 64;
+
+/// Bytes of an adapter's error read at most; the rest is dropped before it
+/// is compared or kept.
+pub const MAX_STATUS_ERROR_BYTES: usize = 4096;
+
+/// How often, at most, a chat app's last error is written from what its
+/// adapter says.
+pub const STATUS_WRITE_EVERY: Duration = Duration::from_secs(1);
+
+/// What [`ChannelRouter::note_status`] made of a status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusNoted {
+    /// Nothing: the session no longer holds the account, the status is of
+    /// settings older than those last sent, or it says what it said last.
+    Unchanged,
+    /// Shown; the chat app's last error stays.
+    Shown,
+    /// Shown; write the last error now ([`ChannelRouter::status_to_write`]).
+    Write,
+    /// Shown; write the last error once this has passed.
+    WriteAfter(Duration),
+}
+
+/// What a session of an account is now (issue #519), for the chat apps'
+/// page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionView {
+    pub managed: bool,
+    pub withheld: Option<String>,
+    pub state: Option<ChannelState>,
+}
+
+/// What `settings` say, to tell settings that changed from those sent
+/// again at a later revision: a digest, so the secrets are not kept.
+#[must_use]
+pub fn settings_digest(settings: &ChannelSettings) -> Vec<u8> {
+    use sha2::Digest as _;
+    let said = serde_json::to_vec(&(&settings.settings, &settings.secrets, &settings.withheld))
+        .unwrap_or_default();
+    sha2::Sha256::digest(said).to_vec()
 }
 
 #[derive(Debug, Clone)]
@@ -210,7 +331,20 @@ impl AccountState {
             reaches: HashMap::new(),
             writing: false,
             open_groups: std::collections::HashSet::new(),
+            managed: None,
+            status: None,
+            unwritten: None,
+            write_waiting: false,
+            status_written: None,
         }
+    }
+
+    /// The session holding the account ends, or another takes it: what it
+    /// was and said goes with it, but for what it said of the last error
+    /// that is not written yet, which still is when its wait is over.
+    fn session_ends(&mut self) {
+        self.managed = None;
+        self.status = None;
     }
 
     fn token(&self) -> AdapterToken<'_> {
@@ -277,6 +411,8 @@ impl ChannelRouter {
                 dashboard: Vec::new(),
             })),
             dashboard_changes: Arc::default(),
+            #[cfg(test)]
+            writes_held: Arc::default(),
         }
     }
 
@@ -602,7 +738,219 @@ impl ChannelRouter {
         state.replaying = resuming.then(|| tx.clone());
         state.tx = Some(tx);
         state.writing = writing;
+        state.session_ends();
         true
+    }
+
+    /// Note that the session `tx` of `key`, registered already, runs in
+    /// managed mode (issue #519), sent `sent` as it opened; its secrets left
+    /// out for `withheld`, when they were: then why is the chat app's last
+    /// error, and what a session before said of it is not written over it.
+    /// Whether it still holds the account.
+    pub async fn manage(
+        &self,
+        key: &AccountKey,
+        tx: &mpsc::Sender<ChannelFrame>,
+        withheld: Option<String>,
+        sent: &ChannelSettings,
+    ) -> bool {
+        let mut map = self.inner.lock().await;
+        let tables = self.tables.load();
+        let Some(state) = map.get_mut(key).filter(|s| held(s, &tables, key, tx)) else {
+            return false;
+        };
+        if withheld.is_some() {
+            state.unwritten = None;
+        }
+        let mut managed = Managed {
+            withheld,
+            read: sent.revision,
+            sent: (sent.revision, settings_digest(sent)),
+            said: SentSecrets::default(),
+        };
+        managed.sent_secrets(sent.secrets.values().cloned());
+        state.managed = Some(managed);
+        true
+    }
+
+    /// The session of `key` in managed mode, and why its secrets are left
+    /// out, when they are; `None` when no such session holds the account.
+    pub async fn managed_session(
+        &self,
+        key: &AccountKey,
+    ) -> Option<(mpsc::Sender<ChannelFrame>, Option<String>)> {
+        let map = self.inner.lock().await;
+        let tables = self.tables.load();
+        let state = map.get(key)?;
+        let tx = state.tx.as_ref()?;
+        if !held(state, &tables, key, tx) {
+            return None;
+        }
+        let managed = state.managed.as_ref()?;
+        Some((tx.clone(), managed.withheld.clone()))
+    }
+
+    /// Send `settings` to `tx`, the session of `key` in managed mode, when
+    /// it still holds the account and they are of a later revision than
+    /// those it was sent and say something else: whether they went. Settings
+    /// read before others already sent are never sent after them. A session
+    /// whose queue is full is let go, as one that is not reading, and gets
+    /// the settings as it connects again.
+    pub async fn send_settings(
+        &self,
+        key: &AccountKey,
+        tx: &mpsc::Sender<ChannelFrame>,
+        settings: ChannelSettings,
+    ) -> bool {
+        let mut map = self.inner.lock().await;
+        let tables = self.tables.load();
+        let Some(state) = map.get_mut(key).filter(|s| held(s, &tables, key, tx)) else {
+            return false;
+        };
+        let Some(managed) = state.managed.as_mut() else {
+            return false;
+        };
+        if settings.revision <= managed.read {
+            return false;
+        }
+        managed.read = settings.revision;
+        let digest = settings_digest(&settings);
+        if digest == managed.sent.1 {
+            return false;
+        }
+        let revision = settings.revision;
+        let secrets: Vec<String> = settings.secrets.values().cloned().collect();
+        match tx.try_send(ChannelFrame::Settings(settings)) {
+            Ok(()) => {
+                managed.sent = (revision, digest);
+                managed.sent_secrets(secrets);
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                warn!(
+                    channel = %key.channel,
+                    account = %key.account_id,
+                    revision,
+                    "channel adapter is not reading; disconnecting it so it gets the settings as it \
+                     connects again"
+                );
+                state.tx = None;
+                state.replaying = None;
+                state.session_ends();
+                false
+            }
+        }
+    }
+
+    /// Note what the session `tx` of `key` says of its side of the platform
+    /// (issue #519), `error` as it said it, of the settings at `revision`
+    /// when it says: what to do of it. Nothing for a session that no longer
+    /// holds the account, for settings older than those it was last sent,
+    /// or for what it said last. The last error is written at most once
+    /// every [`STATUS_WRITE_EVERY`]: a status that sets or clears it within
+    /// that waits for it to pass, and only the last such is written.
+    pub async fn note_status(
+        &self,
+        key: &AccountKey,
+        tx: &mpsc::Sender<ChannelFrame>,
+        state_now: ChannelState,
+        error: Option<String>,
+        revision: Option<u64>,
+    ) -> StatusNoted {
+        let mut map = self.inner.lock().await;
+        let tables = self.tables.load();
+        let Some(state) = map.get_mut(key).filter(|s| held(s, &tables, key, tx)) else {
+            return StatusNoted::Unchanged;
+        };
+        if let (Some(managed), Some(revision)) = (&state.managed, revision)
+            && revision < managed.sent.0
+        {
+            return StatusNoted::Unchanged;
+        }
+        let now = Some((state_now, error));
+        if state.status == now {
+            return StatusNoted::Unchanged;
+        }
+        state.status.clone_from(&now);
+        if !matches!(
+            state_now,
+            ChannelState::Connected | ChannelState::AuthFailed | ChannelState::Failed
+        ) {
+            return StatusNoted::Shown;
+        }
+        let said = state
+            .managed
+            .as_ref()
+            .map(|m| Arc::clone(&m.said))
+            .unwrap_or_default();
+        state.unwritten = now.map(|status| Unwritten { status, said });
+        let since = state.status_written.map(|at| at.elapsed());
+        match since {
+            Some(since) if since < STATUS_WRITE_EVERY => {
+                if state.write_waiting {
+                    StatusNoted::Shown
+                } else {
+                    state.write_waiting = true;
+                    StatusNoted::WriteAfter(STATUS_WRITE_EVERY.saturating_sub(since))
+                }
+            }
+            _ => StatusNoted::Write,
+        }
+    }
+
+    /// The status a session of `key` said last that sets or clears the chat
+    /// app's last error and is not written yet, taken as written now, with
+    /// every secret that session had been sent; whether the session still
+    /// holds the account or not. `None` when there is none, or the account is
+    /// no longer configured with the adapter token it was said under.
+    pub async fn status_to_write(
+        &self,
+        key: &AccountKey,
+    ) -> Option<((ChannelState, Option<String>), SentSecrets)> {
+        let mut map = self.inner.lock().await;
+        let tables = self.tables.load();
+        let state = map
+            .get_mut(key)
+            .filter(|s| tables.token(key) == Some(s.token()))?;
+        state.write_waiting = false;
+        let unwritten = state.unwritten.take()?;
+        state.status_written = Some(tokio::time::Instant::now());
+        Some((unwritten.status, unwritten.said))
+    }
+
+    /// Wait `wait`, for a write of the last error that waits for
+    /// [`STATUS_WRITE_EVERY`] to pass.
+    pub async fn wait_to_write(&self, wait: Duration) {
+        tokio::time::sleep(wait).await;
+        #[cfg(test)]
+        drop(self.writes_held.lock().await);
+    }
+
+    /// For tests: until the guard goes, `key`'s last error is taken as
+    /// written just now, so that a status that sets or clears it waits, and
+    /// what waits is not written.
+    #[cfg(test)]
+    pub async fn hold_writes(&self, key: &AccountKey) -> tokio::sync::OwnedMutexGuard<()> {
+        let held = Arc::clone(&self.writes_held).lock_owned().await;
+        if let Some(state) = self.inner.lock().await.get_mut(key) {
+            state.status_written = Some(tokio::time::Instant::now() + Duration::from_secs(3600));
+        }
+        held
+    }
+
+    /// What the session holding `key` is now; `None` when none does.
+    pub async fn session(&self, key: &AccountKey) -> Option<SessionView> {
+        let map = self.inner.lock().await;
+        let state = map.get(key)?;
+        if !state.tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
+            return None;
+        }
+        Some(SessionView {
+            managed: state.managed.is_some(),
+            withheld: state.managed.as_ref().and_then(|m| m.withheld.clone()),
+            state: state.status.as_ref().map(|(s, _)| *s),
+        })
     }
 
     /// Where a `Resume` from `since_seq` through `tx` starts: there, unless
@@ -634,6 +982,7 @@ impl ChannelRouter {
         {
             state.tx = None;
             state.replaying = None;
+            state.session_ends();
         }
     }
 
@@ -1352,6 +1701,303 @@ async fn group_permitted(
 mod tests {
     #![allow(clippy::expect_used)]
     use super::*;
+
+    fn lark_settings(revision: u64, secret: &str) -> ChannelSettings {
+        let mut settings = serde_json::Map::new();
+        settings.insert("app_id".into(), "cli_a1".into());
+        ChannelSettings {
+            account_id: "sales".into(),
+            revision,
+            settings,
+            secrets: [("app_secret".to_string(), secret.to_string())].into(),
+            withheld: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_managed_session_is_sent_only_later_settings_that_say_something_else() {
+        let router = ChannelRouter::with_accounts(&[("lark", "sales")]);
+        let key = AccountKey::new("lark", "sales");
+        let (tx, mut rx) = mpsc::channel(8);
+        assert!(!router.send_settings(&key, &tx, lark_settings(2, "a")).await);
+        assert!(router.register(key.clone(), tx.clone()).await);
+        assert!(
+            router.managed_session(&key).await.is_none(),
+            "a session that did not ask is not managed"
+        );
+        assert!(!router.send_settings(&key, &tx, lark_settings(2, "a")).await);
+        assert_eq!(
+            router.session(&key).await,
+            Some(SessionView {
+                managed: false,
+                withheld: None,
+                state: None
+            })
+        );
+
+        assert!(router.manage(&key, &tx, None, &lark_settings(1, "a")).await);
+        let (held, withheld) = router.managed_session(&key).await.expect("managed");
+        assert!(held.same_channel(&tx) && withheld.is_none());
+        assert!(
+            !router.send_settings(&key, &tx, lark_settings(2, "a")).await,
+            "the same settings at a later revision are not sent again"
+        );
+        assert!(router.send_settings(&key, &tx, lark_settings(4, "b")).await);
+        for stale in [lark_settings(3, "c"), lark_settings(4, "c")] {
+            assert!(
+                !router.send_settings(&key, &tx, stale).await,
+                "settings read before those sent never go after them"
+            );
+        }
+        let mut sent = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            sent.push(frame);
+        }
+        assert!(
+            matches!(sent.as_slice(), [ChannelFrame::Settings(s)]
+                if s.revision == 4 && s.secrets["app_secret"] == "b"),
+            "{sent:?}"
+        );
+
+        assert_eq!(
+            router
+                .note_status(
+                    &key,
+                    &tx,
+                    ChannelState::AuthFailed,
+                    Some("bad".into()),
+                    None
+                )
+                .await,
+            StatusNoted::Write
+        );
+        assert_eq!(
+            router
+                .note_status(
+                    &key,
+                    &tx,
+                    ChannelState::AuthFailed,
+                    Some("bad".into()),
+                    None
+                )
+                .await,
+            StatusNoted::Unchanged,
+            "said again, nothing changed"
+        );
+        assert_eq!(
+            router.session(&key).await.and_then(|s| s.state),
+            Some(ChannelState::AuthFailed)
+        );
+
+        // A new connection is neither managed nor said anything yet, and
+        // the old one is sent nothing and noted for nothing.
+        let (newer, _newer_rx) = mpsc::channel(8);
+        assert!(router.register(key.clone(), newer.clone()).await);
+        assert_eq!(
+            router.session(&key).await,
+            Some(SessionView {
+                managed: false,
+                withheld: None,
+                state: None
+            })
+        );
+        assert!(!router.send_settings(&key, &tx, lark_settings(9, "d")).await);
+        assert_eq!(
+            router
+                .note_status(&key, &tx, ChannelState::Connected, None, None)
+                .await,
+            StatusNoted::Unchanged
+        );
+        // What the old one said of the last error is written still.
+        assert_eq!(
+            router.status_to_write(&key).await.map(|(status, _)| status),
+            Some((ChannelState::AuthFailed, Some("bad".to_string())))
+        );
+        assert!(
+            router
+                .manage(
+                    &key,
+                    &newer,
+                    Some("plain HTTP".into()),
+                    &lark_settings(5, "")
+                )
+                .await
+        );
+        assert_eq!(
+            router.managed_session(&key).await.map(|(_, w)| w),
+            Some(Some("plain HTTP".to_string()))
+        );
+        router.unregister(&key, &newer).await;
+        assert_eq!(router.session(&key).await, None);
+        assert!(router.managed_session(&key).await.is_none());
+    }
+
+    /// The secrets in `said`, as they are.
+    fn exposed(said: &SentSecrets) -> Vec<&str> {
+        said.iter()
+            .map(secrecy::ExposeSecret::expose_secret)
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_status_of_older_settings_or_said_again_is_not_kept_and_kept_once_a_second() {
+        let router = ChannelRouter::with_accounts(&[("lark", "sales")]);
+        let key = AccountKey::new("lark", "sales");
+        let (tx, _rx) = mpsc::channel(8);
+        assert!(router.register(key.clone(), tx.clone()).await);
+        assert!(router.manage(&key, &tx, None, &lark_settings(3, "a")).await);
+        assert!(router.send_settings(&key, &tx, lark_settings(5, "b")).await);
+        // Settings read later that say the same are not sent: 5 is still
+        // the last sent.
+        assert!(!router.send_settings(&key, &tx, lark_settings(6, "b")).await);
+        let noted = |state, error: Option<&str>, revision| {
+            router.note_status(&key, &tx, state, error.map(str::to_string), revision)
+        };
+
+        // Of settings older than those last sent: nothing.
+        assert_eq!(
+            noted(ChannelState::AuthFailed, Some("old"), Some(3)).await,
+            StatusNoted::Unchanged
+        );
+        assert_eq!(router.session(&key).await.and_then(|s| s.state), None);
+        assert_eq!(
+            noted(ChannelState::Connecting, None, Some(5)).await,
+            StatusNoted::Shown
+        );
+        assert!(router.status_to_write(&key).await.is_none());
+        assert_eq!(
+            noted(ChannelState::AuthFailed, Some("bad"), Some(5)).await,
+            StatusNoted::Write
+        );
+        let (status, said) = router.status_to_write(&key).await.expect("to write");
+        assert_eq!(status, (ChannelState::AuthFailed, Some("bad".to_string())));
+        assert_eq!(
+            exposed(&said),
+            ["a", "b"],
+            "with every secret the session was sent"
+        );
+        assert!(router.status_to_write(&key).await.is_none());
+
+        // Within a second of that write: one write waits, for the last.
+        assert_eq!(
+            noted(ChannelState::Connected, None, None).await,
+            StatusNoted::WriteAfter(STATUS_WRITE_EVERY)
+        );
+        assert_eq!(
+            noted(ChannelState::Connecting, None, Some(5)).await,
+            StatusNoted::Shown
+        );
+        assert_eq!(
+            noted(ChannelState::Failed, Some("down"), Some(6)).await,
+            StatusNoted::Shown,
+            "a write already waits"
+        );
+        assert_eq!(
+            router.session(&key).await.and_then(|s| s.state),
+            Some(ChannelState::Failed)
+        );
+        router.wait_to_write(STATUS_WRITE_EVERY).await;
+        assert_eq!(
+            router.status_to_write(&key).await.map(|(status, _)| status),
+            Some((ChannelState::Failed, Some("down".to_string())))
+        );
+        tokio::time::sleep(STATUS_WRITE_EVERY).await;
+        assert_eq!(
+            noted(ChannelState::Connected, None, Some(5)).await,
+            StatusNoted::Write
+        );
+        assert!(router.status_to_write(&key).await.is_some());
+
+        // Said within a second of that write, as the session ends: written
+        // still once the second has passed, with the secrets it was sent,
+        // though another session holds the account by then.
+        assert_eq!(
+            noted(ChannelState::AuthFailed, Some("again"), Some(5)).await,
+            StatusNoted::WriteAfter(STATUS_WRITE_EVERY)
+        );
+        router.unregister(&key, &tx).await;
+        let (newer, _newer_rx) = mpsc::channel(8);
+        assert!(router.register(key.clone(), newer.clone()).await);
+        router.wait_to_write(STATUS_WRITE_EVERY).await;
+        let (status, said) = router.status_to_write(&key).await.expect("written still");
+        assert_eq!(
+            status,
+            (ChannelState::AuthFailed, Some("again".to_string()))
+        );
+        assert_eq!(exposed(&said), ["a", "b"]);
+
+        // Sessions that end within the second, again and again: the last
+        // that one said is written once it has passed.
+        assert_eq!(
+            router
+                .note_status(
+                    &key,
+                    &newer,
+                    ChannelState::Failed,
+                    Some("crashed".into()),
+                    None
+                )
+                .await,
+            StatusNoted::WriteAfter(STATUS_WRITE_EVERY)
+        );
+        router.unregister(&key, &newer).await;
+        let (third, _third_rx) = mpsc::channel(8);
+        assert!(router.register(key.clone(), third.clone()).await);
+        assert_eq!(
+            router
+                .note_status(
+                    &key,
+                    &third,
+                    ChannelState::Failed,
+                    Some("crashed again".into()),
+                    None
+                )
+                .await,
+            StatusNoted::Shown,
+            "a write already waits"
+        );
+        router.unregister(&key, &third).await;
+        router.wait_to_write(STATUS_WRITE_EVERY).await;
+        let (status, said) = router.status_to_write(&key).await.expect("written");
+        assert_eq!(
+            status,
+            (ChannelState::Failed, Some("crashed again".to_string()))
+        );
+        assert!(said.is_empty(), "a session not managed was sent none");
+
+        // Unless the account has another adapter token by then.
+        let (fourth, _fourth_rx) = mpsc::channel(8);
+        assert!(router.register(key.clone(), fourth.clone()).await);
+        assert_eq!(
+            router
+                .note_status(&key, &fourth, ChannelState::Connected, None, None)
+                .await,
+            StatusNoted::WriteAfter(STATUS_WRITE_EVERY)
+        );
+        let mut other = ChannelTables::default();
+        other
+            .channels
+            .entry("lark".to_string())
+            .or_default()
+            .accounts
+            .push(configured("sales", "secret:channel:lark:sales-again"));
+        assert!(router.swap(other).is_some());
+        router.wait_to_write(STATUS_WRITE_EVERY).await;
+        assert!(router.status_to_write(&key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_managed_session_not_reading_is_let_go_as_settings_change() {
+        let router = ChannelRouter::with_accounts(&[("lark", "sales")]);
+        let key = AccountKey::new("lark", "sales");
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(router.register(key.clone(), tx.clone()).await);
+        assert!(router.manage(&key, &tx, None, &lark_settings(1, "a")).await);
+        tx.try_send(ChannelFrame::Ping).expect("fills the queue");
+        assert!(!router.send_settings(&key, &tx, lark_settings(2, "b")).await);
+        assert!(!router.is_live(&key).await);
+        assert!(router.managed_session(&key).await.is_none());
+    }
 
     #[tokio::test]
     async fn what_reaches_a_bot_is_kept_without_kinds_it_does_not_know() {

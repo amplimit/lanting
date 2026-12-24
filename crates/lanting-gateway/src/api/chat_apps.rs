@@ -24,6 +24,7 @@ use lanting_db::repo::channel_accounts::{
     self as repo, AccountFields, ChannelAccount as Kept, Leftovers,
 };
 use lanting_db::repo::credentials::{self as creds, CredentialScope, NewCredential};
+use lanting_proto::channel::{ChannelSettings, ChannelState, ChannelStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::str::FromStr as _;
@@ -384,7 +385,8 @@ async fn apply(state: &AppState) -> Result<(), ApiError> {
 }
 
 /// [`apply`] after a change the database has made already, which stands
-/// either way: a failure is logged, and the next change applies it.
+/// either way: a failure is logged, and the next change applies it. Its
+/// adapter, in managed mode, is sent the settings again when they changed.
 async fn apply_made(state: &AppState, channel: &str, account_id: &str) {
     if let Err(e) = apply(state).await {
         tracing::error!(
@@ -393,6 +395,392 @@ async fn apply_made(state: &AppState, channel: &str, account_id: &str) {
             error = ?e,
             "the chat app is changed in the database, but could not be applied yet"
         );
+    }
+    push_settings(state, channel, account_id).await;
+}
+
+/// Characters of an adapter's error kept.
+const MAX_ERROR_CHARS: usize = 500;
+
+/// The platform's secrets of the chat app `channel` / `account_id` that are
+/// set, by field. One that cannot be opened is left out, and logged.
+async fn platform_secrets(
+    state: &AppState,
+    channel: &str,
+    account_id: &str,
+) -> Result<BTreeMap<String, String>, ApiError> {
+    let mut secrets = BTreeMap::new();
+    let (Ok(kind), Some(ring)) = (kind_of(channel), state.keyring.as_ref()) else {
+        return Ok(secrets);
+    };
+    let owner = state.bootstrap_user_id.to_string();
+    for field in kind.secrets {
+        let Some(row) = creds::find_by_handle(
+            &state.db,
+            CredentialScope::User,
+            &owner,
+            &secrets_provider(channel),
+            &secret_name(account_id, field),
+        )
+        .await?
+        else {
+            continue;
+        };
+        if !row.enabled {
+            continue;
+        }
+        match ring
+            .open(&row.api_key_ciphertext)
+            .await
+            .map(String::from_utf8)
+        {
+            Ok(Ok(value)) => {
+                secrets.insert((*field).to_string(), value);
+            }
+            Ok(Err(_)) => tracing::warn!(
+                channel,
+                account = account_id,
+                field,
+                "a chat app's secret is not text; it is left out of its settings"
+            ),
+            Err(e) => tracing::warn!(
+                channel,
+                account = account_id,
+                field,
+                error = %e,
+                "could not open a chat app's secret; it is left out of its settings"
+            ),
+        }
+    }
+    Ok(secrets)
+}
+
+/// What the gateway says to the adapter of the chat app `channel` /
+/// `account_id` in managed mode (issue #519): its settings, and its secrets
+/// unless they are `withheld`, and why. `None` when the gateway keeps no
+/// such chat app.
+///
+/// # Errors
+///
+/// The database could not be read.
+pub(crate) async fn settings_frame(
+    state: &AppState,
+    channel: &str,
+    account_id: &str,
+    withheld: Option<String>,
+) -> Result<Option<ChannelSettings>, ApiError> {
+    let Some(row) = repo::find(&state.db, channel, account_id).await? else {
+        return Ok(None);
+    };
+    let withheld = match withheld {
+        None if state.keyring.is_none() => Some(
+            "the gateway has no key to open the secrets with (LANTING_AGE_KEY is not set)".into(),
+        ),
+        withheld => withheld,
+    };
+    let secrets = match withheld {
+        None => platform_secrets(state, channel, account_id).await?,
+        Some(_) => BTreeMap::new(),
+    };
+    let settings = match row.fields.settings {
+        Value::Object(settings) => settings,
+        _ => serde_json::Map::new(),
+    };
+    Ok(Some(ChannelSettings {
+        account_id: account_id.to_string(),
+        revision: u64::try_from(row.revision).unwrap_or(0),
+        settings,
+        secrets,
+        withheld,
+    }))
+}
+
+/// Send the adapter of `channel` / `account_id`, when one in managed mode
+/// holds it, the settings as they are now, when they changed since it was
+/// last sent them (issue #519). A change to a secret is sent this way too:
+/// the adapter starts its side of the platform again with it, and its
+/// session stays.
+pub(crate) async fn push_settings(state: &AppState, channel: &str, account_id: &str) {
+    let key = AccountKey::new(channel, account_id);
+    let Some((tx, withheld)) = state.channel_router.managed_session(&key).await else {
+        return;
+    };
+    match settings_frame(state, channel, account_id, withheld).await {
+        Ok(Some(settings)) => {
+            let revision = settings.revision;
+            if state
+                .channel_router
+                .send_settings(&key, &tx, settings)
+                .await
+            {
+                tracing::info!(
+                    channel,
+                    account = account_id,
+                    revision,
+                    "sent a managed adapter its chat app's settings again"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(e) => tracing::error!(
+            channel,
+            account = account_id,
+            error = ?e,
+            "could not read a chat app's settings for its adapter"
+        ),
+    }
+}
+
+/// Keep `error` as the chat app's last error, or clear it with `None`, when
+/// the gateway keeps `key` as a chat app; logged when it cannot be.
+pub(crate) async fn keep_error(state: &AppState, key: &AccountKey, error: Option<&str>) {
+    if let Err(e) = repo::set_last_error(&state.db, &key.channel, &key.account_id, error).await {
+        tracing::warn!(
+            channel = %key.channel,
+            account = %key.account_id,
+            error = %e,
+            "could not keep a chat app's last error"
+        );
+    }
+}
+
+/// The forms `secret` may take in what an adapter says: as it is,
+/// percent-encoded (either case of hex digit) and in base64 (standard or
+/// URL-safe, padded or not); and, as base64 of it within more bytes (`id:`
+/// before it, as Basic authorization has), at each of the three places it
+/// may start in a group of three bytes, the characters only it gives.
+fn secret_forms(secret: &str) -> Vec<String> {
+    use base64::Engine as _;
+    use std::fmt::Write as _;
+    let (mut upper, mut lower) = (String::new(), String::new());
+    for byte in secret.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            upper.push(char::from(byte));
+            lower.push(char::from(byte));
+        } else {
+            let _ = write!(upper, "%{byte:02X}");
+            let _ = write!(lower, "%{byte:02x}");
+        }
+    }
+    let engines = [
+        &base64::engine::general_purpose::STANDARD,
+        &base64::engine::general_purpose::STANDARD_NO_PAD,
+        &base64::engine::general_purpose::URL_SAFE,
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ];
+    let mut forms = vec![secret.to_string(), upper, lower];
+    forms.extend(engines.iter().map(|engine| engine.encode(secret)));
+    for before in 0..3usize {
+        let mut bytes = vec![0u8; before];
+        bytes.extend_from_slice(secret.as_bytes());
+        // A character stands for 6 bits: those wholly of the secret's bits.
+        let (from, to) = ((8 * before).div_ceil(6), 8 * bytes.len() / 6);
+        for engine in [
+            &base64::engine::general_purpose::STANDARD_NO_PAD,
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        ] {
+            let encoded = engine.encode(&bytes);
+            if let Some(part) = encoded.get(from..to)
+                && part.len() >= SECRET_START_CHARS
+            {
+                forms.push(part.to_string());
+            }
+        }
+    }
+    forms.sort();
+    forms.dedup();
+    forms
+}
+
+/// What looks like a token whatever it is of: a bearer token, Basic
+/// credentials, a Telegram bot's token, a Lark tenant access token; and what
+/// each is replaced with.
+fn token_shapes() -> &'static [(regex::Regex, &'static str)] {
+    static SHAPES: std::sync::OnceLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::OnceLock::new();
+    SHAPES.get_or_init(|| {
+        [
+            (r"(?i)\bbearer\s+\S+", "Bearer [secret]"),
+            (r"(?i)\bbasic\s+\S+", "Basic [secret]"),
+            (r"bot\d+:[\w-]+", "[secret]"),
+            (r"\bt-[\w-]{8,}", "[secret]"),
+        ]
+        .into_iter()
+        .filter_map(|(shape, with)| regex::Regex::new(shape).ok().map(|re| (re, with)))
+        .collect()
+    })
+}
+
+/// The characters of a secret's start, at the end of an error, that are
+/// taken for the secret cut short.
+const SECRET_START_CHARS: usize = 8;
+
+/// `text`, an adapter's error, as the gateway keeps and shows it: on one
+/// line; without any of `secrets` (the chat app's, its adapter token, those
+/// the session was sent), as they are or encoded, nor what looks like a
+/// token, nor a secret's start of at least [`SECRET_START_CHARS`]
+/// characters it ends with, as an error cut short does; and at most
+/// [`MAX_ERROR_CHARS`] characters.
+fn shown_error(text: &str, secrets: &[&str]) -> String {
+    let mut shown: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut forms: Vec<String> = secrets
+        .iter()
+        .filter(|s| !s.is_empty())
+        .flat_map(|s| secret_forms(s))
+        .collect();
+    // The longest first, so that no part of one is left of another.
+    forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    forms.dedup();
+    for form in &forms {
+        shown = shown.replace(form.as_str(), "[secret]");
+    }
+    for (shape, with) in token_shapes() {
+        shown = shape.replace_all(&shown, *with).into_owned();
+    }
+    let end = shown
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.' || c == '\u{2026}')
+        .len();
+    'cut: for form in &forms {
+        let starts = form.char_indices().map(|(i, _)| i).skip(SECRET_START_CHARS);
+        let mut starts: Vec<usize> = starts.collect();
+        starts.reverse();
+        for at in starts {
+            if shown[..end].ends_with(&form[..at]) {
+                shown.replace_range(end - at..end, "[secret]");
+                break 'cut;
+            }
+        }
+    }
+    let shown = shown.trim();
+    match shown.char_indices().nth(MAX_ERROR_CHARS) {
+        Some((cut, _)) => format!("{}...", &shown[..cut]),
+        None => shown.to_string(),
+    }
+}
+
+/// The adapter token and platform secrets of `key` now, to keep out of
+/// what an adapter says.
+async fn said_secrets(state: &AppState, key: &AccountKey) -> Vec<String> {
+    let mut secrets: Vec<String> = platform_secrets(state, &key.channel, &key.account_id)
+        .await
+        .unwrap_or_default()
+        .into_values()
+        .collect();
+    let token = creds::find_by_handle(
+        &state.db,
+        CredentialScope::User,
+        &state.bootstrap_user_id.to_string(),
+        &token_provider(&key.channel),
+        &key.account_id,
+    )
+    .await;
+    if let (Ok(Some(row)), Some(ring)) = (token, state.keyring.as_ref())
+        && let Ok(Ok(token)) = ring
+            .open(&row.api_key_ciphertext)
+            .await
+            .map(String::from_utf8)
+    {
+        secrets.push(token);
+    }
+    secrets
+}
+
+/// `text` cut at [`channel_router::MAX_STATUS_ERROR_BYTES`], where a
+/// character ends.
+fn status_error(text: &str) -> &str {
+    let mut end = text.len().min(channel_router::MAX_STATUS_ERROR_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// What the session `tx` of `key` says of its side of the platform (issue
+/// #519): kept while it holds the account and, of a chat app the gateway
+/// keeps, as its last error: set by `auth_failed` and `failed`, cleared by
+/// `connected`. The router tells what it said before and what is of older
+/// settings, before anything is read; the last error is written at most once
+/// every [`channel_router::STATUS_WRITE_EVERY`].
+pub(crate) async fn note_status(
+    state: &AppState,
+    key: &AccountKey,
+    tx: &tokio::sync::mpsc::Sender<lanting_proto::channel::ChannelFrame>,
+    status: ChannelStatus,
+) {
+    let error = status
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| status_error(text).to_string());
+    let noted = state
+        .channel_router
+        .note_status(key, tx, status.state, error, status.revision)
+        .await;
+    let name = status.state.as_str();
+    match noted {
+        channel_router::StatusNoted::Unchanged => {}
+        // At most once a second is it logged at info, as it is written.
+        channel_router::StatusNoted::Shown => {
+            tracing::debug!(channel = %key.channel, account = %key.account_id, state = name, revision = ?status.revision, "channel adapter's state");
+        }
+        channel_router::StatusNoted::Write => write_status(state, key).await,
+        channel_router::StatusNoted::WriteAfter(wait) => {
+            tracing::debug!(channel = %key.channel, account = %key.account_id, state = name, revision = ?status.revision, "channel adapter's state, kept in a moment");
+            // Written whether the session lasts that long or not.
+            let (state, key) = (state.clone(), key.clone());
+            tokio::spawn(async move {
+                state.channel_router.wait_to_write(wait).await;
+                write_status(&state, &key).await;
+            });
+        }
+    }
+}
+
+/// Keep, as the last error of the chat app `key`, what a session of it said
+/// last that sets or clears it, when the gateway keeps `key` as a chat app
+/// and that is not written yet.
+async fn write_status(state: &AppState, key: &AccountKey) {
+    use secrecy::ExposeSecret as _;
+    let Some(((now, error), said)) = state.channel_router.status_to_write(key).await else {
+        return;
+    };
+    let error = match error {
+        Some(text) => {
+            let now_kept = said_secrets(state, key).await;
+            let secrets: Vec<&str> = said
+                .iter()
+                .map(|s| s.expose_secret())
+                .chain(now_kept.iter().map(String::as_str))
+                .collect();
+            Some(shown_error(&text, &secrets))
+        }
+        None => None,
+    };
+    let name = now.as_str();
+    let kept = match now {
+        ChannelState::Connected => {
+            tracing::info!(channel = %key.channel, account = %key.account_id, "channel adapter connected to its platform");
+            None
+        }
+        _ => {
+            tracing::warn!(channel = %key.channel, account = %key.account_id, state = name, error = ?error, "channel adapter cannot reach its platform");
+            Some(match &error {
+                Some(error) => format!("{name}: {error}"),
+                None => name.to_string(),
+            })
+        }
+    };
+    if state
+        .channel_router
+        .tables()
+        .from_dashboard
+        .contains_key(key)
+    {
+        keep_error(state, key, kept.as_deref()).await;
     }
 }
 
@@ -429,6 +817,17 @@ pub struct ChatAppView {
     pub revision: Option<i64>,
     /// An adapter is connected for the account now.
     pub connected: bool,
+    /// The adapter connected runs in managed mode: it is sent its settings
+    /// by the gateway (issue #519).
+    pub managed: bool,
+    /// What the adapter connected last said of its side of the platform:
+    /// `connecting`, `connected`, `auth_failed`, `failed`.
+    pub adapter_state: Option<&'static str>,
+    /// Why the adapter connected in managed mode is not sent the secrets:
+    /// its connection is neither loopback nor TLS.
+    pub secrets_withheld: Option<String>,
+    /// What last kept the adapter from its platform, as it said, or that
+    /// the secrets were withheld; cleared once it connects to it.
     pub last_error: Option<String>,
     pub last_error_at: Option<DateTime<Utc>>,
     pub created_at: Option<DateTime<Utc>>,
@@ -448,6 +847,10 @@ async fn config_view(
     channel: &str,
     account: &ChannelAccount,
 ) -> ChatAppView {
+    let session = state
+        .channel_router
+        .session(&AccountKey::new(channel, &account.id))
+        .await;
     ChatAppView {
         channel: channel.to_string(),
         account_id: account.id.clone(),
@@ -467,10 +870,10 @@ async fn config_view(
         secrets: BTreeMap::new(),
         paused: false,
         revision: None,
-        connected: state
-            .channel_router
-            .is_live(&AccountKey::new(channel, &account.id))
-            .await,
+        connected: session.is_some(),
+        managed: false,
+        adapter_state: session.and_then(|s| s.state).map(ChannelState::as_str),
+        secrets_withheld: None,
         last_error: None,
         last_error_at: None,
         created_at: None,
@@ -502,6 +905,11 @@ async fn dashboard_view(
         }
     }
     let key = AccountKey::new(&row.channel, &row.account_id);
+    let session = if known && !shadowed {
+        state.channel_router.session(&key).await
+    } else {
+        None
+    };
     let fields = &row.fields;
     Ok(ChatAppView {
         channel: row.channel.clone(),
@@ -521,7 +929,13 @@ async fn dashboard_view(
         secrets,
         paused: fields.paused,
         revision: Some(row.revision),
-        connected: known && !shadowed && state.channel_router.is_live(&key).await,
+        connected: session.is_some(),
+        managed: session.as_ref().is_some_and(|s| s.managed),
+        adapter_state: session
+            .as_ref()
+            .and_then(|s| s.state)
+            .map(ChannelState::as_str),
+        secrets_withheld: session.and_then(|s| s.withheld),
         last_error: row.last_error.clone(),
         last_error_at: row.last_error_at,
         created_at: Some(row.created_at),
@@ -2325,5 +2739,757 @@ mod tests {
             .await,
             Err(ApiError::Conflict(_))
         ));
+    }
+
+    #[test]
+    fn an_adapter_s_error_is_kept_without_a_secret_in_any_form() {
+        use base64::Engine as _;
+        let secret = "s3cr3t/with+odd=chars".to_string();
+        let other = "0123456789abcdefOTHER".to_string();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&secret);
+        let text = format!(
+            "refused {secret}; ?k=s3cr3t%2Fwith%2Bodd%3Dchars ?k=s3cr3t%2fwith%2bodd%3dchars \
+             basic {b64}\nAuthorization: Bearer abc.def-ghi done; \
+             https://api.telegram.org/bot123456:AAH-x_y/getMe tenant t-g1044abcdEFGH_ij \
+             end {}...",
+            &other[..12]
+        );
+        let shown = shown_error(&text, &[secret.as_str(), other.as_str()]);
+        for leak in [
+            secret.as_str(),
+            "s3cr3t%2F",
+            "s3cr3t%2f",
+            b64.as_str(),
+            "abc.def-ghi",
+            "AAH-x_y",
+            "g1044abcd",
+            &other[..8],
+        ] {
+            assert!(!shown.contains(leak), "{leak}: {shown}");
+        }
+        assert!(shown.starts_with("refused [secret]; "), "{shown}");
+        assert!(shown.contains("Bearer [secret] done"), "{shown}");
+        assert!(shown.contains("[secret]/getMe"), "{shown}");
+        assert!(shown.ends_with("end [secret]..."), "{shown}");
+        assert!(!shown.contains('\n'), "{shown}");
+        // A start shorter than that is taken for a word.
+        assert_eq!(
+            shown_error("ends with 0123456", &[other.as_str()]),
+            "ends with 0123456"
+        );
+        assert_eq!(shown_error("", &[""]), "");
+        // Within Basic credentials, and in base64 of more than it, wherever
+        // in a group of three bytes it starts.
+        let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        let basic = shown_error(
+            &format!(
+                "401 for Authorization: Basic {}",
+                b64(&format!("cli_a1:{secret}"))
+            ),
+            &[secret.as_str()],
+        );
+        assert_eq!(basic, "401 for Authorization: Basic [secret]");
+        for id in ["ab:", "abc:", "a:"] {
+            let encoded = b64(&format!("{id}{secret}"));
+            let shown = shown_error(
+                &format!("refused credentials={encoded}; retry"),
+                &[secret.as_str()],
+            );
+            let middle = &encoded[encoded.len() / 2 - 6..encoded.len() / 2 + 6];
+            assert!(!shown.contains(middle), "{id}: {shown}");
+            assert!(
+                shown.contains("[secret]") && shown.ends_with("; retry"),
+                "{id}: {shown}"
+            );
+        }
+        let long = "x".repeat(MAX_ERROR_CHARS + 10);
+        assert_eq!(
+            shown_error(&long, &[]).chars().count(),
+            MAX_ERROR_CHARS + "...".len()
+        );
+        // What is read of it at most, where a character ends.
+        let wide = "\u{e9}".repeat(channel_router::MAX_STATUS_ERROR_BYTES);
+        let read = status_error(&wide);
+        assert!(read.len() <= channel_router::MAX_STATUS_ERROR_BYTES);
+        assert!(read.len() + 2 > channel_router::MAX_STATUS_ERROR_BYTES);
+        assert_eq!(status_error("short"), "short");
+    }
+
+    /// Adapters in managed mode (issue #519), over a real WebSocket.
+    mod managed {
+        use super::*;
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use lanting_proto::channel::ChannelFrame;
+        use std::net::SocketAddr;
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest as _};
+
+        const ROTATED: &str = "lark-app-secret-rotated-fedcba9876543210";
+
+        type Adapter = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        /// What the gateway logs, kept for the test to read.
+        #[derive(Clone, Default)]
+        struct Logged(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Logged {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self {
+                self.clone()
+            }
+        }
+
+        impl Logged {
+            fn text(&self) -> String {
+                String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+            }
+        }
+
+        /// The channel WebSocket of `state`, served on this host; seen as
+        /// coming from `peer` when given, as a request from the network.
+        async fn served(state: AppState, peer: Option<SocketAddr>) -> SocketAddr {
+            let mut router = axum::Router::new()
+                .route(
+                    "/api/v1/channel",
+                    axum::routing::get(crate::api::channel::handler),
+                )
+                .with_state(state);
+            if let Some(peer) = peer {
+                router = router.layer(axum::middleware::map_request(
+                    move |mut req: axum::extract::Request| async move {
+                        req.extensions_mut()
+                            .insert(axum::extract::ConnectInfo(peer));
+                        req
+                    },
+                ));
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+            });
+            addr
+        }
+
+        async fn connect(
+            addr: SocketAddr,
+            account: (&str, &str),
+            token: &str,
+            query: &str,
+            headers: &[(&'static str, &str)],
+        ) -> Result<Adapter, tungstenite::Error> {
+            let mut request = format!(
+                "ws://{addr}/api/v1/channel?channel={}&account={}{query}",
+                account.0, account.1
+            )
+            .into_client_request()
+            .expect("ws request");
+            request.headers_mut().insert(
+                "x-adapter-token",
+                tungstenite::http::HeaderValue::from_str(token).expect("token"),
+            );
+            for (name, value) in headers {
+                request.headers_mut().insert(
+                    *name,
+                    tungstenite::http::HeaderValue::from_str(value).expect("header"),
+                );
+            }
+            tokio_tungstenite::connect_async(request)
+                .await
+                .map(|(adapter, _)| adapter)
+        }
+
+        async fn next(adapter: &mut Adapter) -> ChannelFrame {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(10), adapter.next())
+                    .await
+                    .expect("a frame in time")
+                    .expect("open")
+                    .expect("read");
+                if let tungstenite::Message::Text(text) = message {
+                    return serde_json::from_str(&text).expect("a frame");
+                }
+            }
+        }
+
+        async fn settings(adapter: &mut Adapter) -> ChannelSettings {
+            match next(adapter).await {
+                ChannelFrame::Settings(settings) => settings,
+                other => panic!("expected settings, got {other:?}"),
+            }
+        }
+
+        async fn send(adapter: &mut Adapter, frame: &ChannelFrame) {
+            adapter
+                .send(tungstenite::Message::Text(
+                    serde_json::to_string(frame).expect("json").into(),
+                ))
+                .await
+                .expect("send");
+        }
+
+        /// Nothing comes before the answer to a ping.
+        async fn nothing_more(adapter: &mut Adapter) {
+            send(adapter, &ChannelFrame::Ping).await;
+            let frame = next(adapter).await;
+            assert!(matches!(frame, ChannelFrame::Pong), "{frame:?}");
+        }
+
+        /// A connection to the chat app `sales`: the commands, then what
+        /// else comes first.
+        async fn opened(
+            addr: SocketAddr,
+            token: &str,
+            query: &str,
+            headers: &[(&'static str, &str)],
+        ) -> Adapter {
+            let mut adapter = connect(addr, ("lark", "sales"), token, query, headers)
+                .await
+                .expect("the adapter connects");
+            let frame = next(&mut adapter).await;
+            assert!(matches!(frame, ChannelFrame::Commands(_)), "{frame:?}");
+            adapter
+        }
+
+        async fn put_secret(f: &Fixture, value: &str) -> SecretSet {
+            let Json(set) = set_secret(
+                State(f.state.clone()),
+                f.operator.clone(),
+                Path(("lark".into(), "sales".into(), "app_secret".into())),
+                Json(SecretValue {
+                    value: value.into(),
+                }),
+            )
+            .await
+            .expect("secret");
+            set
+        }
+
+        async fn change(f: &Fixture, change: ChatAppChange) -> ChatAppView {
+            let Json(view) = update(
+                State(f.state.clone()),
+                f.operator.clone(),
+                path("lark", "sales"),
+                Json(change),
+            )
+            .await
+            .expect("update");
+            view
+        }
+
+        async fn shown(f: &Fixture) -> ChatAppView {
+            view(&f.state, "lark", "sales").await.expect("view")
+        }
+
+        /// The view once `done` says so, within a few seconds.
+        async fn shown_when(f: &Fixture, done: impl Fn(&ChatAppView) -> bool) -> ChatAppView {
+            for _ in 0..100 {
+                let now = shown(f).await;
+                if done(&now) {
+                    return now;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("never so: {:?}", shown(f).await);
+        }
+
+        fn status(state: ChannelState, error: Option<&str>) -> ChannelFrame {
+            status_at(state, error, None)
+        }
+
+        fn status_at(
+            state: ChannelState,
+            error: Option<&str>,
+            revision: Option<u64>,
+        ) -> ChannelFrame {
+            ChannelFrame::Status(ChannelStatus {
+                account_id: "sales".into(),
+                state,
+                error: error.map(str::to_string),
+                revision,
+            })
+        }
+
+        /// Sessions of `account` wait once their first settings are
+        /// queued: told with the first, let go with the second.
+        fn hold(
+            account: &str,
+        ) -> (
+            std::sync::Arc<tokio::sync::Notify>,
+            std::sync::Arc<tokio::sync::Notify>,
+        ) {
+            let pair = (
+                std::sync::Arc::new(tokio::sync::Notify::new()),
+                std::sync::Arc::new(tokio::sync::Notify::new()),
+            );
+            crate::api::channel::OPENINGS_HELD
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), pair.clone());
+            pair
+        }
+
+        fn let_go(account: &str) {
+            crate::api::channel::OPENINGS_HELD
+                .lock()
+                .unwrap()
+                .remove(account);
+        }
+
+        async fn made(f: &Fixture, account: &str) -> String {
+            let (_, Json(made)) = create(
+                State(f.state.clone()),
+                f.operator.clone(),
+                Json(NewChatApp {
+                    account_id: account.into(),
+                    ..lark(Some(f.agent))
+                }),
+            )
+            .await
+            .expect("create");
+            let Json(_) = set_secret(
+                State(f.state.clone()),
+                f.operator.clone(),
+                Path(("lark".into(), account.into(), "app_secret".into())),
+                Json(SecretValue {
+                    value: APP_SECRET.into(),
+                }),
+            )
+            .await
+            .expect("secret");
+            made.adapter_token
+        }
+
+        /// A managed session of `account`, from its connection until it
+        /// waits as [`hold`] holds it.
+        async fn held_at_opening(
+            addr: SocketAddr,
+            account: &'static str,
+            token: String,
+            reached: &tokio::sync::Notify,
+        ) -> tokio::task::JoinHandle<Result<Adapter, tungstenite::Error>> {
+            let connecting = tokio::spawn(async move {
+                connect(addr, ("lark", account), &token, "&managed=true", &[]).await
+            });
+            tokio::time::timeout(Duration::from_secs(10), reached.notified())
+                .await
+                .expect("the session reads its first settings");
+            connecting
+        }
+
+        #[tokio::test]
+        async fn a_managed_adapter_is_sent_its_settings_and_secrets_only_over_loopback_or_tls() {
+            let logged = Logged::default();
+            let _logging = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_env_filter(tracing_subscriber::EnvFilter::new(
+                        "lanting_gateway=trace,lanting_db=trace",
+                    ))
+                    .with_writer(logged.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            let f = fixture().await;
+            let (_, Json(made)) = create(
+                State(f.state.clone()),
+                f.operator.clone(),
+                Json(lark(Some(f.agent))),
+            )
+            .await
+            .expect("create");
+            let token = made.adapter_token.clone();
+            let set = put_secret(&f, APP_SECRET).await;
+            let local = served(f.state.clone(), None).await;
+            let mut said = vec![serde_json::to_string(&made.chat_app).unwrap()];
+
+            // On loopback: the settings and the secret, right after the
+            // commands.
+            let mut adapter = opened(local, &token, "&managed=true", &[]).await;
+            let first = settings(&mut adapter).await;
+            assert_eq!(first.account_id, "sales");
+            assert_eq!(first.revision, u64::try_from(set.revision).unwrap());
+            assert_eq!(
+                Value::Object(first.settings.clone()),
+                json!({"app_id": "cli_a1", "domain": "feishu"})
+            );
+            assert_eq!(
+                first.secrets,
+                BTreeMap::from([("app_secret".to_string(), APP_SECRET.to_string())])
+            );
+            assert_eq!(first.withheld, None);
+            nothing_more(&mut adapter).await;
+            let now = shown(&f).await;
+            assert!(now.connected && now.managed, "{now:?}");
+            assert_eq!(now.secrets_withheld, None);
+
+            // Sent again as the settings change, and as a secret does; not
+            // for a change of who may use the bot.
+            change(
+                &f,
+                ChatAppChange {
+                    settings: Some(json!({"app_id": "cli_b2", "domain": "lark"})),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let second = settings(&mut adapter).await;
+            assert!(second.revision > first.revision);
+            assert_eq!(second.settings["app_id"], "cli_b2");
+            assert_eq!(second.secrets["app_secret"], APP_SECRET);
+            said.push(
+                serde_json::to_string(
+                    &change(
+                        &f,
+                        ChatAppChange {
+                            dm_policy: Some(DmPolicy::Allowlist),
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+                )
+                .unwrap(),
+            );
+            nothing_more(&mut adapter).await;
+            said.push(serde_json::to_string(&put_secret(&f, ROTATED).await).unwrap());
+            let third = settings(&mut adapter).await;
+            assert!(third.revision > second.revision);
+            assert_eq!(third.secrets["app_secret"], ROTATED);
+            nothing_more(&mut adapter).await;
+
+            // What the adapter says is the chat app's last error, without
+            // a secret it echoes; cleared once it connects.
+            send(&mut adapter, &status(ChannelState::Connecting, None)).await;
+            send(
+                &mut adapter,
+                &status(
+                    ChannelState::AuthFailed,
+                    Some(&format!("Lark refused app_secret {ROTATED}\n(code 10014)")),
+                ),
+            )
+            .await;
+            let failed = shown_when(&f, |v| v.last_error.is_some()).await;
+            assert_eq!(
+                failed.last_error.as_deref(),
+                Some("auth_failed: Lark refused app_secret [secret] (code 10014)")
+            );
+            assert!(failed.last_error_at.is_some());
+            assert_eq!(failed.adapter_state, Some("auth_failed"));
+            said.push(serde_json::to_string(&failed).unwrap());
+            send(&mut adapter, &status(ChannelState::Connected, None)).await;
+            let connected = shown_when(&f, |v| v.last_error.is_none()).await;
+            assert_eq!(connected.adapter_state, Some("connected"));
+            assert_eq!(connected.last_error_at, None);
+            adapter.close(None).await.expect("close");
+
+            // An adapter that does not ask gets what it always did.
+            let mut older = opened(local, &token, "", &[]).await;
+            nothing_more(&mut older).await;
+            let now = shown_when(&f, |v| !v.managed).await;
+            assert!(now.connected && now.adapter_state.is_none(), "{now:?}");
+            older.close(None).await.expect("close");
+
+            // From the network: the settings, without the secrets, and why.
+            let network = served(f.state.clone(), Some("192.0.2.7:40000".parse().unwrap())).await;
+            let mut far = opened(network, &token, "&managed=true", &[]).await;
+            let withheld = settings(&mut far).await;
+            assert!(withheld.secrets.is_empty());
+            assert_eq!(withheld.settings["app_id"], "cli_b2");
+            let why = withheld.withheld.clone().expect("why");
+            assert!(why.contains("192.0.2.7"), "{why}");
+            let now = shown_when(&f, |v| v.managed).await;
+            assert_eq!(now.secrets_withheld.as_deref(), Some(why.as_str()));
+            assert_eq!(
+                now.last_error,
+                Some(format!("secrets withheld: {why}")),
+                "{now:?}"
+            );
+            said.push(serde_json::to_string(&now).unwrap());
+            // A secret set changes nothing it is sent; a setting does.
+            put_secret(&f, APP_SECRET).await;
+            nothing_more(&mut far).await;
+            change(
+                &f,
+                ChatAppChange {
+                    settings: Some(json!({"app_id": "cli_c3"})),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let later = settings(&mut far).await;
+            assert!(later.secrets.is_empty() && later.withheld.is_some());
+            assert_eq!(later.settings["app_id"], "cli_c3");
+            far.close(None).await.expect("close");
+
+            // Through a proxy on this host: only one that says it took the
+            // connection over TLS.
+            let mut proxied = opened(
+                local,
+                &token,
+                "&managed=true",
+                &[("x-forwarded-for", "203.0.113.5")],
+            )
+            .await;
+            let plain = settings(&mut proxied).await;
+            assert!(plain.secrets.is_empty() && plain.withheld.is_some());
+            proxied.close(None).await.expect("close");
+            let mut tls = opened(
+                local,
+                &token,
+                "&managed=true",
+                &[
+                    ("x-forwarded-for", "203.0.113.5"),
+                    ("x-forwarded-proto", "https"),
+                ],
+            )
+            .await;
+            let over_tls = settings(&mut tls).await;
+            assert_eq!(over_tls.secrets["app_secret"], APP_SECRET);
+            assert_eq!(over_tls.withheld, None);
+            tls.close(None).await.expect("close");
+
+            let Json(all) = list(State(f.state.clone()), f.operator.clone())
+                .await
+                .expect("list");
+            said.push(serde_json::to_string(&all).unwrap());
+            said.extend(audit_details(&f.state).await);
+            said.push(logged.text());
+            assert!(
+                logged
+                    .text()
+                    .contains("sent a managed channel adapter its settings without the secrets"),
+                "the gateway's log is read"
+            );
+            for text in &said {
+                for secret in [APP_SECRET, ROTATED, token.as_str()] {
+                    assert!(!text.contains(secret), "a secret came out: {text}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn settings_changed_as_the_first_were_read_follow_them_and_never_go_before() {
+            let f = fixture().await;
+            let token = made(&f, "early").await;
+            let (reached, go) = hold("early");
+            let local = served(f.state.clone(), None).await;
+            let connecting = held_at_opening(local, "early", token, &reached).await;
+            // Changed after the first settings were read, before the session
+            // is managed: no session is sent them yet.
+            let Json(_) = update(
+                State(f.state.clone()),
+                f.operator.clone(),
+                path("lark", "early"),
+                Json(ChatAppChange {
+                    settings: Some(json!({"app_id": "cli_b2", "domain": "lark"})),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("update");
+            go.notify_one();
+            let_go("early");
+            let mut adapter = connecting.await.unwrap().expect("the adapter connects");
+            let frame = next(&mut adapter).await;
+            assert!(matches!(frame, ChannelFrame::Commands(_)), "{frame:?}");
+            let first = settings(&mut adapter).await;
+            assert_eq!(first.settings["app_id"], "cli_a1");
+            let newer = settings(&mut adapter).await;
+            assert!(newer.revision > first.revision);
+            assert_eq!(newer.settings["app_id"], "cli_b2");
+            assert_eq!(newer.secrets["app_secret"], APP_SECRET);
+            nothing_more(&mut adapter).await;
+            // The first ones are never sent after them.
+            let key = AccountKey::new("lark", "early");
+            let (tx, _) = f
+                .state
+                .channel_router
+                .managed_session(&key)
+                .await
+                .expect("managed");
+            assert!(!f.state.channel_router.send_settings(&key, &tx, first).await);
+            push_settings(&f.state, "lark", "early").await;
+            nothing_more(&mut adapter).await;
+        }
+
+        #[tokio::test]
+        async fn a_token_made_again_as_the_first_settings_are_read_lets_nothing_out() {
+            let f = fixture().await;
+            let token = made(&f, "renewed").await;
+            let (reached, go) = hold("renewed");
+            let local = served(f.state.clone(), None).await;
+            let connecting = held_at_opening(local, "renewed", token, &reached).await;
+            let Json(_) = regenerate_token(
+                State(f.state.clone()),
+                f.operator.clone(),
+                path("lark", "renewed"),
+            )
+            .await
+            .expect("a new token");
+            go.notify_one();
+            let_go("renewed");
+            let mut adapter = connecting.await.unwrap().expect("upgraded");
+            // Refused as it registers: closed, and not one frame went, the
+            // settings queued with their secret least of all.
+            loop {
+                match tokio::time::timeout(Duration::from_secs(10), adapter.next())
+                    .await
+                    .expect("closed in time")
+                {
+                    Some(Ok(tungstenite::Message::Text(text))) => {
+                        panic!("a frame went out: {text}")
+                    }
+                    Some(Ok(tungstenite::Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+            let key = AccountKey::new("lark", "renewed");
+            assert!(f.state.channel_router.session(&key).await.is_none());
+        }
+
+        #[tokio::test]
+        async fn what_an_adapter_says_is_kept_without_any_secret_it_was_sent_once_a_second() {
+            use base64::Engine as _;
+            let f = fixture().await;
+            let (_, Json(made)) = create(
+                State(f.state.clone()),
+                f.operator.clone(),
+                Json(lark(Some(f.agent))),
+            )
+            .await
+            .expect("create");
+            put_secret(&f, APP_SECRET).await;
+            let local = served(f.state.clone(), None).await;
+            let mut adapter = opened(local, &made.adapter_token, "&managed=true", &[]).await;
+            let first = settings(&mut adapter).await;
+            put_secret(&f, ROTATED).await;
+            let second = settings(&mut adapter).await;
+            assert_eq!(second.secrets["app_secret"], ROTATED);
+
+            // The secret it was sent before, and the one now, encoded.
+            let encoded = base64::engine::general_purpose::STANDARD.encode(ROTATED);
+            send(
+                &mut adapter,
+                &status_at(
+                    ChannelState::AuthFailed,
+                    Some(&format!(
+                        "old {APP_SECRET} new {encoded} cut {}",
+                        &ROTATED[..12]
+                    )),
+                    Some(second.revision),
+                ),
+            )
+            .await;
+            let failed = shown_when(&f, |v| v.last_error.is_some()).await;
+            assert_eq!(
+                failed.last_error.as_deref(),
+                Some("auth_failed: old [secret] new [secret] cut [secret]")
+            );
+            // Of the settings before: nothing.
+            send(
+                &mut adapter,
+                &status_at(ChannelState::Failed, Some("stale"), Some(first.revision)),
+            )
+            .await;
+            nothing_more(&mut adapter).await;
+            let now = shown(&f).await;
+            assert_eq!(now.adapter_state, Some("auth_failed"));
+            assert_eq!(now.last_error, failed.last_error);
+
+            // Within a second of a write, the next waits for it to pass, and
+            // is written though the adapter is gone by then.
+            let key = AccountKey::new("lark", "sales");
+            let held = f.state.channel_router.hold_writes(&key).await;
+            send(
+                &mut adapter,
+                &status_at(ChannelState::Connected, None, Some(second.revision)),
+            )
+            .await;
+            nothing_more(&mut adapter).await;
+            let now = shown(&f).await;
+            assert_eq!(now.adapter_state, Some("connected"));
+            assert_eq!(now.last_error, failed.last_error, "not written yet");
+            adapter.close(None).await.expect("close");
+            let gone = shown_when(&f, |v| v.adapter_state.is_none()).await;
+            assert_eq!(gone.last_error, failed.last_error, "not written yet");
+            drop(held);
+            let cleared = shown_when(&f, |v| v.last_error.is_none()).await;
+            assert_eq!(cleared.last_error_at, None);
+        }
+
+        #[tokio::test]
+        async fn config_toml_s_account_is_not_managed() {
+            let f = fixture().await;
+            let owner = f.state.bootstrap_user_id.to_string();
+            let token = "config-toml-adapter-token";
+            let sealed = f
+                .state
+                .keyring
+                .as_ref()
+                .unwrap()
+                .seal(token.as_bytes())
+                .await
+                .expect("seal");
+            creds::create(
+                &f.state.db,
+                NewCredential {
+                    scope: CredentialScope::User,
+                    scope_id: &owner,
+                    provider: "channel:lark",
+                    name: Some("sales"),
+                    api_key_ciphertext: &sealed,
+                    priority: 0,
+                    limits: json!({}),
+                },
+            )
+            .await
+            .expect("credential");
+            let mut channels = channel_router::Channels::new();
+            channels.insert(
+                "lark".into(),
+                ChannelEntry {
+                    accounts: vec![ChannelAccount {
+                        id: "sales".into(),
+                        adapter_token_ref: "secret:channel:lark:sales".into(),
+                        dm_policy: DmPolicy::Open,
+                        allow_from: Vec::new(),
+                        admins: Vec::new(),
+                        bot_username: None,
+                        group_policy: GroupPolicy::Off,
+                        allow_groups: Vec::new(),
+                    }],
+                },
+            );
+            let _ = f.state.channel_router.swap(ChannelTables {
+                channels,
+                ..Default::default()
+            });
+            let local = served(f.state.clone(), None).await;
+            match connect(local, ("lark", "sales"), token, "&managed=true", &[]).await {
+                Err(tungstenite::Error::Http(refused)) => {
+                    assert_eq!(refused.status(), tungstenite::http::StatusCode::CONFLICT);
+                }
+                other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+            }
+            let mut adapter = opened(local, token, "", &[]).await;
+            nothing_more(&mut adapter).await;
+        }
     }
 }

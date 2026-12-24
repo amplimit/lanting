@@ -238,8 +238,19 @@ impl Gateway {
 
     /// Connect as the adapter of the telegram account `bot`, with `token`.
     async fn adapter(&self, token: &str) -> Result<Adapter, tungstenite::Error> {
+        self.adapter_asking(token, "", &[]).await
+    }
+
+    /// [`Self::adapter`], asking for `query` on the upgrade (each with its
+    /// `&`), and with `headers`.
+    async fn adapter_asking(
+        &self,
+        token: &str,
+        query: &str,
+        headers: &[(&'static str, &str)],
+    ) -> Result<Adapter, tungstenite::Error> {
         let mut request = format!(
-            "{}/api/v1/channel?channel=telegram&account=bot",
+            "{}/api/v1/channel?channel=telegram&account=bot{query}",
             self.url.replacen("http", "ws", 1)
         )
         .into_client_request()
@@ -248,6 +259,12 @@ impl Gateway {
             "x-adapter-token",
             tungstenite::http::HeaderValue::from_str(token).expect("token header"),
         );
+        for (name, value) in headers {
+            request.headers_mut().insert(
+                *name,
+                tungstenite::http::HeaderValue::from_str(value).expect("header"),
+            );
+        }
         tokio_tungstenite::connect_async(request)
             .await
             .map(|(adapter, _)| adapter)
@@ -1034,6 +1051,126 @@ async fn chat_apps_from_the_dashboard_apply_without_a_restart() {
         gw.log()
     );
     refused_with(&gw, &token).await;
+}
+
+/// The next frame the gateway sends `adapter`.
+async fn next_frame(adapter: &mut Adapter) -> ChannelFrame {
+    loop {
+        let message = tokio::time::timeout(STEP, adapter.next())
+            .await
+            .expect("a frame in time")
+            .expect("open")
+            .expect("read");
+        if let tungstenite::Message::Text(text) = message {
+            return serde_json::from_str(&text).expect("a channel frame");
+        }
+    }
+}
+
+/// The commands, then the settings, as a managed adapter is sent them.
+async fn opened_managed(adapter: &mut Adapter) -> lanting_proto::channel::ChannelSettings {
+    let commands = next_frame(adapter).await;
+    assert!(
+        matches!(commands, ChannelFrame::Commands(_)),
+        "{commands:?}"
+    );
+    match next_frame(adapter).await {
+        ChannelFrame::Settings(settings) => settings,
+        other => panic!("expected the settings, got {other:?}"),
+    }
+}
+
+// Issue #519: an adapter in managed mode is sent its chat app's settings,
+// the secrets only over loopback (or TLS a trusted proxy took), and what it
+// says of its platform is the chat app's last error; no secret reaches the
+// gateway's log.
+#[tokio::test]
+async fn a_managed_adapter_gets_its_settings_and_the_log_keeps_no_secret() {
+    const PLATFORM_SECRET: &str = "654321:managed-bot-token-of-the-test";
+    let gw = Gateway::start("").await;
+    let agent_id = gw.create_agent("first", json!({})).await;
+    let made = gw
+        .request(
+            reqwest::Method::POST,
+            "/settings/chat-apps",
+            Some(json!({
+                "channel": "telegram",
+                "account_id": "bot",
+                "agent_id": agent_id.to_string(),
+                "dm_policy": "open",
+            })),
+        )
+        .await;
+    let token = made["adapter_token"].as_str().expect("token").to_string();
+    gw.request(
+        reqwest::Method::PUT,
+        "/settings/chat-apps/telegram/bot/secrets/bot_token",
+        Some(json!({ "value": PLATFORM_SECRET })),
+    )
+    .await;
+
+    let mut adapter = gw
+        .adapter_asking(&token, "&managed=true", &[])
+        .await
+        .expect("the managed adapter connects");
+    let settings = opened_managed(&mut adapter).await;
+    assert_eq!(settings.secrets["bot_token"], PLATFORM_SECRET);
+    assert_eq!(settings.withheld, None);
+    let failed = json!({
+        "kind": "status",
+        "account_id": "bot",
+        "state": "auth_failed",
+        "error": format!("Telegram answered 401 to {PLATFORM_SECRET}"),
+    });
+    adapter
+        .send(tungstenite::Message::Text(failed.to_string().into()))
+        .await
+        .expect("send");
+    gw.wait_until("the adapter's error is kept", STEP, async || {
+        let shown = gw
+            .request(
+                reqwest::Method::GET,
+                "/settings/chat-apps/telegram/bot",
+                None,
+            )
+            .await;
+        shown["last_error"] == "auth_failed: Telegram answered 401 to [secret]"
+    })
+    .await;
+    adapter.close(None).await.expect("close");
+
+    // Through a proxy that does not say it took the connection over TLS.
+    let mut proxied = gw
+        .adapter_asking(
+            &token,
+            "&managed=true",
+            &[("x-forwarded-for", "203.0.113.5")],
+        )
+        .await
+        .expect("the managed adapter connects");
+    let withheld = opened_managed(&mut proxied).await;
+    assert!(withheld.secrets.is_empty(), "{withheld:?}");
+    assert!(withheld.withheld.is_some());
+    proxied.close(None).await.expect("close");
+
+    let shown = gw
+        .request(reqwest::Method::GET, "/settings/chat-apps", None)
+        .await;
+    let audited = gw
+        .request(reqwest::Method::GET, "/settings/audit-log", None)
+        .await;
+    for text in [shown.to_string(), audited.to_string(), gw.log()] {
+        assert!(
+            !text.contains(PLATFORM_SECRET) && !text.contains(&token),
+            "a secret came out: {text}"
+        );
+    }
+    assert!(
+        gw.log()
+            .contains("sent a managed channel adapter its settings without the secrets"),
+        "{}",
+        gw.log()
+    );
 }
 
 #[tokio::test]

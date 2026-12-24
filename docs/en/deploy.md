@@ -61,7 +61,7 @@ allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000", "https://la
 ```
 # Caddy
 lanting.example.com {
-    # Caddy sets X-Forwarded-For to the client's address itself.
+    # Caddy sets X-Forwarded-For to the client's address, and X-Forwarded-Proto, itself.
     reverse_proxy 127.0.0.1:3000 {
         header_up -X-Forwarded-Prefix
     }
@@ -95,11 +95,15 @@ server {
         # the client sent in these headers, and the gateway trusts this host.
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Real-IP $remote_addr;
+        # Whether the client came over TLS, for chat apps' adapters: set here,
+        # overwriting what the client or a CDN sent, never passed on.
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 1h;
     }
     # Webhooks, if you use them, on the gateway's listen address.
     location /schen/hooks/ {
         proxy_pass http://127.0.0.1:8080/hooks/;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Prefix "";
     }

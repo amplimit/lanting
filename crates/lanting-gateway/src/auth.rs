@@ -313,6 +313,86 @@ pub fn client_address(
     Some(vouched)
 }
 
+/// How a request reached the gateway, where no one between could read it
+/// ([`private_transport`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// Straight from this host.
+    Loopback,
+    /// Through a trusted proxy that took it over TLS.
+    Tls,
+}
+
+/// The headers a proxy adds to a request it passes on.
+const FORWARDING: &[&str] = &[
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+];
+
+/// Whether the gateway may send secrets in answer to a request (issue
+/// #519): it came from this host's loopback, passed on by no proxy; or a
+/// proxy it trusts ([`trusted_peer`]) passed it on and says, in
+/// `X-Forwarded-Proto`, that every hop before took it over TLS (`https`).
+/// The gateway serves plain HTTP itself, so a request from anywhere else
+/// went over the network unencrypted. Why not, as the operator should read
+/// it, otherwise.
+///
+/// # Errors
+///
+/// The request may have been read on its way.
+pub fn private_transport(
+    proxies: Option<&[IpCidr]>,
+    peer: Option<IpAddr>,
+    headers: &HeaderMap,
+) -> Result<Transport, String> {
+    let Some(peer) = peer.map(|p| p.to_canonical()) else {
+        return Err("the gateway cannot tell where the connection came from".into());
+    };
+    let forwarded = FORWARDING.iter().any(|name| headers.contains_key(*name));
+    if !forwarded {
+        return if peer.is_loopback() {
+            Ok(Transport::Loopback)
+        } else {
+            Err(format!(
+                "the connection came from {peer} over plain HTTP, neither loopback nor TLS"
+            ))
+        };
+    }
+    if !trusted_peer(proxies, peer) {
+        return Err(format!(
+            "the connection was passed on by {peer}, which is not a proxy the gateway trusts \
+             (trust_header.allowed_proxies), so what it says of TLS is not taken"
+        ));
+    }
+    let mut schemes = Vec::new();
+    for value in headers.get_all("x-forwarded-proto") {
+        let Ok(value) = value.to_str() else {
+            return Err("the proxy's X-Forwarded-Proto is not text".into());
+        };
+        schemes.extend(value.split(',').map(str::trim));
+    }
+    if schemes.is_empty() {
+        return Err(
+            "the proxy that passed the connection on did not say it took it over TLS \
+             (no X-Forwarded-Proto: https)"
+                .into(),
+        );
+    }
+    match schemes
+        .iter()
+        .find(|s| !s.eq_ignore_ascii_case("https") && !s.eq_ignore_ascii_case("wss"))
+    {
+        None => Ok(Transport::Tls),
+        Some(plain) => Err(format!(
+            "the proxy that passed the connection on took it without TLS (X-Forwarded-Proto: \
+             {plain})"
+        )),
+    }
+}
+
 /// The client address of a request ([`client_address`]); `None` where the
 /// connection has none, as in tests.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1152,6 +1232,103 @@ pub(crate) mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().expect("address")
+    }
+
+    #[test]
+    fn secrets_go_only_over_loopback_or_tls_a_trusted_proxy_took() {
+        let this_host = None;
+        let none = HeaderMap::new();
+        for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert_eq!(
+                private_transport(this_host, Some(ip(peer)), &none),
+                Ok(Transport::Loopback),
+                "{peer}"
+            );
+        }
+        assert!(private_transport(this_host, None, &none).is_err());
+        // Straight from the network: the gateway serves plain HTTP.
+        let tls = forwarded(&[("x-forwarded-proto", "https")]);
+        for headers in [&none, &tls] {
+            let refused = private_transport(this_host, Some(ip("192.0.2.8")), headers)
+                .expect_err("plain HTTP from the network");
+            assert!(refused.contains("192.0.2.8"), "{refused}");
+        }
+        // Through a proxy on this host: what it says of TLS.
+        assert_eq!(
+            private_transport(this_host, Some(ip("127.0.0.1")), &tls),
+            Ok(Transport::Tls)
+        );
+        for lines in [
+            vec![("x-forwarded-for", "203.0.113.5")],
+            vec![("x-real-ip", "203.0.113.5")],
+            vec![("forwarded", "for=203.0.113.5;proto=https")],
+            vec![("x-forwarded-proto", "http")],
+            vec![("x-forwarded-proto", "https, http")],
+            vec![
+                ("x-forwarded-proto", "https"),
+                ("x-forwarded-proto", "http"),
+            ],
+            vec![
+                ("x-forwarded-for", "203.0.113.5"),
+                ("x-forwarded-proto", ""),
+            ],
+        ] {
+            assert!(
+                private_transport(this_host, Some(ip("127.0.0.1")), &forwarded(&lines)).is_err(),
+                "{lines:?}"
+            );
+        }
+        assert_eq!(
+            private_transport(
+                this_host,
+                Some(ip("::1")),
+                &forwarded(&[
+                    ("x-forwarded-for", "203.0.113.5, 10.0.0.2"),
+                    ("x-forwarded-proto", "https, HTTPS"),
+                ])
+            ),
+            Ok(Transport::Tls)
+        );
+        // Forwarded is not read, X-Forwarded-Proto beside it is.
+        assert_eq!(
+            private_transport(
+                this_host,
+                Some(ip("127.0.0.1")),
+                &forwarded(&[
+                    ("forwarded", "for=203.0.113.5;proto=http"),
+                    ("x-forwarded-proto", "https"),
+                ])
+            ),
+            Ok(Transport::Tls)
+        );
+        // A scheme that is not text is not https.
+        let mut binary = HeaderMap::new();
+        binary.append(
+            "x-forwarded-proto",
+            axum::http::HeaderValue::from_bytes(b"https\xff").expect("bytes"),
+        );
+        let refused =
+            private_transport(this_host, Some(ip("127.0.0.1")), &binary).expect_err("not text");
+        assert!(refused.contains("not text"), "{refused}");
+
+        // Behind proxies of trust_header: only theirs.
+        let proxies = trusted_proxies(&["10.0.0.0/8".to_string()]).expect("cidr");
+        let behind = Some(proxies.as_slice());
+        assert_eq!(
+            private_transport(behind, Some(ip("10.0.0.2")), &tls),
+            Ok(Transport::Tls)
+        );
+        assert!(private_transport(behind, Some(ip("10.0.0.2")), &none).is_err());
+        let untrusted = private_transport(behind, Some(ip("192.0.2.8")), &tls)
+            .expect_err("not a trusted proxy");
+        assert!(untrusted.contains("192.0.2.8"), "{untrusted}");
+        // This host is not among them: straight from it still is loopback,
+        // and what it says of TLS is not taken.
+        assert_eq!(
+            private_transport(behind, Some(ip("127.0.0.1")), &none),
+            Ok(Transport::Loopback)
+        );
+        assert!(private_transport(behind, Some(ip("127.0.0.1")), &tls).is_err());
     }
 
     #[test]
