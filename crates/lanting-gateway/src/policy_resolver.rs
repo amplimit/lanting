@@ -408,9 +408,12 @@ pub async fn clamps(db: &SqlitePool, owner: UserId, multi_user: bool) -> bool {
 /// 512 MiB. Drift fix.
 ///
 /// The MCP servers of the packs enabled for the agent are added as
-/// [`add_pack_servers`] says, by the packs installed now.
+/// [`add_pack_servers`] says, by the packs installed now. An agent's start
+/// resolves its policy by the packs whose mounts it gets instead
+/// ([`crate::packs::AgentMounts::packs`]), for the spawner and the Welcome.
 pub async fn for_session(db: &SqlitePool, agent: &Agent, multi_user: bool) -> Policy {
-    resolve(db, agent, multi_user, INSTALLED_PACKS.get()).await
+    let packs = INSTALLED_PACKS.get().map(crate::packs::Packs::snapshot);
+    resolve(db, agent, multi_user, packs.as_deref()).await
 }
 
 /// [`for_session`], by the installed packs `packs` (none without them).
@@ -418,7 +421,7 @@ pub async fn resolve(
     db: &SqlitePool,
     agent: &Agent,
     multi_user: bool,
-    packs: Option<&crate::packs::Packs>,
+    packs: Option<&crate::packs::Installed>,
 ) -> Policy {
     let multi_user = clamps(db, agent.owner_id, multi_user).await;
     let (mut owner, lists_read) = owner_policy(db, agent).await;
@@ -474,49 +477,59 @@ pub fn runs_alike(server: &McpServerConfig, other: &McpServerConfig) -> bool {
 }
 
 /// `policy`, the agent's as resolved, with the MCP servers of the packs
-/// enabled for it (`config.packs`, issue #520) that `packs` has installed,
-/// by their manifests as installed now: a pack no longer installed gives
-/// none, and one updated gives its new servers. Nothing of them is in the
-/// agent's own policy, so disabling a pack takes them away at the next
-/// resolution, and a server the owner's policy stops giving is gone too.
+/// enabled for it (`config.packs`, issue #520) that are installed
+/// (`packs`), by their manifests there: a pack not installed gives none,
+/// and one updated its new servers. Nothing of them is in the agent's own
+/// policy, so disabling a pack takes them away at the next resolution, and
+/// a server the owner's policy stops giving is gone too.
 ///
 /// A pack's server is added where `policy` has no server of its name: one
 /// it has, the agent's own or its owner's, is the one that runs, and runs
-/// as it is. It is added with the owner's chats off, whatever the pack
-/// says: only an entry of the agent's own policy gives a server them, and
-/// such an entry is in `policy` already. Where the agent is held to its
-/// owner's policy `owner` (`clamped`), a server runs only if `owner` lists
-/// one of its name, on, that runs as the pack's does, the owner's chats
-/// aside ([`runs_alike`]), as with the agent's own servers: then it is that
-/// entry, with the owner's chats off. Whether MCP is on for the agent is
-/// left as `policy` has it.
+/// as it is, but for the owner's chats where it runs as the pack's does,
+/// the owner's chats aside ([`runs_alike`]): they are off unless the
+/// agent's own policy gives them, with an entry of its own that runs as
+/// this one (a server with them that is not the agent's own does not
+/// start). It is added with the owner's chats off, whatever the pack says.
+/// Where the agent is held to its owner's policy `owner` (`clamped`), a
+/// server is added only if `owner` lists one of its name, on, that runs as
+/// the pack's does, as with the agent's own servers: then it is that entry,
+/// with the owner's chats off. Whether MCP is on for the agent is left as
+/// `policy` has it.
 pub fn add_pack_servers(
     policy: &mut Policy,
     owner: &Policy,
     clamped: bool,
     config: &serde_json::Value,
-    packs: &crate::packs::Packs,
+    packs: &crate::packs::Installed,
 ) {
+    let own: std::collections::HashMap<String, McpServerConfig> = config
+        .pointer("/policy/mcp_servers")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
     for name in crate::api::packs::enabled_of(config).into_keys() {
-        let Some(record) = packs.record(&name) else {
+        let Some(record) = packs.get(&name) else {
             continue;
         };
-        for (server, wanted) in record.manifest.mcp_servers {
-            if policy.mcp_servers.contains_key(&server) {
+        for (server, wanted) in &record.manifest.mcp_servers {
+            if let Some(there) = policy.mcp_servers.get_mut(server) {
+                let mine = own.get(server).is_some_and(|mine| mine.runs_as(there));
+                if there.chats && !mine && runs_alike(there, wanted) {
+                    there.chats = false;
+                }
                 continue;
             }
             let mut put = if clamped {
-                match owner.mcp_servers.get(&server) {
-                    Some(granted) if granted.enabled && runs_alike(granted, &wanted) => {
+                match owner.mcp_servers.get(server) {
+                    Some(granted) if granted.enabled && runs_alike(granted, wanted) => {
                         granted.clone()
                     }
                     _ => continue,
                 }
             } else {
-                wanted
+                wanted.clone()
             };
             put.chats = false;
-            policy.mcp_servers.insert(server, put);
+            policy.mcp_servers.insert(server.clone(), put);
         }
     }
 }

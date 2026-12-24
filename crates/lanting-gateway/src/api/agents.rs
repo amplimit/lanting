@@ -668,8 +668,10 @@ pub(crate) async fn start_agent(
         .await
         .map_err(|e| not_spawned(e.into()))?;
 
-        // Once, for both the spawner and the Welcome: packs installed or
-        // removed meanwhile apply to this agent's next start.
+        // Once, for both the spawner and the Welcome: packs installed,
+        // updated or removed meanwhile apply to this agent's next start. Its
+        // policy is resolved by the same packs, here and for the Welcome,
+        // so the MCP servers of its packs are of the files it has mounted.
         let mounts = state.mounts.for_agent().await;
         let cfg = AgentSpawnConfig {
             agent_id: id,
@@ -686,9 +688,13 @@ pub(crate) async fn start_agent(
             host_id_slot: Some(host_id_slot),
             link_slot: Some(link_slot),
         };
-        let policy =
-            policy_resolver::for_session(&state.db, &agent_row, state.trusted_proxies.is_some())
-                .await;
+        let policy = policy_resolver::resolve(
+            &state.db,
+            &agent_row,
+            state.trusted_proxies.is_some(),
+            Some(&*mounts.packs),
+        )
+        .await;
 
         let handle = state.spawner.spawn(&cfg, &policy).await.map_err(|e| {
             tracing::error!(agent_id = %id, error = %e, "spawner.spawn failed");

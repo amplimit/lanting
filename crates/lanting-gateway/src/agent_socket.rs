@@ -722,6 +722,13 @@ async fn handle_connection(
         .await
         .with_context(|| format!("refusing connection for agent {agent_id}"))?;
 
+    // What this instance was spawned with, whatever packs were installed,
+    // updated or removed since.
+    let Some(mounts) = ctx.registry.mounts_of(agent_id, &tx).await else {
+        ctx.registry.detach(agent_id, &tx).await;
+        anyhow::bail!("agent {agent_id}: another instance took this one's place");
+    };
+
     // 2. Resolve policy + send Welcome.
     //
     //    Policy is data, not code. The runtime builds its tool
@@ -759,8 +766,11 @@ async fn handle_connection(
             let name = Some(agent.name.clone());
             // for_session walks per-agent override → user/team
             // merged → default. Same chain used at spawn time so
-            // cgroup limits and tool registry stay consistent.
-            let mut policy = policy_resolver::for_session(&ctx.db, &agent, ctx.multi_user).await;
+            // cgroup limits and tool registry stay consistent, and by the
+            // packs the spawn did, whose files the instance has mounted.
+            let mut policy =
+                policy_resolver::resolve(&ctx.db, &agent, ctx.multi_user, Some(&*mounts.packs))
+                    .await;
             // The model that titles chats, as the runtime uses it.
             policy.chat_titles.model = title_model(&policy, &ctx.models.load());
             let gateway_tools = gateway_tools_for(&ctx, &agent, &policy).await;
@@ -816,12 +826,6 @@ async fn handle_connection(
         }
     };
     let (secrets, own_mcp_servers) = secrets;
-    // What this instance was spawned with, whatever packs were installed
-    // or removed since.
-    let Some(mounts) = ctx.registry.mounts_of(agent_id, &tx).await else {
-        ctx.registry.detach(agent_id, &tx).await;
-        anyhow::bail!("agent {agent_id}: another instance took this one's place");
-    };
 
     let session_token = Uuid::now_v7().to_string();
     let welcome = GatewayToAgent::Welcome {
@@ -8613,6 +8617,90 @@ mod tests {
             ]
         );
         assert_eq!(welcome.1, [("/dev/shm".to_string(), 1024)]);
+    }
+
+    #[tokio::test]
+    async fn the_welcome_gives_the_mcp_servers_of_the_packs_the_agent_was_spawned_with() {
+        use crate::packs::tests::{Host, installed, manifest};
+
+        let ctx = ctx_with(false, false).await;
+        let owner = create_user(&ctx.db, NewUser { display_name: "o" })
+            .await
+            .expect("user")
+            .id;
+        // The operator's own agent, not held to a role.
+        lanting_db::repo::logins::set_operator(&ctx.db, owner, true)
+            .await
+            .expect("operator");
+        let agent = create_agent(
+            &ctx.db,
+            NewAgent {
+                owner_id: owner,
+                team_id: None,
+                name: "a",
+                config: serde_json::json!({"packs": {"tool": {
+                    "version": "0.1.0",
+                    "enabled_at": "2026-12-24T09:30:00Z",
+                    "enabled_by": "operator",
+                }}}),
+            },
+        )
+        .await
+        .expect("create agent");
+        let host = Host::new();
+        host.make("/opt/lanting/tool");
+        let of = |args: &str| {
+            installed(&manifest(
+                "tool",
+                "",
+                &format!(
+                    "[[mounts]]\npath = \"/opt/lanting/tool\"\n\n\
+                     [mcp_servers.tool]\nbinary = \"tool\"\nargs = [\"{args}\"]\n"
+                ),
+            ))
+            .text()
+            .expect("record")
+        };
+        host.install("tool", &of("old"));
+        let mounts = crate::packs::Mounts::new(Vec::new(), Vec::new(), host.packs());
+        // As `start_agent` does.
+        let spawned = mounts.for_agent().await;
+        ctx.registry
+            .register_with_mounts(AgentHandle::new(agent.id, 1), Arc::clone(&spawned))
+            .await;
+        // Updated after the spawn, before the runtime said Hello: its
+        // files, mounted, are the old ones still.
+        host.install("tool", &of("new"));
+        assert!(mounts.packs.reload());
+
+        let (_, reply) = hello(&ctx, agent.id).await;
+
+        let Some(GatewayToAgent::Welcome {
+            policy,
+            extra_mounts,
+            ..
+        }) = reply
+        else {
+            panic!("no Welcome");
+        };
+        assert_eq!(policy.mcp_servers["tool"].args, ["old"]);
+        assert!(!policy.mcp_servers["tool"].chats);
+        assert_eq!(
+            extra_mounts.into_iter().map(|m| m.path).collect::<Vec<_>>(),
+            ["/opt/lanting/tool"]
+        );
+        let now = crate::policy_resolver::resolve(
+            &ctx.db,
+            &agent,
+            false,
+            Some(&*mounts.packs.snapshot()),
+        )
+        .await;
+        assert_eq!(
+            now.mcp_servers["tool"].args,
+            ["new"],
+            "the agent's next start gets the new ones"
+        );
     }
 
     #[tokio::test]

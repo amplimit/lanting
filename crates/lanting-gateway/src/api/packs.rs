@@ -4,10 +4,12 @@
 //! installs nothing.
 //!
 //! - `GET /settings/packs`: the installed packs, their settings with the
-//!   values their files give them, and the agents each is enabled for; and
-//!   the packs agents have enabled that are no longer installed.
+//!   values their files give them, and the agents each is enabled for, with
+//!   the pack's MCP servers that do not run for each and why; and the packs
+//!   agents have enabled that are no longer installed.
 //! - `PUT /settings/packs/{name}/settings`: set some of a pack's settings,
-//!   in the files its tools read on their next command.
+//!   in the files its tools read on their next command, while no `lanting
+//!   pack` changes the pack.
 //! - `PUT /agents/{id}/packs/{name}`: enable an installed pack for an agent:
 //!   its skills placed in the agent's workspace, the agent's limits raised
 //!   to the pack's least where they are lower, MCP turned on in its own
@@ -20,7 +22,8 @@
 //!   or a server of the pack's the role does not list as the pack has it,
 //!   is refused, saying which; so is a least above `[agents]
 //!   memory_total_mb`, and a server of the same name that runs otherwise,
-//!   of the agent's own or of another pack enabled for it.
+//!   of the agent's own, of another pack enabled for it, or of its owner's
+//!   policy where that is the agent's.
 //! - `DELETE /agents/{id}/packs/{name}`: disable it: the skills enabling
 //!   placed taken out (to `.archive/`, as removed skills are), the pack's
 //!   MCP servers gone with it, the limits and `can_use_mcp` left as they
@@ -114,6 +117,11 @@ pub struct AgentUsing {
     /// Enabled at another version than the one installed: its skills are
     /// that version's until the pack is disabled and enabled again.
     pub outdated: bool,
+    /// The pack's MCP servers that do not run for the agent, and why, as
+    /// its policy is resolved now: such as one of the same name, the
+    /// agent's own, its owner's or another pack's, that runs in its place.
+    /// None for a pack not installed, which gives no servers.
+    pub mcp_servers_off: BTreeMap<String, String>,
 }
 
 /// One of a pack's MCP servers.
@@ -279,25 +287,49 @@ pub async fn list(
 }
 
 async fn view(state: &AppState) -> Result<PacksView, ApiError> {
-    let records = state.mounts.packs.records();
+    let installed = state.mounts.packs.snapshot();
+    let multi_user = state.trusted_proxies.is_some();
     let mut using: BTreeMap<String, Vec<AgentUsing>> = BTreeMap::new();
     for agent in repo::list_all(&state.db).await? {
-        for (name, enabled) in enabled_of(&agent.config) {
-            let installed = records.iter().find(|r| r.manifest.name == name);
+        let enabled = enabled_of(&agent.config);
+        let gives_servers = enabled.keys().any(|name| {
+            installed
+                .get(name)
+                .is_some_and(|record| !record.manifest.mcp_servers.is_empty())
+        });
+        // Resolved once for the agent, for all its packs.
+        let resolved = if gives_servers {
+            let clamped = policy_resolver::clamps(&state.db, agent.owner_id, multi_user).await;
+            let policy =
+                policy_resolver::resolve(&state.db, &agent, multi_user, Some(&*installed)).await;
+            let own = crate::secrets::own_mcp_servers(&agent.config, &policy);
+            Some((policy, own, clamped))
+        } else {
+            None
+        };
+        for (name, enabled) in enabled {
+            let record = installed.get(&name);
+            let mcp_servers_off = match (record, &resolved) {
+                (Some(record), Some((policy, own, clamped))) => {
+                    servers_off(policy, own, &record.manifest.mcp_servers, *clamped)
+                }
+                _ => BTreeMap::new(),
+            };
             using.entry(name).or_default().push(AgentUsing {
                 id: agent.id.to_string(),
                 name: agent.name.clone(),
                 owner_id: agent.owner_id.to_string(),
-                outdated: installed.is_some_and(|r| r.manifest.version != enabled.version),
+                outdated: record.is_some_and(|r| r.manifest.version != enabled.version),
                 version: enabled.version,
                 enabled_at: enabled.enabled_at,
+                mcp_servers_off,
             });
         }
     }
     let host = state.mounts.packs.clone();
     let mut views = tokio::task::spawn_blocking(move || {
-        records
-            .iter()
+        installed
+            .values()
             .map(|record| pack_view(&host, record))
             .collect::<Vec<_>>()
     })
@@ -352,8 +384,10 @@ fn pack_view(host: &packs::Packs, record: &InstalledPack) -> PackView {
 }
 
 /// `PUT /settings/packs/{name}/settings`: a JSON object of the settings to
-/// change and their values; the others are left as they are. Audited with
-/// the names of the settings set, never their values.
+/// change and their values; the others are left as they are. Written while
+/// no `lanting pack` changes the pack, by its record as it is then
+/// ([`packs::Packs::set_settings`]): one updated since this began is
+/// refused. Audited with the names of the settings set, never their values.
 pub async fn settings_put(
     State(state): State<AppState>,
     user: AuthedUser,
@@ -361,24 +395,34 @@ pub async fn settings_put(
     Json(values): Json<BTreeMap<String, SettingValue>>,
 ) -> Result<Json<PackView>, ApiError> {
     user.must_operate("a pack's settings")?;
-    let record = state.mounts.packs.record(&name).ok_or(ApiError::NotFound)?;
+    let seen = state.mounts.packs.record(&name).ok_or(ApiError::NotFound)?;
     if values.is_empty() {
         return Err(ApiError::BadRequest("no setting given".into()));
     }
-    packs::check_settings(&record.manifest, &values).map_err(ApiError::BadRequest)?;
+    let set: Vec<String> = values.keys().cloned().collect();
+    let record = {
+        let _changing = CHANGING.lock().await;
+        let host = state.mounts.packs.clone();
+        let wanted = name.clone();
+        tokio::task::spawn_blocking(move || host.set_settings(&wanted, &seen, &values))
+            .await
+            .map_err(joined)?
+    };
+    let record = record.map_err(|refused| match refused {
+        packs::SettingsRefused::Gone => ApiError::NotFound,
+        packs::SettingsRefused::Updated(now) => ApiError::Conflict(format!(
+            "the {name} pack was updated to {now} meanwhile: look at its settings again"
+        )),
+        packs::SettingsRefused::Invalid(why) => ApiError::BadRequest(why),
+        packs::SettingsRefused::NotWritten(why) => {
+            ApiError::Conflict(format!("the settings were not written: {why}"))
+        }
+    })?;
     let details = json!({
         "pack": name,
         "version": record.manifest.version,
-        "settings": values.keys().collect::<Vec<_>>(),
+        "settings": set,
     });
-    {
-        let _changing = CHANGING.lock().await;
-        let host = state.mounts.packs.clone();
-        tokio::task::spawn_blocking(move || host.write_settings(&record.manifest, &values))
-            .await
-            .map_err(joined)?
-            .map_err(|why| ApiError::Conflict(format!("the settings were not written: {why}")))?;
-    }
     audit::record_user_action(&state.db, user.id, "pack.settings.changed", details).await;
     view(&state)
         .await?
@@ -673,7 +717,8 @@ pub fn why_off(
     };
     if !policy_resolver::runs_alike(runs, wanted) {
         return Some(
-            "another MCP server of this name, the agent's own or its owner's, runs in its place"
+            "another MCP server of this name, the agent's own, its owner's or another pack's, \
+             runs in its place"
                 .into(),
         );
     }
@@ -691,6 +736,87 @@ pub fn why_off(
         );
     }
     None
+}
+
+/// Those of the MCP servers `servers` of a pack that do not run for an
+/// agent whose policy, resolved, is `policy`, and why ([`why_off`]).
+pub fn servers_off(
+    policy: &Policy,
+    own: &[String],
+    servers: &BTreeMap<String, McpServerConfig>,
+    clamped: bool,
+) -> BTreeMap<String, String> {
+    servers
+        .iter()
+        .filter_map(|(server, wanted)| {
+            why_off(policy, own, server, wanted, clamped).map(|why| (server.clone(), why))
+        })
+        .collect()
+}
+
+/// The first of the MCP servers `servers` of the pack `pack` that a server
+/// of the same name of `policy`, the agent's as resolved before the pack is
+/// enabled, would run in the place of: one that does not run as the pack's
+/// does, the owner's chats aside ([`policy_resolver::runs_alike`]). Those of
+/// the agent's own policy and of the other packs enabled for it are
+/// refused before ([`check_servers`]), and an owner's role that holds the
+/// agent runs only what it lists as the pack has it ([`mcp_short`]): this
+/// is the owner's, given an agent not held to it, whose own policy lists no
+/// MCP servers of its own.
+pub fn owner_shadows(
+    policy: &Policy,
+    servers: &BTreeMap<String, McpServerConfig>,
+    pack: &str,
+) -> Result<(), String> {
+    for (name, server) in servers {
+        if policy
+            .mcp_servers
+            .get(name)
+            .is_some_and(|there| !policy_resolver::runs_alike(there, server))
+        {
+            return Err(format!(
+                "the owner's policy gives the agent an MCP server named {name} that is not the \
+                 {pack} pack's, which would run in its place: rename or remove it in the \
+                 owner's role first"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Why the MCP servers `servers`, to be written as the agent's own (its MCP
+/// settings), are refused for the agent whose config is `current`: one of
+/// them has the name of an MCP server of a pack enabled for it, as
+/// installed (`installed`), and does not run as the pack's does, the
+/// owner's chats aside ([`policy_resolver::runs_alike`]), so it would run
+/// in the pack's place. One the agent has already as it is now is not
+/// refused, so that the others may still be changed.
+pub fn own_shadows(
+    current: &Value,
+    installed: &packs::Installed,
+    servers: &HashMap<String, McpServerConfig>,
+) -> Result<(), String> {
+    let before = own_servers(current).ok().flatten().unwrap_or_default();
+    for pack in enabled_of(current).into_keys() {
+        let Some(record) = installed.get(&pack) else {
+            continue;
+        };
+        for (name, theirs) in &record.manifest.mcp_servers {
+            let Some(mine) = servers.get(name) else {
+                continue;
+            };
+            let kept = before.get(name).is_some_and(|old| old.runs_as(mine));
+            if !kept && !policy_resolver::runs_alike(mine, theirs) {
+                return Err(format!(
+                    "the {pack} pack, enabled for the agent, has an MCP server named {name}, \
+                     and this one does not run as the pack's does, so it would run in the \
+                     pack's place: name it otherwise, or have the gateway's operator disable \
+                     the pack for the agent first"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The agent's config `current`, as it is when it is written, with the pack
@@ -881,18 +1007,20 @@ pub async fn enable(
             )));
         }
     }
-    let installed = &state.mounts.packs;
+    let installed = state.mounts.packs.snapshot();
     let others: BTreeMap<String, BTreeMap<String, McpServerConfig>> = enabled_of(&agent.config)
         .into_keys()
         .filter_map(|other| {
             installed
-                .record(&other)
-                .map(|record| (other, record.manifest.mcp_servers))
+                .get(&other)
+                .map(|record| (other, record.manifest.mcp_servers.clone()))
         })
         .collect();
     let own = own_servers(&agent.config)?.unwrap_or_default();
     let servers =
         check_servers(&own, &others, &manifest.mcp_servers, &name).map_err(ApiError::Conflict)?;
+    let before = policy_resolver::resolve(&state.db, &agent, multi_user, Some(&*installed)).await;
+    owner_shadows(&before, &manifest.mcp_servers, &name).map_err(ApiError::Conflict)?;
 
     let workspace = crate::api::agents::workspace_for(&state, agent.id);
     let placed = if skills.is_empty() {
@@ -922,6 +1050,11 @@ pub async fn enable(
     // made to it meanwhile stays.
     let mut done: Option<(Vec<Limit>, bool)> = None;
     let written = repo::update_config(&state.db, agent.id, None, |current| {
+        // The agent's own servers as they are now: one of the same name
+        // added meanwhile (its MCP settings) is refused as it would have
+        // been before.
+        let own = own_servers(current)?.unwrap_or_default();
+        check_servers(&own, &others, &manifest.mcp_servers, &name).map_err(ApiError::Conflict)?;
         let (config, raised, turned_on) = enabled_config(
             current,
             &owner,
@@ -947,15 +1080,9 @@ pub async fn enable(
     };
     let (raised, mcp_turned_on) = done.unwrap_or_default();
 
-    let after = policy_resolver::resolve(&state.db, &updated, multi_user, Some(installed)).await;
+    let after = policy_resolver::resolve(&state.db, &updated, multi_user, Some(&*installed)).await;
     let mine = crate::secrets::own_mcp_servers(&updated.config, &after);
-    let mcp_servers_off: BTreeMap<String, String> = manifest
-        .mcp_servers
-        .iter()
-        .filter_map(|(server, wanted)| {
-            why_off(&after, &mine, server, wanted, clamped).map(|why| (server.clone(), why))
-        })
-        .collect();
+    let mcp_servers_off = servers_off(&after, &mine, &manifest.mcp_servers, clamped);
     let running: Vec<String> = manifest
         .mcp_servers
         .keys()
@@ -1215,7 +1342,8 @@ mod tests {
             .await
             .expect("find")
             .expect("agent");
-        policy_resolver::resolve(&s.state.db, &agent, multi_user, Some(&s.state.mounts.packs)).await
+        let installed = s.state.mounts.packs.snapshot();
+        policy_resolver::resolve(&s.state.db, &agent, multi_user, Some(&*installed)).await
     }
 
     /// The names of the MCP servers of `policy`, in order.
@@ -2065,5 +2193,232 @@ mod tests {
         .await
         .expect_err("not installed");
         assert!(matches!(e, ApiError::NotFound), "{e:?}");
+
+        // Updated by lanting pack once the page was read, its record not
+        // read again yet: what was set for the old one is refused.
+        s.host.install(
+            "demo",
+            &installed(&demo().replace("0.1.0", "0.2.0"))
+                .text()
+                .expect("record"),
+        );
+        let e = settings_put(
+            State(s.state.clone()),
+            s.operator.clone(),
+            Path("demo".into()),
+            Json([("level".to_string(), SettingValue::Int(5))].into()),
+        )
+        .await
+        .expect_err("updated meanwhile");
+        assert!(
+            matches!(&e, ApiError::Conflict(why) if why.contains("updated to 0.2.0")),
+            "{e:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(s.host.at("/opt/lanting/tool/settings.conf")).unwrap(),
+            "# How hard it tries.\nlevel=3\n"
+        );
+    }
+
+    /// The demo pack's MCP server `name` run otherwise than the pack runs
+    /// it.
+    fn otherwise(name: &str) -> McpServerConfig {
+        let mut server = installed(&demo()).manifest.mcp_servers[name].clone();
+        server.args = vec!["everything".into()];
+        server
+    }
+
+    #[tokio::test]
+    async fn an_owner_s_server_of_the_same_name_that_runs_otherwise_is_refused() {
+        let s = setup(false).await;
+        role_for(&s.state, s.operator.id, |policy| {
+            policy.permissions.can_use_mcp = true;
+            policy.mcp_servers =
+                HashMap::from([("demo-files".to_string(), otherwise("demo-files"))]);
+        })
+        .await;
+        let agent = agent_of_user(&s.state, s.operator.id, None).await;
+        let e = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect_err("refused");
+        let why = match e {
+            ApiError::Conflict(why) => why,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            why.contains("owner's policy") && why.contains("demo-files"),
+            "{why}"
+        );
+        assert!(config_of(&s.state, &agent).await.get(CONFIG_KEY).is_none());
+        assert!(!skills_dir(&s.state, &agent).join("demo").exists());
+
+        // The agent's own MCP servers listed: the owner's are not its own.
+        set_config(
+            &s.state,
+            &agent,
+            json!({"policy": {"mcp_servers": {"notes": {"binary": "notes"}}}}),
+        )
+        .await;
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("enabled");
+        assert!(
+            done.mcp_servers_off.is_empty(),
+            "{:?}",
+            done.mcp_servers_off
+        );
+    }
+
+    #[tokio::test]
+    async fn the_packs_page_says_which_servers_do_not_run_for_each_agent_and_why() {
+        let s = setup(false).await;
+        let (_, role) = role_for(&s.state, s.operator.id, |policy| {
+            policy.permissions.can_use_mcp = true;
+        })
+        .await;
+        let agent = agent_of_user(&s.state, s.operator.id, None).await;
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("enabled");
+        assert!(done.changed);
+        let page = |s: &Setup| {
+            let state = s.state.clone();
+            let operator = s.operator.clone();
+            async move {
+                let Json(page) = list(State(state), operator).await.expect("list");
+                page.packs[0].agents[0].mcp_servers_off.clone()
+            }
+        };
+        assert!(page(&s).await.is_empty());
+
+        // The owner's role given a server of the same name since, run
+        // otherwise: it runs in the pack's place, which only this says.
+        let db = &s.state.db;
+        let mut policy = roles::find_by_id(db, role).await.unwrap().unwrap().policy;
+        policy.mcp_servers = HashMap::from([("demo-files".to_string(), otherwise("demo-files"))]);
+        roles::set_policy(db, role, &policy).await.expect("policy");
+        let off = page(&s).await;
+        assert_eq!(off.keys().collect::<Vec<_>>(), ["demo-files"]);
+        assert!(off["demo-files"].contains("runs in its place"), "{off:?}");
+        assert_eq!(
+            resolved(&s, &agent, false).await.mcp_servers["demo-files"].args,
+            ["everything"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_mcp_server_of_the_agent_s_that_would_run_in_a_pack_s_place_is_refused() {
+        let s = setup(false).await;
+        let agent = agent_of_user(&s.state, s.operator.id, None).await;
+        enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("enabled");
+        let patch = |servers: HashMap<String, McpServerConfig>| {
+            crate::api::mcp::patch(
+                State(s.state.clone()),
+                s.operator.clone(),
+                Path(agent.id.to_string()),
+                Json(crate::api::mcp::McpPatch {
+                    can_use_mcp: None,
+                    servers: Some(servers),
+                }),
+            )
+        };
+        let e = patch(HashMap::from([(
+            "demo-files".to_string(),
+            otherwise("demo-files"),
+        )]))
+        .await
+        .expect_err("refused");
+        assert!(
+            matches!(&e, ApiError::Conflict(why) if why.contains("the demo pack") && why.contains("demo-files")),
+            "{e:?}"
+        );
+        assert!(
+            config_of(&s.state, &agent)
+                .await
+                .pointer("/policy/mcp_servers")
+                .is_none()
+        );
+
+        // As the pack runs it: the agent's own, which may have the owner's
+        // chats.
+        let mut chats = installed(&demo()).manifest.mcp_servers["demo-chats"].clone();
+        chats.timeout_seconds = 5;
+        patch(HashMap::from([("demo-chats".to_string(), chats)]))
+            .await
+            .expect("as the pack's");
+        let session = resolved(&s, &agent, false).await;
+        assert!(session.mcp_servers["demo-chats"].chats);
+
+        // One the agent has already, from before the pack was updated, is
+        // kept as it is, so the others may still be changed.
+        let mut config = config_of(&s.state, &agent).await;
+        config["policy"]["mcp_servers"] = json!({"demo-files": otherwise("demo-files")});
+        set_config(&s.state, &agent, config).await;
+        patch(HashMap::from([
+            ("demo-files".to_string(), otherwise("demo-files")),
+            (
+                "notes".to_string(),
+                serde_json::from_value(json!({"binary": "notes"})).expect("server"),
+            ),
+        ]))
+        .await
+        .expect("kept");
+    }
+
+    #[tokio::test]
+    async fn a_role_s_server_with_the_owner_s_chats_runs_for_the_pack_without_them() {
+        let s = setup(true).await;
+        let (member, team, _) = in_sales(&s.state, |policy| {
+            policy.permissions.can_use_mcp = true;
+            policy.mcp_servers = listed(&["demo-chats", "demo-files"]);
+            policy.mcp_servers.get_mut("demo-chats").unwrap().chats = true;
+        })
+        .await;
+        let agent = agent_of_user(&s.state, member, Some(team)).await;
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("enabled");
+        assert!(
+            done.mcp_servers_off.is_empty(),
+            "{:?}",
+            done.mcp_servers_off
+        );
+        assert_eq!(done.mcp_servers, ["demo-chats", "demo-files"]);
+        let session = resolved(&s, &agent, true).await;
+        assert!(session.mcp_servers["demo-chats"].enabled);
+        assert!(!session.mcp_servers["demo-chats"].chats);
+
+        // The agent's own policy listing other servers: the role's entry,
+        // added for the pack, without them too.
+        let mut config = config_of(&s.state, &agent).await;
+        config["policy"] = json!({"mcp_servers": listed(&["demo-files"])});
+        set_config(&s.state, &agent, config).await;
+        let session = resolved(&s, &agent, true).await;
+        assert_eq!(names(&session), ["demo-chats", "demo-files"]);
+        assert!(!session.mcp_servers["demo-chats"].chats);
+    }
+
+    #[tokio::test]
+    async fn sessions_get_the_servers_of_the_packs_installed_now() {
+        let s = setup(false).await;
+        let agent = agent_of_user(&s.state, s.operator.id, None).await;
+        enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("enabled");
+        // As the gateway sets it at startup; no other test sets it.
+        policy_resolver::set_installed_packs(s.state.mounts.packs.clone());
+        let agent = repo::find_by_id(&s.state.db, agent.id)
+            .await
+            .expect("find")
+            .expect("agent");
+        let session = policy_resolver::for_session(&s.state.db, &agent, false).await;
+        assert_eq!(names(&session), ["demo-chats", "demo-files"]);
+
+        std::fs::remove_file(s.host.dir().join("demo.toml")).expect("rm");
+        assert!(s.state.mounts.packs.reload());
+        let session = policy_resolver::for_session(&s.state.db, &agent, false).await;
+        assert!(session.mcp_servers.is_empty(), "{:?}", names(&session));
     }
 }

@@ -66,6 +66,9 @@ impl PackSummary {
     }
 }
 
+/// The records of the installed packs, by name, as read at one time.
+pub type Installed = BTreeMap<String, InstalledPack>;
+
 /// The installed packs: the records that read, by name.
 #[derive(Debug, Clone)]
 pub struct Packs {
@@ -74,7 +77,7 @@ pub struct Packs {
     owner: u32,
     /// The host's `/`, where mounts are resolved: a directory in tests.
     root: Arc<PathBuf>,
-    installed: Arc<ArcSwap<BTreeMap<String, InstalledPack>>>,
+    installed: Arc<ArcSwap<Installed>>,
     /// Why each record that did not read did not, as last warned of, so a
     /// read that changes nothing warns of nothing again.
     refused: Arc<Mutex<BTreeMap<PathBuf, String>>>,
@@ -155,7 +158,7 @@ impl Packs {
         changed
     }
 
-    fn read(&self) -> BTreeMap<String, InstalledPack> {
+    fn read(&self) -> Installed {
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut read = BTreeMap::new();
@@ -194,11 +197,10 @@ impl Packs {
         read
     }
 
-    /// The mounts of the installed packs that resolve where they may, at
+    /// The mounts of the packs `installed` that resolve where they may, at
     /// the paths their manifests give, their tmpfs mounts, and why each
     /// mount left out is. Reads the host: not to be run on the runtime.
-    fn mounts(&self) -> PackMounts {
-        let installed = self.installed.load();
+    fn mounts(&self, installed: &Installed) -> PackMounts {
         let mut found = PackMounts::default();
         for record in installed.values() {
             let name = &record.manifest.name;
@@ -544,6 +546,12 @@ pub fn check_settings(
 }
 
 impl Packs {
+    /// The records of the installed packs as they are now, which stay as
+    /// they are whatever is installed, updated or removed after.
+    pub fn snapshot(&self) -> Arc<Installed> {
+        self.installed.load_full()
+    }
+
     /// The record of the installed pack `name`.
     pub fn record(&self, name: &str) -> Option<InstalledPack> {
         self.installed.load().get(name).cloned()
@@ -840,6 +848,33 @@ impl Packs {
         }
     }
 
+    /// Set `values` in the settings files of the installed pack `name`, as
+    /// [`Self::write_settings`] does, while the lock of `lanting pack` is
+    /// held, shared ([`pack::LOCK_FILE`]), and by its record as it is read
+    /// again under it: a `lanting pack update`, which reads the settings
+    /// files before the pack's installer runs and writes them back after,
+    /// waits or is waited for, so neither undoes the other, and the values
+    /// are checked by the manifest installed. Refused when the pack is not
+    /// installed any more, or its record is not `seen` any more (updated or
+    /// installed again since). With the record. Blocks.
+    pub fn set_settings(
+        &self,
+        name: &str,
+        seen: &InstalledPack,
+        values: &BTreeMap<String, SettingValue>,
+    ) -> Result<InstalledPack, SettingsRefused> {
+        let _held = self.lock().map_err(SettingsRefused::NotWritten)?;
+        self.reload();
+        let record = self.record(name).ok_or(SettingsRefused::Gone)?;
+        if record.manifest.version != seen.manifest.version || record.sha256 != seen.sha256 {
+            return Err(SettingsRefused::Updated(record.manifest.version));
+        }
+        check_settings(&record.manifest, values).map_err(SettingsRefused::Invalid)?;
+        self.write_settings(&record.manifest, values)
+            .map_err(SettingsRefused::NotWritten)?;
+        Ok(record)
+    }
+
     /// Set `values` in the settings files of `manifest`: checked first
     /// ([`check_settings`]), then each file rewritten
     /// ([`rewrite_settings`]) as a new file beside it, renamed over it, and
@@ -848,7 +883,7 @@ impl Packs {
     /// owner's (root's), mode 0644. No link on the way to a file, or the
     /// file, is followed. The pack's tools read them on their next command.
     /// Blocks.
-    pub fn write_settings(
+    fn write_settings(
         &self,
         manifest: &PackManifest,
         values: &BTreeMap<String, SettingValue>,
@@ -1012,11 +1047,15 @@ struct PackMounts {
 
 /// The mounts one start of an agent gets, worked out once for it: what the
 /// spawner binds and mounts and what the runtime's Welcome says are the
-/// same, whatever is installed or removed meanwhile.
+/// same, whatever is installed or removed meanwhile. With the records of
+/// the packs they are of, by which the agent's policy is resolved for the
+/// spawner and for the Welcome, so the MCP servers of its packs are those
+/// of the files it has mounted.
 #[derive(Debug, Clone, Default)]
 pub struct AgentMounts {
     pub extra_mounts: Vec<ExtraMount>,
     pub tmpfs_mounts: Vec<TmpfsMount>,
+    pub packs: Arc<Installed>,
 }
 
 impl AgentMounts {
@@ -1039,6 +1078,20 @@ impl AgentMounts {
             })
             .collect()
     }
+}
+
+/// Why a pack's settings were not set ([`Packs::set_settings`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsRefused {
+    /// The pack is not installed.
+    Gone,
+    /// The pack was updated or installed again since its record was read:
+    /// its version now.
+    Updated(String),
+    /// A setting its manifest does not declare, or a value it may not hold.
+    Invalid(String),
+    /// The lock of `lanting pack` or a file could not be had, or written.
+    NotWritten(String),
 }
 
 /// The mounts of agents: `[[extra_mounts]]` and the skills for every agent,
@@ -1077,17 +1130,19 @@ impl Mounts {
                 Arc::new(AgentMounts {
                     extra_mounts: self.extra_mounts.as_ref().clone(),
                     tmpfs_mounts: self.tmpfs_mounts.as_ref().clone(),
+                    packs: Arc::default(),
                 })
             }
         }
     }
 
     fn resolve(&self) -> Arc<AgentMounts> {
+        let packs = self.packs.snapshot();
         let PackMounts {
             mounts,
             tmpfs,
             mut problems,
-        } = self.packs.mounts();
+        } = self.packs.mounts(&packs);
         let mut extra_mounts = self.extra_mounts.as_ref().clone();
         for mount in mounts {
             if !extra_mounts.iter().any(|m| m.path == mount.path) {
@@ -1100,6 +1155,7 @@ impl Mounts {
         Arc::new(AgentMounts {
             extra_mounts,
             tmpfs_mounts,
+            packs,
         })
     }
 
@@ -2225,6 +2281,72 @@ pub(crate) mod tests {
         assert!(e.contains("lanting pack is changing"), "{e}");
         lock.unlock().expect("unlocked");
         assert!(packs.read_skills("demo").expect("read").is_some());
+    }
+
+    #[test]
+    fn settings_are_set_under_the_lock_by_the_record_as_it_is_then() {
+        let host = Host::new();
+        host.make("/opt/lanting/tool");
+        host.make(pack::FILES_DIR);
+        let of_version = |version: &str| {
+            installed(&manifest("tool", "", SETTINGS).replace("0.1.0", version))
+                .text()
+                .expect("record")
+        };
+        host.install("tool", &of_version("0.1.0"));
+        let packs = host.packs();
+        let seen = packs.record("tool").expect("installed");
+        let file = host.at("/opt/lanting/tool/settings.conf");
+        let level = |n: i64| -> BTreeMap<String, SettingValue> {
+            [("level".to_string(), SettingValue::Int(n))].into()
+        };
+        let record = packs.set_settings("tool", &seen, &level(4)).expect("set");
+        assert_eq!(record.manifest.version, "0.1.0");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "level=4\n");
+
+        // While a lanting pack update holds the lock, between reading the
+        // settings files and writing them back: nothing is written, so the
+        // update writes back what the operator set before it.
+        let lock =
+            std::fs::File::open(host.at(&format!("{}/{}", pack::FILES_DIR, pack::LOCK_FILE)))
+                .expect("the lock file");
+        lock.lock().expect("locked");
+        let e = packs
+            .set_settings("tool", &seen, &level(6))
+            .expect_err("locked");
+        assert!(
+            matches!(&e, SettingsRefused::NotWritten(why) if why.contains("lanting pack is changing")),
+            "{e:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "level=4\n");
+
+        // The update done meanwhile: the record is read again under the
+        // lock, and the values, given for the record seen before, are
+        // refused; then checked by the manifest installed.
+        host.install("tool", &of_version("0.2.0"));
+        lock.unlock().expect("unlocked");
+        assert_eq!(
+            packs
+                .set_settings("tool", &seen, &level(6))
+                .expect_err("updated"),
+            SettingsRefused::Updated("0.2.0".into())
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "level=4\n");
+        let seen = packs.record("tool").expect("installed");
+        assert!(matches!(
+            packs.set_settings("tool", &seen, &level(12)),
+            Err(SettingsRefused::Invalid(_))
+        ));
+        packs.set_settings("tool", &seen, &level(6)).expect("set");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "level=6\n");
+
+        std::fs::remove_file(host.dir().join("tool.toml")).expect("rm");
+        assert_eq!(
+            packs
+                .set_settings("tool", &seen, &level(7))
+                .expect_err("removed"),
+            SettingsRefused::Gone
+        );
     }
 
     #[test]
