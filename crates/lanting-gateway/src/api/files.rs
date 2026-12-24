@@ -781,7 +781,7 @@ async fn own_scopes(
     scopes.extend(
         crate::api::conversation::linked_scopes(
             &state.db,
-            &state.bindings.load_full(),
+            &state.channel_router.tables().bindings,
             user.id,
             agent,
         )

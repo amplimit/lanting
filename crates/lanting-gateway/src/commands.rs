@@ -949,10 +949,9 @@ async fn allow(state: &AppState, asker: &Asker, args: &str) -> String {
     };
     if group {
         let off = state
-            .channels
-            .load_full()
-            .get(channel)
-            .and_then(|entry| entry.accounts.iter().find(|a| a.id == account_id))
+            .channel_router
+            .tables()
+            .account(channel, account_id)
             .is_none_or(|a| a.group_policy == crate::config::GroupPolicy::Off);
         if off {
             return language

@@ -283,7 +283,10 @@ pub struct ReloadHandles {
     /// `[attachments]`.
     pub attachments: Arc<ArcSwap<crate::config::AttachmentLimits>>,
     /// `[channels]` and `[[bindings]]`, and the adapters' sessions.
-    pub channel_accounts: crate::channel_router::ChannelAccounts,
+    pub channel_router: crate::channel_router::ChannelRouter,
+    /// Where the channel accounts a reload applies are checked against the
+    /// invited senders; none in tests.
+    pub db: Option<sqlx::SqlitePool>,
     /// `[llm.endpoints]` as the gateway started with them, which a reloaded
     /// model list may name.
     pub endpoints: Arc<crate::config::Endpoints>,
@@ -308,10 +311,10 @@ impl ReloadHandles {
             video: Arc::new(ArcSwap::from_pointee(cfg.video.clone())),
             images: Arc::new(ArcSwap::from_pointee(cfg.images.clone())),
             attachments: Arc::new(ArcSwap::from_pointee(cfg.attachments.clone())),
-            channel_accounts: crate::channel_router::ChannelAccounts::from_config(
-                cfg,
-                crate::channel_router::ChannelRouter::new(),
+            channel_router: crate::channel_router::ChannelRouter::new(
+                crate::channel_router::effective(cfg),
             ),
+            db: None,
             endpoints: Arc::new(cfg.llm.endpoints.clone()),
             upgrade: Arc::new(crate::upgrade::Settings::from_config(cfg)),
             agents_memory: Arc::new(crate::agents_memory::Cap::none()),
@@ -322,6 +325,13 @@ impl ReloadHandles {
     #[must_use]
     pub fn with_agents_memory(mut self, cap: Arc<crate::agents_memory::Cap>) -> Self {
         self.agents_memory = cap;
+        self
+    }
+
+    /// With the channel accounts a reload applies checked against `db`.
+    #[must_use]
+    pub fn with_db(mut self, db: sqlx::SqlitePool) -> Self {
+        self.db = Some(db);
         self
     }
 
@@ -445,19 +455,32 @@ impl ReloadHandles {
                 warn!(path, "hot path has no live applier — silently ignored");
             }
         }
-        if channel_accounts {
-            let ended = self.channel_accounts.swap(new);
+        // Tables the dashboard applied as it wrote them are not applied, nor
+        // checked, again.
+        if channel_accounts
+            && let Some(tables) = self
+                .channel_router
+                .swap(crate::channel_router::effective(new))
+        {
             info!(
-                bindings = new.bindings.len(),
-                closing = ?ended,
+                bindings = tables.bindings.len(),
                 "hot-reloaded the channel accounts and bindings"
             );
             // Without a runtime (tests) no adapter is connected.
-            if !ended.is_empty()
-                && let Ok(runtime) = tokio::runtime::Handle::try_current()
-            {
-                let accounts = self.channel_accounts.clone();
-                runtime.spawn(async move { accounts.close(&ended).await });
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let (router, db) = (self.channel_router.clone(), self.db.clone());
+                runtime.spawn(async move {
+                    let closed = router.close_ended().await;
+                    if !closed.is_empty() {
+                        info!(
+                            ?closed,
+                            "let go of the channel accounts no longer configured"
+                        );
+                    }
+                    if let Some(db) = db {
+                        crate::channel_router::check(&tables, &db).await;
+                    }
+                });
             }
         }
         // Off the runtime: a lower cap is written once the kernel has
@@ -793,7 +816,7 @@ account_id = \"added\"
         );
 
         let handles = ReloadHandles::from_config(&old);
-        let router = handles.channel_accounts.router.clone();
+        let router = handles.channel_router.clone();
         let mut sessions = Vec::new();
         for account in ["kept", "dropped", "rotated"] {
             let (tx, rx) = mpsc::channel(4);
@@ -807,7 +830,8 @@ account_id = \"added\"
         }
         handles.apply_hot(&new, &plan.hot_paths);
 
-        let channels = handles.channel_accounts.channels.load_full();
+        let tables = handles.channel_router.tables();
+        let channels = &tables.channels;
         let ids = |channel: &str| -> Vec<String> {
             channels[channel]
                 .accounts
@@ -821,14 +845,14 @@ account_id = \"added\"
             channels["telegram"].accounts[0].dm_policy,
             crate::config::DmPolicy::Open
         );
-        let bindings = handles.channel_accounts.bindings.load_full();
+        let bindings = &tables.bindings;
         assert_eq!(
-            crate::channel_router::agent_for_account(&bindings, "telegram", "kept"),
+            crate::channel_router::agent_for_account(bindings, "telegram", "kept"),
             Some("019def5c-c91a-74e1-9389-a41ac23d3e2d"),
             "the next message goes to the agent bound now"
         );
         assert_eq!(
-            crate::channel_router::agent_for_account(&bindings, "lark", "added"),
+            crate::channel_router::agent_for_account(bindings, "lark", "added"),
             Some("019def5c-c91a-74e1-9389-a41ac23d3e2c")
         );
 
@@ -884,8 +908,8 @@ account_id = \"added\"
         let plan = ReloadPlan::build(&["channels.telegram.accounts".to_string()]);
         assert!(plan.restart_paths.is_empty());
         handles.apply_hot(&new_cfg, &plan.hot_paths);
-        let now = handles.channel_accounts.channels.load_full();
-        let account = &now["telegram"].accounts[0];
+        let now = handles.channel_router.tables();
+        let account = &now.channels["telegram"].accounts[0];
         assert_eq!(account.group_policy, crate::config::GroupPolicy::Allowlist);
         assert_eq!(account.dm_policy, crate::config::DmPolicy::Open);
     }

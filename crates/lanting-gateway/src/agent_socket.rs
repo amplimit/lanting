@@ -101,15 +101,11 @@ pub struct AgentSocketCtx {
     /// adapter daemons. Drained by [`crate::channel_router::
     /// ChannelRouter::deliver`] when an agent's `OutboundMessage` carries
     /// a channel-adapter `channel_id` (decoded via `channel_id_codec`).
+    /// Its tables ([`crate::channel_router::ChannelRouter::tables`]):
+    /// outbound channel messages are only delivered through accounts bound
+    /// to the sending agent, to recipients its account's `dm_policy` allows
+    /// (TOML `allow_from` or the invite allowlist in `db`).
     pub channel_router: crate::channel_router::ChannelRouter,
-    /// `[[bindings]]` and `[[channels]]` startup snapshots (taken from the
-    /// same config as `AppState`'s). Outbound channel messages are only delivered through
-    /// accounts bound to the sending agent, to recipients its account's
-    /// `dm_policy` allows (TOML `allow_from` or the invite allowlist in `db`).
-    pub bindings: Arc<arc_swap::ArcSwap<Vec<crate::config::ChannelBindingConfig>>>,
-    pub channels: std::sync::Arc<
-        arc_swap::ArcSwap<std::collections::BTreeMap<String, crate::config::ChannelEntry>>,
-    >,
     pub cron_scheduler: CronScheduler,
     /// Pending admin RPC senders (`MemoryForget`, `SkillPin`, `Data`). The
     /// reader matches `*Response` variants and resolves the matching
@@ -1472,10 +1468,9 @@ async fn ask_for_approval(
     }
     if let Some((channel, account, sender)) = crate::channel_id_codec::decode(&request.channel_id) {
         let admins_of_account = ctx
-            .channels
-            .load_full()
-            .get(channel)
-            .and_then(|entry| entry.accounts.iter().find(|a| a.id == account))
+            .channel_router
+            .tables()
+            .account(channel, account)
             .map(|acct| acct.admins.clone())
             .unwrap_or_default();
         // The agent's owner with a chat account of this channel connected
@@ -1670,8 +1665,9 @@ async fn ask_owner_for_someone_else(
 /// The channels and accounts of the bots bound to agent `agent_id`.
 fn bots_of(ctx: &AgentSocketCtx, agent_id: AgentId) -> Vec<(String, String)> {
     let agent = agent_id.to_string();
-    ctx.bindings
-        .load()
+    ctx.channel_router
+        .tables()
+        .bindings
         .iter()
         .filter(|b| b.agent_id == agent)
         .map(|b| (b.channel.clone(), b.account_id.clone()))
@@ -2011,10 +2007,11 @@ async fn channel_send_permitted(
     account_id: &str,
     sender_id: &str,
 ) -> Result<(), crate::channel_router::OutboundRefusal> {
+    let tables = ctx.channel_router.tables();
     crate::channel_router::send_permitted(
         &ctx.db,
-        &ctx.bindings.load_full(),
-        &ctx.channels.load_full(),
+        &tables.bindings,
+        &tables.channels,
         agent_id,
         channel,
         account_id,
@@ -4476,9 +4473,9 @@ mod tests {
             db,
             http: reqwest::Client::new(),
             webchat_router,
-            channel_router: crate::channel_router::ChannelRouter::new(),
-            bindings: Default::default(),
-            channels: Default::default(),
+            channel_router: crate::channel_router::ChannelRouter::new(
+                crate::channel_router::ChannelTables::default(),
+            ),
             admin_rpc: crate::admin_rpc::AdminRpc::new(),
             agent_requests: crate::agent_requests::Requests::default(),
             // Nothing is started here: an agent that is connected runs.
@@ -5477,15 +5474,13 @@ mod tests {
     async fn a_task_is_reminded_in_the_linked_chat_with_buttons_until_its_limit() {
         use lanting_db::repo::channel_access;
         use lanting_proto::channel::ChannelFrame;
-        let mut ctx = ctx_with(false, false).await;
+        let ctx = ctx_with(false, false).await;
         let ((ada, _, _hers_rx), (bob, his, _his_rx)) = two_people(&ctx).await;
-        ctx.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
-            crate::config::ChannelBindingConfig {
-                agent_id: his.to_string(),
-                channel: "telegram".into(),
-                account_id: "bot".into(),
-            },
-        ]));
+        let bindings = vec![crate::config::ChannelBindingConfig {
+            agent_id: his.to_string(),
+            channel: "telegram".into(),
+            account_id: "bot".into(),
+        }];
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -5502,7 +5497,9 @@ mod tests {
                 }],
             },
         );
-        ctx.channels.store(Arc::new(channels));
+        let _ = ctx
+            .channel_router
+            .swap(crate::channel_router::ChannelTables { channels, bindings });
         let (adapter_tx, mut adapter) = mpsc::channel(8);
         ctx.channel_router
             .register(
@@ -5980,15 +5977,13 @@ mod tests {
     #[tokio::test]
     async fn a_reminder_kept_for_an_adapter_not_connected_has_not_reached_them() {
         use lanting_db::repo::channel_access;
-        let mut ctx = ctx_with(false, false).await;
+        let ctx = ctx_with(false, false).await;
         let ((ada, _, _hers_rx), (bob, his, _his_rx)) = two_people(&ctx).await;
-        ctx.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
-            crate::config::ChannelBindingConfig {
-                agent_id: his.to_string(),
-                channel: "telegram".into(),
-                account_id: "bot".into(),
-            },
-        ]));
+        let bindings = vec![crate::config::ChannelBindingConfig {
+            agent_id: his.to_string(),
+            channel: "telegram".into(),
+            account_id: "bot".into(),
+        }];
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -6005,7 +6000,9 @@ mod tests {
                 }],
             },
         );
-        ctx.channels.store(Arc::new(channels));
+        let _ = ctx
+            .channel_router
+            .swap(crate::channel_router::ChannelTables { channels, bindings });
         let code = channel_access::create_link_code(&ctx.db, "telegram", "bot", bob)
             .await
             .expect("code");
@@ -7409,13 +7406,11 @@ mod tests {
         agent: AgentId,
         writing: bool,
     ) -> mpsc::Receiver<lanting_proto::channel::ChannelFrame> {
-        ctx.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
-            crate::config::ChannelBindingConfig {
-                agent_id: agent.to_string(),
-                channel: "telegram".into(),
-                account_id: "bot".into(),
-            },
-        ]));
+        let bindings = vec![crate::config::ChannelBindingConfig {
+            agent_id: agent.to_string(),
+            channel: "telegram".into(),
+            account_id: "bot".into(),
+        }];
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -7432,12 +7427,15 @@ mod tests {
                 }],
             },
         );
-        ctx.channels.store(Arc::new(channels));
+        let _ = ctx
+            .channel_router
+            .swap(crate::channel_router::ChannelTables { channels, bindings });
         let (adapter_tx, adapter) = mpsc::channel(64);
         ctx.channel_router
             .register_as(
                 crate::channel_router::AccountKey::new("telegram", "bot"),
                 adapter_tx,
+                "secret:channel:telegram:bot",
                 false,
                 writing,
             )
@@ -7677,12 +7675,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_reply_shown_as_it_is_written_is_kept_alive_while_it_is() {
         use lanting_proto::channel::ChannelFrame;
-        let router = crate::channel_router::ChannelRouter::new();
+        let router = crate::channel_router::ChannelRouter::with_accounts(&[("telegram", "bot")]);
         let (tx, mut adapter) = mpsc::channel(8);
         router
             .register_as(
                 crate::channel_router::AccountKey::new("telegram", "bot"),
                 tx,
+                "secret:channel:telegram:bot",
                 false,
                 true,
             )
@@ -7729,7 +7728,7 @@ mod tests {
     async fn a_reply_ending_while_no_adapter_takes_its_frames_stops_being_kept_alive() {
         // No adapter connected for the account, then one that does not show
         // replies as they are written: no frame can go.
-        let router = crate::channel_router::ChannelRouter::new();
+        let router = crate::channel_router::ChannelRouter::with_accounts(&[("telegram", "bot")]);
         let replies = ChatReplies::default();
         let agent = AgentId::new();
         let (reply, _) = replies.open(agent, 1, "ch", "c1", "t1");
@@ -7819,7 +7818,9 @@ mod tests {
         let (agent, _rx) = connected_agent(&ctx, owner, "a", serde_json::json!({})).await;
         let mut adapter = telegram_adapter(&mut ctx, agent, true).await;
         // The agent is bound elsewhere now.
-        ctx.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new()));
+        let mut tables = (*ctx.channel_router.tables()).clone();
+        tables.bindings.clear();
+        let _ = ctx.channel_router.swap(tables);
         let channel_id = crate::channel_id_codec::encode("telegram", "bot", "tg:1");
         let (reply, _) = ctx.chat_replies.open(agent, 0, &channel_id, "c1", "t1");
         dispatch(
@@ -8585,19 +8586,17 @@ mod tests {
         use lanting_db::repo::channel_access;
         use lanting_proto::channel::ChannelFrame;
 
-        let mut ctx = ctx_with(false, false).await;
+        let ctx = ctx_with(false, false).await;
         let owner = create_user(&ctx.db, NewUser { display_name: "o" })
             .await
             .expect("user")
             .id;
         let (agent, _rx) = connected_agent(&ctx, owner, "bot", serde_json::json!({})).await;
-        ctx.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
-            crate::config::ChannelBindingConfig {
-                agent_id: agent.to_string(),
-                channel: "telegram".into(),
-                account_id: "bot".into(),
-            },
-        ]));
+        let bindings = vec![crate::config::ChannelBindingConfig {
+            agent_id: agent.to_string(),
+            channel: "telegram".into(),
+            account_id: "bot".into(),
+        }];
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -8614,7 +8613,9 @@ mod tests {
                 }],
             },
         );
-        ctx.channels.store(Arc::new(channels));
+        let _ = ctx
+            .channel_router
+            .swap(crate::channel_router::ChannelTables { channels, bindings });
         let (adapter_tx, mut adapter) = mpsc::channel(8);
         ctx.channel_router
             .register(
@@ -8737,19 +8738,17 @@ mod tests {
     #[tokio::test]
     async fn a_group_member_s_call_is_asked_of_the_owner_privately_never_in_the_group() {
         use lanting_proto::channel::{ChannelFrame, ChannelMessageContent};
-        let mut ctx = ctx_with(false, false).await;
+        let ctx = ctx_with(false, false).await;
         let owner = create_user(&ctx.db, NewUser { display_name: "o" })
             .await
             .expect("user")
             .id;
         let (agent, _rx) = connected_agent(&ctx, owner, "bot", serde_json::json!({})).await;
-        ctx.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
-            crate::config::ChannelBindingConfig {
-                agent_id: agent.to_string(),
-                channel: "telegram".into(),
-                account_id: "bot".into(),
-            },
-        ]));
+        let bindings = vec![crate::config::ChannelBindingConfig {
+            agent_id: agent.to_string(),
+            channel: "telegram".into(),
+            account_id: "bot".into(),
+        }];
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -8766,7 +8765,9 @@ mod tests {
                 }],
             },
         );
-        ctx.channels.store(Arc::new(channels));
+        let _ = ctx
+            .channel_router
+            .swap(crate::channel_router::ChannelTables { channels, bindings });
         sqlx::query("INSERT INTO channel_links (channel, sender_id, user_id) VALUES ('telegram', 'tg:owner', ?1)")
             .bind(owner.to_string())
             .execute(&ctx.db)

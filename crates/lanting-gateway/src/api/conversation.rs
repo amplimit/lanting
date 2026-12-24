@@ -451,12 +451,17 @@ async fn scope_of(
     if requested.starts_with(lanting_proto::AGENT_CONVERSATION) && agent.owner_id == user.id {
         return Ok(requested.to_string());
     }
-    linked_scopes(&state.db, &state.bindings.load_full(), user.id, agent.id)
-        .await?
-        .into_iter()
-        .find(|l| l.scope == requested)
-        .map(|l| l.scope)
-        .ok_or(ApiError::NotFound)
+    linked_scopes(
+        &state.db,
+        &state.channel_router.tables().bindings,
+        user.id,
+        agent.id,
+    )
+    .await?
+    .into_iter()
+    .find(|l| l.scope == requested)
+    .map(|l| l.scope)
+    .ok_or(ApiError::NotFound)
 }
 
 /// The webchat session of `user` with `agent`.
@@ -664,7 +669,14 @@ pub async fn channel_chats(
     } else {
         Vec::new()
     };
-    for linked in linked_scopes(&state.db, &state.bindings.load_full(), user.id, agent.id).await? {
+    for linked in linked_scopes(
+        &state.db,
+        &state.channel_router.tables().bindings,
+        user.id,
+        agent.id,
+    )
+    .await?
+    {
         let chats: Vec<Chat> = crate::api::agents::agent_data(
             &state,
             user.id,
@@ -722,11 +734,16 @@ pub async fn chat_move(
     Json(req): Json<ChatMove>,
 ) -> Result<StatusCode, ApiError> {
     let agent = crate::api::agents::resolve_agent(&id, &user, &state).await?;
-    let linked = linked_scopes(&state.db, &state.bindings.load_full(), user.id, agent.id)
-        .await?
-        .into_iter()
-        .find(|l| l.scope == req.scope)
-        .ok_or(ApiError::NotFound)?;
+    let linked = linked_scopes(
+        &state.db,
+        &state.channel_router.tables().bindings,
+        user.id,
+        agent.id,
+    )
+    .await?
+    .into_iter()
+    .find(|l| l.scope == req.scope)
+    .ok_or(ApiError::NotFound)?;
     let conversation = chat_param(Some(chat))?.unwrap_or_default();
     let moved: Moved = crate::api::agents::agent_data(
         &state,
@@ -1032,14 +1049,12 @@ mod trace_tests {
 mod scope_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use std::sync::Arc;
-
     use super::*;
     use lanting_db::repo::channel_access;
 
     #[tokio::test]
     async fn only_the_callers_own_linked_senders_are_their_channel_chats() {
-        let (mut state, owner) = crate::auth::tests::state_with(false).await;
+        let (state, owner) = crate::auth::tests::state_with(false).await;
         let row = lanting_db::repo::agents::create(
             &state.db,
             lanting_db::repo::agents::NewAgent {
@@ -1053,24 +1068,29 @@ mod scope_tests {
         .unwrap();
         let agent = row.id;
         let other_agent = lanting_core::AgentId::new();
-        state.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
-            crate::config::ChannelBindingConfig {
-                agent_id: agent.to_string(),
-                channel: "telegram".into(),
-                account_id: "bot".into(),
-            },
-            // Its messages go to another agent: not this agent's chats.
-            crate::config::ChannelBindingConfig {
-                agent_id: other_agent.to_string(),
-                channel: "telegram".into(),
-                account_id: "other".into(),
-            },
-            crate::config::ChannelBindingConfig {
-                agent_id: agent.to_string(),
-                channel: "telegram".into(),
-                account_id: "other".into(),
-            },
-        ]));
+        let _ = state
+            .channel_router
+            .swap(crate::channel_router::ChannelTables {
+                channels: crate::channel_router::Channels::new(),
+                bindings: vec![
+                    crate::config::ChannelBindingConfig {
+                        agent_id: agent.to_string(),
+                        channel: "telegram".into(),
+                        account_id: "bot".into(),
+                    },
+                    // Its messages go to another agent: not this agent's chats.
+                    crate::config::ChannelBindingConfig {
+                        agent_id: other_agent.to_string(),
+                        channel: "telegram".into(),
+                        account_id: "other".into(),
+                    },
+                    crate::config::ChannelBindingConfig {
+                        agent_id: agent.to_string(),
+                        channel: "telegram".into(),
+                        account_id: "other".into(),
+                    },
+                ],
+            });
         let someone = lanting_db::repo::users::create(
             &state.db,
             lanting_db::repo::users::NewUser {
@@ -1102,9 +1122,14 @@ mod scope_tests {
             display_name: "owner".into(),
             operator: true,
         };
-        let scopes = linked_scopes(&state.db, &state.bindings.load_full(), me.id, agent)
-            .await
-            .unwrap();
+        let scopes = linked_scopes(
+            &state.db,
+            &state.channel_router.tables().bindings,
+            me.id,
+            agent,
+        )
+        .await
+        .unwrap();
         let mine = crate::channel_id_codec::encode("telegram", "bot", "tg:mine");
         assert_eq!(
             scopes.iter().map(|s| s.scope.as_str()).collect::<Vec<_>>(),

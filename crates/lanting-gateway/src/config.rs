@@ -226,14 +226,14 @@ pub struct GatewayConfig {
 /// One channel's accounts list. The TOML shape is
 /// `[[channels.<channel>.accounts]]` — multiple accounts per channel,
 /// one bot per account.
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct ChannelEntry {
     #[serde(default)]
     pub accounts: Vec<ChannelAccount>,
 }
 
 /// One operator-controlled bot identity on a chat platform.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct ChannelAccount {
     /// Operator-supplied stable id (e.g. "alice-tg-bot"). Referenced by
     /// `[[bindings]] account_id = ...`. Unique within its channel; the
@@ -350,7 +350,7 @@ pub fn inactive_grant_reason(
 
 /// One cross-channel binding. The same agent can have
 /// multiple bindings — one per channel it should appear on.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct ChannelBindingConfig {
     pub agent_id: String,
     pub channel: String,
@@ -358,7 +358,7 @@ pub struct ChannelBindingConfig {
 }
 
 /// Validate `[[bindings]]` against `[[channels.<channel>.accounts]]`
-/// at gateway startup. Returns the list of binding
+/// at gateway startup and on each reload. Returns the list of binding
 /// indices that reference a channel/account pair that doesn't exist —
 /// caller logs warnings, does not refuse to start (operators should
 /// be able to comment out an account temporarily without crashing
@@ -369,10 +369,13 @@ pub struct ChannelBindingConfig {
 /// pool. Bindings to nonexistent agents surface their own clear
 /// errors at first inbound message dispatch.
 #[must_use]
-pub fn dangling_bindings(cfg: &GatewayConfig) -> Vec<DanglingBinding> {
+pub fn dangling_bindings(
+    channels: &std::collections::BTreeMap<String, ChannelEntry>,
+    bindings: &[ChannelBindingConfig],
+) -> Vec<DanglingBinding> {
     let mut out = Vec::new();
-    for (idx, b) in cfg.bindings.iter().enumerate() {
-        let entry = cfg.channels.get(&b.channel);
+    for (idx, b) in bindings.iter().enumerate() {
+        let entry = channels.get(&b.channel);
         let known_channel = entry.is_some();
         let known_account = entry.is_some_and(|e| e.accounts.iter().any(|a| a.id == b.account_id));
         if !known_channel || !known_account {
@@ -1881,7 +1884,7 @@ mod tests {
             channel: "telegram".into(),
             account_id: "x".into(),
         });
-        let dangling = dangling_bindings(&cfg);
+        let dangling = dangling_bindings(&cfg.channels, &cfg.bindings);
         assert_eq!(dangling.len(), 1);
         assert_eq!(dangling[0].reason, DanglingReason::UnknownChannel);
     }
@@ -1909,7 +1912,7 @@ mod tests {
             channel: "telegram".into(),
             account_id: "bob-tg-bot".into(), // not in accounts list
         });
-        let dangling = dangling_bindings(&cfg);
+        let dangling = dangling_bindings(&cfg.channels, &cfg.bindings);
         assert_eq!(dangling.len(), 1);
         assert_eq!(dangling[0].reason, DanglingReason::UnknownAccount);
     }
@@ -1937,7 +1940,7 @@ mod tests {
             channel: "telegram".into(),
             account_id: "alice-tg-bot".into(),
         });
-        assert!(dangling_bindings(&cfg).is_empty());
+        assert!(dangling_bindings(&cfg.channels, &cfg.bindings).is_empty());
     }
 
     #[test]

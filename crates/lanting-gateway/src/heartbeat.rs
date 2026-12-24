@@ -44,8 +44,8 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(60);
 pub struct HeartbeatScheduler {
     registry: AgentRegistry,
     db: SqlitePool,
-    bindings: Arc<arc_swap::ArcSwap<Vec<ChannelBindingConfig>>>,
-    channels: Arc<arc_swap::ArcSwap<Channels>>,
+    /// The channel accounts and bindings, read once per tick.
+    channel_router: crate::channel_router::ChannelRouter,
     state: Arc<Mutex<HashMap<AgentId, Instant>>>,
 }
 
@@ -142,14 +142,12 @@ impl HeartbeatScheduler {
     pub fn new(
         registry: AgentRegistry,
         db: SqlitePool,
-        bindings: Arc<arc_swap::ArcSwap<Vec<ChannelBindingConfig>>>,
-        channels: Arc<arc_swap::ArcSwap<Channels>>,
+        channel_router: crate::channel_router::ChannelRouter,
     ) -> Self {
         Self {
             registry,
             db,
-            bindings,
-            channels,
+            channel_router,
             state: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -211,8 +209,8 @@ impl HeartbeatScheduler {
         // queue: an agent whose queue is full misses this tick and is
         // retried on the next pass.
         for agent in due {
-            let (bindings, channels) = (self.bindings.load_full(), self.channels.load_full());
-            let tick = tick_for(&self.db, &bindings, &channels, &agent).await;
+            let tables = self.channel_router.tables();
+            let tick = tick_for(&self.db, &tables.bindings, &tables.channels, &agent).await;
             match self
                 .registry
                 .try_send(agent.id, GatewayToAgent::HeartbeatTick(tick))
@@ -265,8 +263,9 @@ mod tests {
         let scheduler = HeartbeatScheduler::new(
             registry.clone(),
             db.clone(),
-            Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
-            Arc::new(arc_swap::ArcSwap::from_pointee(Channels::new())),
+            crate::channel_router::ChannelRouter::new(
+                crate::channel_router::ChannelTables::default(),
+            ),
         );
         (scheduler, registry, db, user.id)
     }
