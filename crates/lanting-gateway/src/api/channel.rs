@@ -839,7 +839,10 @@ async fn replay(
 ) {
     // A seq of another gateway (one that ran before with a clock ahead,
     // or another instance) resumes from the start of what is kept.
-    let since = state.channel_router.resume_point(key, since_seq).await;
+    let since = state
+        .channel_router
+        .resume_point(key, since_seq, frame_tx)
+        .await;
     let mut frames = state
         .channel_router
         .replay_since(key, since, frame_tx)
@@ -1031,11 +1034,12 @@ async fn handle_session(
                 // as it closes is not handled.
                 let held = match registered.upgrade() {
                     Some(tx) => state.channel_router.holds(&key, &tx).await,
-                    None => false,
+                    None => None,
                 };
-                if !held {
+                // Handled by the tables it was let in by.
+                let Some(tables) = held else {
                     break;
-                }
+                };
                 if inb.account_id != account_id {
                     // The gateway rejects frames whose
                     // account_id doesn't match the WS upgrade's account.
@@ -1057,7 +1061,7 @@ async fn handle_session(
                     }
                     continue;
                 }
-                handle_inbound(&state, &channel_id, inb).await;
+                handle_inbound(&state, tables, &channel_id, inb).await;
             }
             ChannelFrame::Outbound(_) => {
                 // Outbound flows gateway → adapter only; an adapter
@@ -1119,11 +1123,17 @@ async fn handle_session(
 /// no binding exists, log + drop — the user gets no reply, which is
 /// the operator-visible signal that they need to add a binding (the
 /// startup `dangling_bindings` warning catches the inverse case).
-async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound) {
+///
+/// The message goes by `tables`, one version of the accounts and bindings
+/// (the one its session was found to hold the account by), whatever a
+/// reload swaps in meanwhile.
+async fn handle_inbound(
+    state: &AppState,
+    tables: Arc<ChannelTables>,
+    channel: &str,
+    mut inb: ChannelInbound,
+) {
     crate::metrics::channel_message(channel, "in");
-    // Read once: the message goes by one version of the accounts and
-    // bindings, whatever a reload swaps in meanwhile.
-    let tables = state.channel_router.tables();
     let agent_id_str =
         match channel_router::agent_for_account(&tables.bindings, channel, &inb.account_id) {
             Some(s) => s,
@@ -1241,12 +1251,17 @@ async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound
         let welcome = ChannelMessageContent::Text { text };
         if let Err(e) = state
             .channel_router
-            .deliver(
+            .deliver_with(
+                &tables,
                 channel,
                 &inb.account_id,
                 &inb.sender_id,
                 Some(inb.channel_message_id.clone()),
                 welcome,
+                Vec::new(),
+                None,
+                false,
+                None,
             )
             .await
         {
@@ -1274,12 +1289,17 @@ async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound
             };
             if let Err(e) = state
                 .channel_router
-                .deliver(
+                .deliver_with(
+                    &tables,
                     channel,
                     &inb.account_id,
                     &inb.sender_id,
                     Some(inb.channel_message_id.clone()),
                     rejection,
+                    Vec::new(),
+                    None,
+                    false,
+                    None,
                 )
                 .await
             {
@@ -1442,6 +1462,7 @@ async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound
                         format!("{} on {channel} account {}", inb.sender_id, inb.account_id),
                         format!("{channel} 账号 {} 上的 {}", inb.account_id, inb.sender_id),
                     ),
+                    tables: Arc::clone(&tables),
                     admin: is_admin(
                         state,
                         &tables,
@@ -1486,6 +1507,7 @@ async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound
                         if let Err(e) = state
                             .channel_router
                             .deliver_with(
+                                &tables,
                                 channel,
                                 &inb.account_id,
                                 &peer,
@@ -2597,7 +2619,7 @@ async fn group_admitted(
             // One that asks for the bot is told, and so is the owner, who
             // can turn groups on (issue #273).
             if g.addressed {
-                group_refused(state, channel, agent_id, inb, g, true).await;
+                group_refused(state, tables, channel, agent_id, inb, g, true).await;
             }
             false
         }
@@ -2629,7 +2651,7 @@ async fn group_admitted(
                 Ok(false) => {
                     // Talk not to the bot is no one asking for it.
                     if g.addressed {
-                        group_refused(state, channel, agent_id, inb, g, false).await;
+                        group_refused(state, tables, channel, agent_id, inb, g, false).await;
                     }
                     false
                 }
@@ -2647,6 +2669,7 @@ async fn group_admitted(
 /// while groups are `off` for the account, how to turn them on.
 async fn group_refused(
     state: &AppState,
+    tables: &ChannelTables,
     channel: &str,
     agent_id: lanting_core::AgentId,
     inb: &ChannelInbound,
@@ -2728,6 +2751,7 @@ async fn group_refused(
         Ok(true) => {
             tell_owner(
                 state,
+                tables,
                 channel,
                 &inb.account_id,
                 agent_id,
@@ -2797,6 +2821,7 @@ async fn refused(
     }
     tell_owner(
         state,
+        tables,
         channel,
         &inb.account_id,
         agent_id,
@@ -2818,6 +2843,7 @@ async fn refused(
 #[allow(clippy::too_many_arguments)]
 async fn tell_owner(
     state: &AppState,
+    tables: &ChannelTables,
     channel: &str,
     account_id: &str,
     agent_id: lanting_core::AgentId,
@@ -2963,6 +2989,7 @@ async fn tell_owner(
     if let Err(e) = state
         .channel_router
         .deliver_with(
+            tables,
             channel,
             account_id,
             &owner.sender_id,
@@ -3063,6 +3090,7 @@ pub(crate) async fn place_named(
 /// it was not let in by them yet.
 pub(crate) async fn admit_group_of(
     state: &AppState,
+    tables: &ChannelTables,
     agent: &agent_repo::Agent,
     channel: &str,
     account_id: &str,
@@ -3102,7 +3130,6 @@ pub(crate) async fn admit_group_of(
             told.push(group_id.to_string());
         }
     }
-    let tables = state.channel_router.tables();
     let account = tables.account(channel, account_id);
     let on = account.is_some_and(|a| a.group_policy != crate::config::GroupPolicy::Off);
     if new {
@@ -3176,12 +3203,17 @@ pub(crate) async fn admit_group_of(
                 let kind = place_kind(state, channel, account_id, place).await;
                 if let Err(e) = state
                     .channel_router
-                    .deliver(
+                    .deliver_with(
+                        tables,
                         channel,
                         account_id,
                         place,
                         None,
                         welcome(sees_all, reaches, kind),
+                        Vec::new(),
+                        None,
+                        false,
+                        None,
                     )
                     .await
                 {
@@ -4079,6 +4111,7 @@ pub async fn channel_sender_allow(
         }
         admit_group_of(
             &state,
+            &state.channel_router.tables(),
             &agent,
             &req.channel,
             &req.account_id,
@@ -4678,7 +4711,13 @@ mod tests {
 
         impl Fixture {
             async fn send(&mut self, sender: &str, text: &str) {
-                handle_inbound(&self.state, "telegram", text_from(sender, text)).await;
+                handle_inbound(
+                    &self.state,
+                    self.state.channel_router.tables(),
+                    "telegram",
+                    text_from(sender, text),
+                )
+                .await;
             }
 
             /// `text` from `sender` in group `group`, to the bot or not.
@@ -4694,7 +4733,13 @@ mod tests {
                     space: None,
                     thread: None,
                 });
-                handle_inbound(&self.state, "telegram", inb).await;
+                handle_inbound(
+                    &self.state,
+                    self.state.channel_router.tables(),
+                    "telegram",
+                    inb,
+                )
+                .await;
             }
 
             /// The bot's account takes groups by `policy`, `allow_groups`
@@ -5019,7 +5064,7 @@ mod tests {
             f.forwarded();
             let mut inb = text_from("tg:new", "hi");
             inb.sender_aliases = vec!["tg:old".into(), "discord:old".into(), "tg:new".into()];
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             assert_eq!(f.forwarded(), vec!["tg:new".to_string()]);
             // The old id's admission stays, and counts for the new one.
             assert!(f.allowed("tg:old").await && !f.allowed("tg:new").await);
@@ -5042,7 +5087,7 @@ mod tests {
             // and admits no one in the database.
             let mut inb = text_from("tg:renamed", "hello");
             inb.sender_aliases = vec!["tg:listed".into()];
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             assert_eq!(f.forwarded(), vec!["tg:renamed".to_string()]);
             assert!(!f.allowed("tg:renamed").await);
             assert!(f.may_send("tg:renamed").await);
@@ -5053,7 +5098,7 @@ mod tests {
                 .expect("admit");
             let mut inb = text_from("tg:stranger", "hello");
             inb.sender_aliases = vec!["slack:x".into()];
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             assert!(f.forwarded().is_empty());
             assert!(!f.may_send("tg:stranger").await);
         }
@@ -5095,7 +5140,7 @@ mod tests {
             // This account's adapter names the victim's id as its sender's.
             let mut inb = text_from("tg:attacker", "hi");
             inb.sender_aliases = vec!["tg:victim".into()];
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             assert!(
                 f.forwarded().is_empty(),
                 "not admitted by another account's row"
@@ -5732,6 +5777,7 @@ mod tests {
             // In privacy mode: told how to reach it, and how to turn it off.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 say("tg:-100", "/help@bot", true, Some(false)),
             )
@@ -5752,6 +5798,7 @@ mod tests {
             // Another group, where the bot sees every message: a mention is named.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 say("tg:-200", "talk among ourselves", false, Some(true)),
             )
@@ -5820,6 +5867,7 @@ mod tests {
             // An adapter that no longer knows (it restarted, the bot left) clears it.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 say("tg:-100", "/help@bot", true, None),
             )
@@ -5848,7 +5896,7 @@ mod tests {
                 space: None,
                 thread: None,
             });
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             f.replies();
             assert_eq!(
                 f.state.channel_router.reaches(&key, "tg:-400").await,
@@ -6032,7 +6080,7 @@ mod tests {
                 space: None,
                 thread: None,
             });
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             let got = f.messages();
             let MessageContent::Text { text } = &got[0].content else {
                 panic!("{:?}", got[0].content);
@@ -6113,7 +6161,7 @@ mod tests {
                 space: Some(place("dc:s287", "Acme")),
                 thread: Some(place("dc:t287", "plans")),
             });
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             let agent = agent_repo::list_for_owner(&f.state.db, f.owner)
                 .await
                 .expect("agents")
@@ -6162,7 +6210,7 @@ mod tests {
                 space: None,
                 thread: None,
             });
-            handle_inbound(&f.state, "telegram", lone).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", lone).await;
             let view = channel_access_get(st(), user(), id())
                 .await
                 .expect("view")
@@ -6247,7 +6295,13 @@ mod tests {
                 inb
             };
             for (space, channel) in [("dc:s321", "dc:c321"), ("dc:s322", "dc:c322")] {
-                handle_inbound(&f.state, "telegram", said_in(space, channel, "general")).await;
+                handle_inbound(
+                    &f.state,
+                    f.state.channel_router.tables(),
+                    "telegram",
+                    said_in(space, channel, "general"),
+                )
+                .await;
             }
             let agent = agent_repo::list_for_owner(&f.state.db, f.owner)
                 .await
@@ -6322,7 +6376,13 @@ mod tests {
                 }
             };
             for title in ["chat", "general"] {
-                handle_inbound(&f.state, "telegram", said_in("dc:s322", "dc:c322", title)).await;
+                handle_inbound(
+                    &f.state,
+                    f.state.channel_router.tables(),
+                    "telegram",
+                    said_in("dc:s322", "dc:c322", title),
+                )
+                .await;
                 assert_eq!(
                     named(&view().await, "dc:c322"),
                     (title.to_string(), Some("Acme".to_string()))
@@ -6366,6 +6426,7 @@ mod tests {
             // offered the whole server or the channel.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c1", "general"), ("dc:t1", "plans"), "hi"),
             )
@@ -6429,12 +6490,14 @@ mod tests {
             // answered in its thread, named with the server and channel.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c2", "dev"), ("dc:t2", "bug"), "one"),
             )
             .await;
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c2", "dev"), ("dc:t3", "idea"), "two"),
             )
@@ -6493,12 +6556,14 @@ mod tests {
             f.replies();
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c1", "general"), ("dc:t4", "a"), "yes"),
             )
             .await;
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c2", "dev"), ("dc:t5", "b"), "no"),
             )
@@ -6514,12 +6579,14 @@ mod tests {
             // dropped, and so is an id with a space in it.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c1", "general"), ("dc:t2", "bug"), "moved"),
             )
             .await;
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c 1", "general"), ("dc:t6", "x"), "spaced"),
             )
@@ -6529,18 +6596,21 @@ mod tests {
             // A thread named with a channel's id, or a server's, is dropped.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c1", "general"), ("dc:c2", "dev"), "a channel"),
             )
             .await;
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c1", "general"), ("dc:s1", "Acme"), "a server"),
             )
             .await;
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c1", "general"), ("dc:c1", "general"), "itself"),
             )
@@ -6551,6 +6621,7 @@ mod tests {
             f.groups(GroupPolicy::Allowlist, &["dc:s9"]);
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_place(
                     ("dc:s9", "Nine"),
@@ -6567,6 +6638,7 @@ mod tests {
             f.groups(GroupPolicy::Allowlist, &[]);
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_place(
                     ("dc:s7", "Seven"),

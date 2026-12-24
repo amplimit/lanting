@@ -936,6 +936,7 @@ async fn end_chat_reply(
     };
     let ended = router
         .deliver_with(
+            &router.tables(),
             channel,
             account_id,
             to,
@@ -2002,12 +2003,12 @@ async fn route_outbound(agent_id: AgentId, msg: OutboundMessage, ctx: &AgentSock
 /// account, sender)`: its binding allows it, or the sender was admitted.
 async fn channel_send_permitted(
     ctx: &AgentSocketCtx,
+    tables: &crate::channel_router::ChannelTables,
     agent_id: AgentId,
     channel: &str,
     account_id: &str,
     sender_id: &str,
 ) -> Result<(), crate::channel_router::OutboundRefusal> {
-    let tables = ctx.channel_router.tables();
     crate::channel_router::send_permitted(
         &ctx.db,
         &tables.bindings,
@@ -2083,9 +2084,12 @@ pub(crate) async fn deliver_outbound(
                 ctx.chat_replies
                     .of(agent_id, &msg.channel_id, chat, msg.last)
             });
-        let refusal = channel_send_permitted(ctx, agent_id, channel, account_id, sender_id)
-            .await
-            .err();
+        // Checked and sent by one version of the accounts and bindings.
+        let tables = ctx.channel_router.tables();
+        let refusal =
+            channel_send_permitted(ctx, &tables, agent_id, channel, account_id, sender_id)
+                .await
+                .err();
         if let Some(refusal) = refusal {
             warn!(
                 %agent_id,
@@ -2172,6 +2176,7 @@ pub(crate) async fn deliver_outbound(
             Some(content) => match ctx
                 .channel_router
                 .deliver_with(
+                    &tables,
                     channel,
                     account_id,
                     sender_id,
@@ -2834,9 +2839,16 @@ async fn send_out(
     }
     // Somewhere it can go, before anything is kept.
     if let Some((channel, account, sender)) = crate::channel_id_codec::decode(&channel_id) {
-        channel_send_permitted(ctx, agent_id, channel, account, sender)
-            .await
-            .map_err(|r| format!("this conversation cannot be sent files ({})", r.as_str()))?;
+        channel_send_permitted(
+            ctx,
+            &ctx.channel_router.tables(),
+            agent_id,
+            channel,
+            account,
+            sender,
+        )
+        .await
+        .map_err(|r| format!("this conversation cannot be sent files ({})", r.as_str()))?;
     } else {
         let session = channel_id
             .parse::<crate::webchat::SessionId>()
@@ -2929,9 +2941,16 @@ async fn run_ask_choice(
         .clone()
         .ok_or("ask_choice works only while answering someone's message")?;
     if let Some((channel, account, sender)) = crate::channel_id_codec::decode(&channel_id) {
-        channel_send_permitted(ctx, agent_id, channel, account, sender)
-            .await
-            .map_err(|r| format!("this conversation cannot be asked ({})", r.as_str()))?;
+        channel_send_permitted(
+            ctx,
+            &ctx.channel_router.tables(),
+            agent_id,
+            channel,
+            account,
+            sender,
+        )
+        .await
+        .map_err(|r| format!("this conversation cannot be asked ({})", r.as_str()))?;
     } else if channel_id.parse::<crate::webchat::SessionId>().is_err() {
         return Err("ask_choice works only while answering someone's message".into());
     }
@@ -4163,9 +4182,16 @@ impl ChatWriting {
         if !ctx.channel_router.takes_writing(&key).await {
             return None;
         }
-        channel_send_permitted(ctx, agent_id, channel, account_id, to)
-            .await
-            .ok()?;
+        channel_send_permitted(
+            ctx,
+            &ctx.channel_router.tables(),
+            agent_id,
+            channel,
+            account_id,
+            to,
+        )
+        .await
+        .ok()?;
         let language = agents_repo::find_by_id(&ctx.db, agent_id)
             .await
             .ok()

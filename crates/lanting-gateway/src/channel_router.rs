@@ -316,15 +316,19 @@ impl ChannelRouter {
         true
     }
 
-    /// Whether `tx` is the session of `key`'s adapter now, let in by the
-    /// `adapter_token_ref` the account has now.
-    pub async fn holds(&self, key: &AccountKey, tx: &mpsc::Sender<ChannelFrame>) -> bool {
+    /// The tables `tx` is the session of `key`'s adapter by, let in by the
+    /// `adapter_token_ref` the account has in them: what handles the frame
+    /// it sent goes by them. `None` when it no longer is.
+    pub async fn holds(
+        &self,
+        key: &AccountKey,
+        tx: &mpsc::Sender<ChannelFrame>,
+    ) -> Option<Arc<ChannelTables>> {
         let map = self.inner.lock().await;
-        let tables = self.tables.load();
-        map.get(key).is_some_and(|state| {
-            state.tx.as_ref().is_some_and(|t| t.same_channel(tx))
-                && tables.token_ref(key) == Some(state.token_ref.as_str())
-        })
+        let tables = self.tables.load_full();
+        map.get(key)
+            .is_some_and(|state| held(state, &tables, key, tx))
+            .then_some(tables)
     }
 
     /// Whether group `group` of `key` was kept as used while the account was
@@ -447,6 +451,17 @@ impl ChannelRouter {
         self.register_as(key, tx, &token_ref, false, false).await
     }
 
+    /// What is kept for `key`'s resume, whoever holds it.
+    #[cfg(test)]
+    pub async fn kept(&self, key: &AccountKey) -> Vec<ChannelFrame> {
+        self.inner
+            .lock()
+            .await
+            .get_mut(key)
+            .map(|state| frames_after(state, 0))
+            .unwrap_or_default()
+    }
+
     /// [`Self::register`] for an adapter that resumes as it connects: until
     /// its replay ([`Self::replay_since`], [`Self::replay_more`]) catches
     /// up, new deliveries are only buffered, so none reaches it before the
@@ -490,13 +505,21 @@ impl ChannelRouter {
         true
     }
 
-    /// Where a `Resume` from `since_seq` starts: there, unless it is a seq
-    /// this gateway never gave (at or past its next one), from a gateway
-    /// that ran before with its clock ahead or another instance: then from
-    /// the start of what is kept.
-    pub async fn resume_point(&self, key: &AccountKey, since_seq: u64) -> u64 {
-        match self.inner.lock().await.get(key) {
-            Some(state) if since_seq >= state.next_seq => 0,
+    /// Where a `Resume` from `since_seq` through `tx` starts: there, unless
+    /// it is a seq this gateway never gave (at or past its next one), from a
+    /// gateway that ran before with its clock ahead or another instance:
+    /// then from the start of what is kept. A session that no longer holds
+    /// the account resumes nothing, so it is told nothing of what is kept.
+    pub async fn resume_point(
+        &self,
+        key: &AccountKey,
+        since_seq: u64,
+        tx: &mpsc::Sender<ChannelFrame>,
+    ) -> u64 {
+        let map = self.inner.lock().await;
+        let tables = self.tables.load();
+        match map.get(key) {
+            Some(state) if held(state, &tables, key, tx) && since_seq >= state.next_seq => 0,
             _ => since_seq,
         }
     }
@@ -527,7 +550,9 @@ impl ChannelRouter {
         in_reply_to: Option<String>,
         content: ChannelMessageContent,
     ) -> Result<u64, DeliverError> {
+        let tables = self.tables();
         self.deliver_with(
+            &tables,
             channel,
             account_id,
             sender_id,
@@ -543,10 +568,13 @@ impl ChannelRouter {
 
     /// [`Self::deliver`], with rows of buttons under the message, or a poll
     /// in its place; a part of a reply, and of the reply being written it
-    /// is (issue #325).
+    /// is (issue #325). Sent as decided under `tables`: refused with
+    /// `NotConfigured` when they no longer give the account the token it
+    /// has now, so the reply of one bot never goes to the next.
     #[allow(clippy::too_many_arguments)]
     pub async fn deliver_with(
         &self,
+        tables: &ChannelTables,
         channel: &str,
         account_id: &str,
         sender_id: &str,
@@ -560,11 +588,14 @@ impl ChannelRouter {
         let key = AccountKey::new(channel, account_id);
         let (tx, frame, seq) = {
             let mut map = self.inner.lock().await;
-            let tables = self.tables.load();
+            let now = self.tables.load();
+            if tables.token_ref(&key) != now.token_ref(&key) {
+                return Err(DeliverError::NotConfigured(key));
+            }
             // Kept before any adapter connected too: after a gateway
             // restart, until the adapter is back to resume; never for an
             // account not configured.
-            let Some(state) = state_for(&mut map, &tables, &key) else {
+            let Some(state) = state_for(&mut map, &now, &key) else {
                 return Err(DeliverError::NotConfigured(key));
             };
             let seq = state.next_seq;
@@ -666,9 +697,10 @@ impl ChannelRouter {
     /// If no `AccountState` exists for `key`, returns an empty Vec:
     /// nothing was ever delivered for it.
     ///
-    /// Starts a replay through `tx` when it is the registered sender:
-    /// until [`Self::replay_more`] reports it caught up, new deliveries
-    /// are only buffered.
+    /// Only for `tx` while it holds the account ([`Self::holds`]): then a
+    /// replay through it starts, and until [`Self::replay_more`] reports it
+    /// caught up, new deliveries are only buffered. Another session, one a
+    /// newer connection or a token change ended, gets nothing.
     pub async fn replay_since(
         &self,
         key: &AccountKey,
@@ -676,18 +708,19 @@ impl ChannelRouter {
         tx: &mpsc::Sender<ChannelFrame>,
     ) -> Vec<ChannelFrame> {
         let mut map = self.inner.lock().await;
-        let Some(state) = map.get_mut(key) else {
+        let tables = self.tables.load();
+        let Some(state) = map.get_mut(key).filter(|s| held(s, &tables, key, tx)) else {
             return Vec::new();
         };
-        if state.tx.as_ref().is_some_and(|t| t.same_channel(tx)) {
-            state.replaying = Some(tx.clone());
-        }
+        state.replaying = Some(tx.clone());
         frames_after(state, since_seq)
     }
 
     /// Frames buffered after `after_seq` while the replay through `tx`
     /// was being sent. Empty means it caught up: it ends, and deliveries
-    /// go straight to the adapter again.
+    /// go straight to the adapter again. Nothing once `tx` no longer holds
+    /// the account: what is kept for the bot the account lets in now never
+    /// goes through a session of another.
     pub async fn replay_more(
         &self,
         key: &AccountKey,
@@ -695,7 +728,8 @@ impl ChannelRouter {
         tx: &mpsc::Sender<ChannelFrame>,
     ) -> Vec<ChannelFrame> {
         let mut map = self.inner.lock().await;
-        let Some(state) = map.get_mut(key) else {
+        let tables = self.tables.load();
+        let Some(state) = map.get_mut(key).filter(|s| held(s, &tables, key, tx)) else {
             return Vec::new();
         };
         let frames = frames_after(state, after_seq);
@@ -704,6 +738,18 @@ impl ChannelRouter {
         }
         frames
     }
+}
+
+/// Whether `tx` is the session `state` holds, under the token `tables` give
+/// the account.
+fn held(
+    state: &AccountState,
+    tables: &ChannelTables,
+    key: &AccountKey,
+    tx: &mpsc::Sender<ChannelFrame>,
+) -> bool {
+    state.tx.as_ref().is_some_and(|t| t.same_channel(tx))
+        && tables.token_ref(key) == Some(state.token_ref.as_str())
 }
 
 fn frames_after(state: &mut AccountState, seq: u64) -> Vec<ChannelFrame> {
@@ -1231,7 +1277,8 @@ mod tests {
             .await
             .expect("deliver");
         assert_eq!(second, first + 1);
-        let kept = router.replay_since(&key, 0, &stranger()).await;
+        let kept = router.kept(&key).await;
+        assert!(!kept.is_empty());
         assert!(
             kept.iter().all(|f| matches!(f, ChannelFrame::Outbound(_))),
             "kept for a resume"
@@ -1307,10 +1354,12 @@ mod tests {
             )
             .await;
         assert!(matches!(kept, Err(DeliverError::NoSession(_))));
-        assert_eq!(router.resume_point(&key, u64::MAX / 2).await, 0);
-        assert_eq!(router.resume_point(&key, 3).await, 3);
+        let (tx, _rx) = mpsc::channel(8);
+        router.register(key.clone(), tx.clone()).await;
+        assert_eq!(router.resume_point(&key, u64::MAX / 2, &tx).await, 0);
+        assert_eq!(router.resume_point(&key, 3, &tx).await, 3);
         let unknown = AccountKey::new("telegram", "ghost");
-        assert_eq!(router.resume_point(&unknown, 9).await, 9);
+        assert_eq!(router.resume_point(&unknown, 9, &tx).await, 9);
     }
 
     #[tokio::test]
@@ -1356,7 +1405,7 @@ mod tests {
             .expect("deliver must not wait for the adapter");
         assert!(matches!(r, Err(DeliverError::Stalled(_))), "{r:?}");
         assert_eq!(
-            router.replay_since(&key, 0, &stranger()).await.len(),
+            router.kept(&key).await.len(),
             2,
             "the dropped frame stays replayable"
         );
@@ -1367,7 +1416,7 @@ mod tests {
         );
         assert!(matches!(send().await, Err(DeliverError::NoSession(_))));
         assert_eq!(
-            router.replay_since(&key, 0, &stranger()).await.len(),
+            router.kept(&key).await.len(),
             3,
             "replies while the adapter is away are buffered too"
         );
@@ -1607,6 +1656,7 @@ mod tests {
         }
 
         router.unregister(&key, &tx).await;
+        router.register(key.clone(), tx.clone()).await;
         let replayed = router.replay_since(&key, delivered[0], &tx).await;
         let seqs: Vec<u64> = replayed
             .iter()
@@ -1794,7 +1844,7 @@ mod tests {
                 .is_some()
         );
         assert!(
-            !router.holds(&key, &tx).await,
+            router.holds(&key, &tx).await.is_none(),
             "not let in by the tables now"
         );
         drop(tx);
@@ -1812,7 +1862,11 @@ mod tests {
         router.note_open(&key, "tg:-1", true).await;
         assert_eq!(router.sees_all(&key, "tg:-1").await, None);
         assert!(!router.kept_open(&key, "tg:-1").await);
-        assert_eq!(router.resume_point(&key, 9).await, 9, "no seq kept");
+        assert_eq!(
+            router.resume_point(&key, 9, &stranger()).await,
+            9,
+            "no seq kept"
+        );
         // Another bot of the same name has none of the old one's replies.
         assert!(
             router
@@ -1857,7 +1911,15 @@ mod tests {
         drop(old);
         assert!(old_rx.recv().await.is_none(), "the old session ends");
         assert!(router.close_ended().await.is_empty());
-        assert!(router.holds(&key, &new).await);
+        assert_eq!(
+            router
+                .holds(&key, &new)
+                .await
+                .expect("held")
+                .token_ref(&key),
+            Some(rotated),
+            "held by the tables it was let in by"
+        );
         assert!(
             router.replay_since(&key, 0, &new).await.is_empty(),
             "nothing kept for the old token goes to the new"
@@ -1867,6 +1929,87 @@ mod tests {
             .await
             .expect("the new session takes replies");
         assert!(new_rx.recv().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_replay_a_new_token_ended_sends_nothing_more() {
+        let router = router();
+        let key = AccountKey::new("telegram", "bot");
+        let (old, _old_rx) = mpsc::channel(8);
+        router.register_resuming(key.clone(), old.clone()).await;
+        text(&router, "bot").await.expect("kept for the replay");
+        let first = router.replay_since(&key, 0, &old).await;
+        assert_eq!(first.len(), 1);
+        let rotated = "secret:channel:telegram:bot-2";
+        assert!(router.swap(tables_of(&[("bot", rotated)])).is_some());
+        // A reply for the bot the new token lets in, before its adapter is
+        // connected.
+        assert!(matches!(
+            text(&router, "bot").await,
+            Err(DeliverError::NoSession(_))
+        ));
+        assert!(
+            router
+                .replay_more(&key, seqs(&first)[0], &old)
+                .await
+                .is_empty(),
+            "the old session's replay sends none of it"
+        );
+        assert!(router.replay_since(&key, 0, &old).await.is_empty());
+        assert_eq!(
+            router.resume_point(&key, u64::MAX / 2, &old).await,
+            u64::MAX / 2
+        );
+        let (new, _new_rx) = mpsc::channel(8);
+        assert!(
+            router
+                .register_as(key.clone(), new.clone(), rotated, true, false)
+                .await
+        );
+        assert_eq!(
+            router.replay_since(&key, 0, &new).await.len(),
+            1,
+            "it is for the new adapter"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_decided_before_a_new_token_is_not_sent() {
+        let router = router();
+        let key = AccountKey::new("telegram", "bot");
+        let (old, mut old_rx) = mpsc::channel(4);
+        assert!(router.register(key.clone(), old).await);
+        let checked = router.tables();
+        let rotated = "secret:channel:telegram:bot-2";
+        assert!(router.swap(tables_of(&[("bot", rotated)])).is_some());
+        let (new, mut new_rx) = mpsc::channel(4);
+        assert!(
+            router
+                .register_as(key.clone(), new, rotated, false, false)
+                .await
+        );
+        let sent = router
+            .deliver_with(
+                &checked,
+                "telegram",
+                "bot",
+                "tg:1",
+                None,
+                ChannelMessageContent::Text { text: "hi".into() },
+                Vec::new(),
+                None,
+                false,
+                None,
+            )
+            .await;
+        assert!(matches!(sent, Err(DeliverError::NotConfigured(_))));
+        assert!(new_rx.try_recv().is_err(), "not to the new bot");
+        assert!(old_rx.try_recv().is_err(), "nor to the old");
+        assert!(router.kept(&key).await.is_empty(), "nor kept");
+        text(&router, "bot")
+            .await
+            .expect("decided under the tables now, it goes");
+        assert!(new_rx.try_recv().is_ok());
     }
 
     #[test]
