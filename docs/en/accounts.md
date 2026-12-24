@@ -27,6 +27,7 @@ allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000", "https://la
 ```
 # Caddy
 lanting.example.com {
+    # Caddy sets X-Forwarded-For to the client's address itself.
     reverse_proxy 127.0.0.1:3000 {
         header_up -X-Forwarded-Prefix
     }
@@ -47,12 +48,18 @@ server {
         proxy_set_header X-Forwarded-Prefix "";
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
+        # The client's address for the audit log. Unset, nginx passes on what
+        # the client sent in these headers, and the gateway trusts this host.
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_read_timeout 1h;
     }
 }
 ```
 
 Passwords are kept as Argon2id hashes in the gateway's database. A browser holds a random token in a cookie (`HttpOnly`, `SameSite=Lax`, `Secure` over https) of which the database has a hash; it is signed out after 30 days unused, when its person signs it out (the **account** page lists them), or changes their password on another. After five wrong passwords for a name each further try waits, up to 30 seconds, except on browsers the person signed in on before (a second cookie, `lanting_browser`, tells them): someone who keeps guessing keeps no one out of theirs. On a new browser in such a case, a link lets them in. Sign-ins, failed ones, links and changes are in the audit log (`login.*`, `user.*`), those made on the host too, with `on_host`, and the operator reads them on the [gateway's audit log](dashboard.md#the-gateways-audit-log); a try with a name nobody has is in the gateway's log. A [backup](install.md#backup-and-restore) has the accounts with the hashes of their passwords, but no browser's sign-in and no link.
+
+**Where a sign-in came from** (issue #503). The `login.*` events a browser's request records (signed in, failed, signed out, a password set, a link made, the login turned on or off) carry `ip`: the client's address, as far as the gateway can vouch for it. That is the address the connection came from, unless it came from a proxy the gateway trusts, the same as for `X-Forwarded-Prefix`: this host itself (loopback), or with `trust_header` the `allowed_proxies` only. From such a proxy the gateway reads `X-Forwarded-For` from the right, as each proxy adds the address it was called from, and takes the first address that is not a trusted proxy's; where none is, the farthest proxy's, and where an entry is not an address, the last proxy's before it. Without that header it takes `X-Real-IP`. From anyone else both headers are ignored. Only an IPv4 or IPv6 address is recorded (one written with a port or in brackets, as the address alone; an IPv4 address in IPv6 form, as IPv4). Behind nginx on the same host, the client's address is recorded when nginx sets it (`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and `X-Real-IP $remote_addr`, as the examples here do); without them nginx passes on whatever the client wrote in these headers, and as the gateway trusts this host, the client chooses what is recorded, or it is `127.0.0.1`. Caddy sets `X-Forwarded-For` to the client's address itself. Behind Cloudflare and nginx, it is Cloudflare's address unless nginx takes the client's from Cloudflare (`set_real_ip_from` with Cloudflare's ranges and `real_ip_header CF-Connecting-IP`). A proxy that passes the client's own `X-Forwarded-For` on without adding to it lets the client choose what is recorded. Events made on the host, with `on_host`, have none. The operator finds them by address on the [gateway's audit log](dashboard.md#the-gateways-audit-log); they are kept as long as the rest of the audit log.
 
 <a id="multi-user-mode-behind-an-sso-proxy"></a>
 ## Multi-user mode behind an SSO proxy
@@ -83,6 +90,8 @@ The gateway reads the user's identity from one header, `trust_header.header` (de
 2. The user whose external id equals the value. Matching is exact and case-sensitive: `Alice@example.com` and `alice@example.com` are different identities, so provision the value exactly as your proxy emits it. External ids are visible ASCII (inner spaces allowed), without commas, and cannot be UUIDs.
 
 Anything else gets 403; users are never created on the fly. A request carrying the header more than once is refused. The header name cannot be one HTTP already uses (`Host`, `Cookie`, `Authorization`, `Connection`, ...).
+
+The proxy signs people in, not Lanting, so there is no sign-in of its own: a person's first request, their first after 12 hours without one and their first from another address are recorded as `login.signed_in` with `"by": "trust_header"`, the browser and the [address](#accounts) it came from. The gateway keeps when it last saw each person in its memory only, so after a restart their next request is recorded again. Nobody is the operator with `trust_header`, so these are read in the gateway's database or by each person on `/me/audit-log`.
 
 Provision users with the value the proxy will send:
 
@@ -154,6 +163,10 @@ location / {
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $connection_upgrade;   # map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+    # The client's address for the audit log. Unset, nginx passes on what
+    # the client sent in these headers, and the gateway trusts this host.
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Real-IP $remote_addr;
     proxy_pass http://127.0.0.1:3000;
 }
 ```

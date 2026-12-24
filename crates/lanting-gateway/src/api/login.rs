@@ -16,11 +16,11 @@ use serde_json::json;
 use crate::AppState;
 use crate::api::ApiError;
 use crate::audit;
-use crate::auth::AuthedUser;
+use crate::auth::{AuthedUser, ClientAddress};
 use crate::login::{Caller, MIN_PASSWORD, Sender, browser_cookie, browser_token, cookie, refused};
 
 /// What a browser calls itself, as it is listed.
-fn browser(headers: &HeaderMap) -> String {
+pub(crate) fn browser(headers: &HeaderMap) -> String {
     headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -110,6 +110,7 @@ pub struct SignIn {
 /// is disabled or has no password yet are told apart in the log alone.
 pub async fn sign_in(
     State(state): State<AppState>,
+    from: ClientAddress,
     headers: HeaderMap,
     Json(req): Json<SignIn>,
 ) -> Result<Response, ApiError> {
@@ -136,7 +137,8 @@ pub async fn sign_in(
     };
     if !right || user.disabled {
         // Not waited for: it would tell a name someone has by its time.
-        let details = json!({ "browser": browser(&headers), "disabled": user.disabled });
+        let details =
+            json!({ "browser": browser(&headers), "disabled": user.disabled, "ip": from.json() });
         tokio::spawn(async move {
             audit::record_user_action(&state.db, user.id, "login.failed", details).await;
         });
@@ -147,7 +149,7 @@ pub async fn sign_in(
         &state.db,
         user.id,
         "login.signed_in",
-        json!({ "browser": browser(&headers) }),
+        json!({ "browser": browser(&headers), "ip": from.json() }),
     )
     .await;
     Ok(response)
@@ -156,6 +158,7 @@ pub async fn sign_in(
 /// `POST /login/out`.
 pub async fn sign_out(
     State(state): State<AppState>,
+    from: ClientAddress,
     user: AuthedUser,
     caller: Option<Extension<Caller>>,
     headers: HeaderMap,
@@ -163,7 +166,13 @@ pub async fn sign_out(
     if let Some(session) = session(caller.as_ref())
         && logins::sign_out(&state.db, user.id, session).await?
     {
-        audit::record_user_action(&state.db, user.id, "login.signed_out", json!({})).await;
+        audit::record_user_action(
+            &state.db,
+            user.id,
+            "login.signed_out",
+            json!({ "ip": from.json() }),
+        )
+        .await;
     }
     let mut response = StatusCode::NO_CONTENT.into_response();
     response
@@ -216,6 +225,7 @@ pub struct LinkPassword {
 /// `POST /login/link/password`: use the link up, and sign in.
 pub async fn link_password(
     State(state): State<AppState>,
+    from: ClientAddress,
     headers: HeaderMap,
     Json(req): Json<LinkPassword>,
 ) -> Result<Response, ApiError> {
@@ -237,7 +247,7 @@ pub async fn link_password(
         &state.db,
         user.id,
         "login.password_set",
-        json!({ "by": "link", "browser": browser(&headers) }),
+        json!({ "by": "link", "browser": browser(&headers), "ip": from.json() }),
     )
     .await;
     // Made with `lanting user invite`, or before accounts came with an agent: at
@@ -294,6 +304,7 @@ fn taken(e: DbError) -> ApiError {
 /// the caller has one, and is signed in.
 pub async fn turn_on(
     State(state): State<AppState>,
+    from: ClientAddress,
     user: AuthedUser,
     headers: HeaderMap,
     Json(req): Json<SignIn>,
@@ -324,7 +335,7 @@ pub async fn turn_on(
         &state.db,
         user.id,
         "login.turned_on",
-        json!({ "name": name }),
+        json!({ "name": name, "ip": from.json() }),
     )
     .await;
     let_in(&state, user.id, &hash, &headers).await
@@ -358,6 +369,7 @@ async fn must_know(
 /// signed out. The accounts stay.
 pub async fn turn_off(
     State(state): State<AppState>,
+    from: ClientAddress,
     user: AuthedUser,
     caller: Option<Extension<Caller>>,
     Json(req): Json<PresentPassword>,
@@ -366,7 +378,13 @@ pub async fn turn_off(
     must_be_on(&state).await?;
     must_know(&state, &user, caller.as_ref(), req.password).await?;
     logins::turn_off(&state.db).await?;
-    audit::record_user_action(&state.db, user.id, "login.turned_off", json!({})).await;
+    audit::record_user_action(
+        &state.db,
+        user.id,
+        "login.turned_off",
+        json!({ "ip": from.json() }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -380,6 +398,7 @@ pub struct PasswordPut {
 /// `PUT /me/password`: change it, and sign out every other browser.
 pub async fn change_password(
     State(state): State<AppState>,
+    from: ClientAddress,
     user: AuthedUser,
     caller: Option<Extension<Caller>>,
     headers: HeaderMap,
@@ -410,7 +429,7 @@ pub async fn change_password(
         &state.db,
         user.id,
         "login.password_set",
-        json!({ "by": "present password" }),
+        json!({ "by": "present password", "ip": from.json() }),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
@@ -451,6 +470,7 @@ pub async fn sessions(
 /// `DELETE /me/sessions/:id`: sign one of them out.
 pub async fn end_session(
     State(state): State<AppState>,
+    from: ClientAddress,
     user: AuthedUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
@@ -461,7 +481,7 @@ pub async fn end_session(
         &state.db,
         user.id,
         "login.signed_out",
-        json!({ "session": id }),
+        json!({ "session": id, "ip": from.json() }),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
@@ -470,6 +490,7 @@ pub async fn end_session(
 /// `DELETE /me/sessions`: sign out every browser but the one that asks.
 pub async fn end_other_sessions(
     State(state): State<AppState>,
+    from: ClientAddress,
     user: AuthedUser,
     caller: Option<Extension<Caller>>,
 ) -> Result<StatusCode, ApiError> {
@@ -478,7 +499,7 @@ pub async fn end_other_sessions(
         &state.db,
         user.id,
         "login.signed_out",
-        json!({ "others": ended }),
+        json!({ "others": ended, "ip": from.json() }),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
@@ -614,6 +635,7 @@ fn link_address(
 async fn new_link(
     state: &AppState,
     by: &AuthedUser,
+    from: ClientAddress,
     user: UserId,
     headers: &HeaderMap,
 ) -> Result<NewLink, ApiError> {
@@ -629,7 +651,7 @@ async fn new_link(
         &state.db,
         by.id,
         "login.link_made",
-        json!({ "user_id": user.to_string() }),
+        json!({ "user_id": user.to_string(), "ip": from.json() }),
     )
     .await;
     let here = headers
@@ -651,6 +673,7 @@ async fn new_link(
 /// password by.
 pub async fn add_person(
     State(state): State<AppState>,
+    from: ClientAddress,
     user: AuthedUser,
     headers: HeaderMap,
     Json(req): Json<NewPerson>,
@@ -681,7 +704,7 @@ pub async fn add_person(
     )
     .await;
     give_first_agent(&state, id, display_name).await;
-    let link = new_link(&state, &user, id, &headers).await?;
+    let link = new_link(&state, &user, from, id, &headers).await?;
     Ok((StatusCode::CREATED, Json(link)))
 }
 
@@ -701,6 +724,7 @@ fn person(id: &str) -> Result<UserId, ApiError> {
 /// their password. The password they have works until it is used.
 pub async fn person_link(
     State(state): State<AppState>,
+    from: ClientAddress,
     user: AuthedUser,
     Path(id): Path<String>,
     headers: HeaderMap,
@@ -711,7 +735,7 @@ pub async fn person_link(
     users::find_by_id(&state.db, id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    Ok(Json(new_link(&state, &user, id, &headers).await?))
+    Ok(Json(new_link(&state, &user, from, id, &headers).await?))
 }
 
 /// A line between two people, as the operator sees it (issue #459).
@@ -1489,6 +1513,88 @@ mod tests {
             .await
             .unwrap();
         assert!(!kept.contains("one"), "no password in it: {kept}");
+    }
+
+    /// `body` posted to `path` by a connection from `peer`, with `forwarded`
+    /// as its `X-Forwarded-For`.
+    async fn from_peer(
+        page: &Page,
+        path: &str,
+        body: Value,
+        peer: [u8; 4],
+        forwarded: Option<&str>,
+    ) -> StatusCode {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::ORIGIN, "http://127.0.0.1:3000")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(forwarded) = forwarded {
+            request = request.header("x-forwarded-for", forwarded);
+        }
+        let mut request = request.body(Body::from(body.to_string())).unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                peer, 50000,
+            ))));
+        page.app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    /// The address the latest `action` recorded, once it is recorded.
+    async fn address_of(state: &AppState, action: &str) -> Option<String> {
+        for _ in 0..100 {
+            let found: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT json_extract(details, '$.ip') FROM audit_log WHERE action = ?1 \
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            )
+            .bind(action)
+            .fetch_optional(&state.db)
+            .await
+            .unwrap();
+            if let Some(ip) = found {
+                return ip;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("no {action}");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_records_the_address_the_gateway_vouches_for() {
+        let (state, anyone) = fresh().await;
+        let ada = on(&anyone).await;
+        ada.call(Method::POST, "/api/login/out", Value::Null).await;
+        let right = json!({ "name": "ada", "password": PASSWORD });
+        // Through a proxy on this host, which added the address it was called
+        // from to what the client said.
+        let through = Some("10.1.2.3, 203.0.113.5");
+        assert_eq!(
+            from_peer(&anyone, "/api/login", right, [127, 0, 0, 1], through).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            address_of(&state, "login.signed_in").await.as_deref(),
+            Some("203.0.113.5")
+        );
+        // From elsewhere, what the client says of itself is not taken.
+        let wrong = json!({ "name": "ada", "password": "not her password at all" });
+        assert_eq!(
+            from_peer(
+                &anyone,
+                "/api/login",
+                wrong,
+                [192, 0, 2, 8],
+                Some("198.51.100.1")
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            address_of(&state, "login.failed").await.as_deref(),
+            Some("192.0.2.8")
+        );
     }
 
     #[tokio::test]

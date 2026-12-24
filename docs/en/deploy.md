@@ -61,6 +61,7 @@ allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000", "https://la
 ```
 # Caddy
 lanting.example.com {
+    # Caddy sets X-Forwarded-For to the client's address itself.
     reverse_proxy 127.0.0.1:3000 {
         header_up -X-Forwarded-Prefix
     }
@@ -90,6 +91,10 @@ server {
         proxy_set_header X-Forwarded-Prefix /schen;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
+        # The client's address for the audit log. Unset, nginx passes on what
+        # the client sent in these headers, and the gateway trusts this host.
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_read_timeout 1h;
     }
     # Webhooks, if you use them, on the gateway's listen address.

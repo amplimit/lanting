@@ -25,13 +25,16 @@
 //! already-validated subject. Replaces the v0.5 `state.current_user`
 //! single-user assumption.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{ConnectInfo, FromRef as _, FromRequestParts, State};
-use axum::http::HeaderName;
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName};
 use lanting_core::UserId;
 use lanting_db::repo::users::{self, User};
 use tracing::{debug, warn};
@@ -233,6 +236,162 @@ pub fn reject_agent_pool_overlap(proxies: &[IpCidr], agent_pool_cidr: &str) -> R
     }
 }
 
+/// Whether the gateway takes what `peer` says of a request it passes on, its
+/// path (`X-Forwarded-Prefix`) and its client (`X-Forwarded-For`): one of
+/// `proxies` (`trust_header.allowed_proxies`) with `trust_header`, else this
+/// host.
+pub fn trusted_peer(proxies: Option<&[IpCidr]>, peer: IpAddr) -> bool {
+    match proxies {
+        Some(proxies) => proxies.iter().any(|net| net.contains(peer)),
+        None => peer.to_canonical().is_loopback(),
+    }
+}
+
+/// One address of `X-Forwarded-For` or `X-Real-IP`, with a port or in
+/// brackets as some proxies write it; nothing but an address.
+fn forwarded_address(hop: &str) -> Option<IpAddr> {
+    let hop = hop.trim();
+    let ip = IpAddr::from_str(hop)
+        .ok()
+        .or_else(|| SocketAddr::from_str(hop).ok().map(|addr| addr.ip()))
+        .or_else(|| {
+            hop.strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .and_then(|h| Ipv6Addr::from_str(h).ok())
+                .map(IpAddr::V6)
+        })?;
+    Some(ip.to_canonical())
+}
+
+/// The address of the client that sent a request, as far as the gateway can
+/// vouch for it (issue #503). From a peer it does not trust ([`trusted_peer`]),
+/// the peer's own. From a trusted one, `X-Forwarded-For` is read from the
+/// right, as each proxy adds the address it was called from: the first
+/// address that is not a trusted proxy's is the client's. Where that header
+/// holds no such address, or one that is not an address before it, the
+/// leftmost trusted one read is taken; without the header, `X-Real-IP`.
+pub fn client_address(
+    proxies: Option<&[IpCidr]>,
+    peer: Option<IpAddr>,
+    headers: &HeaderMap,
+) -> Option<IpAddr> {
+    let peer = peer?.to_canonical();
+    if !trusted_peer(proxies, peer) {
+        return Some(peer);
+    }
+    // `None` for a value that is not text, where reading from the right stops.
+    let mut hops: Vec<Option<&str>> = Vec::new();
+    for value in headers.get_all("x-forwarded-for") {
+        match value.to_str() {
+            Ok(value) => hops.extend(value.split(',').map(Some)),
+            Err(_) => hops.push(None),
+        }
+    }
+    if hops.is_empty() {
+        let mut real = headers.get_all("x-real-ip").iter();
+        return match (real.next(), real.next()) {
+            (Some(value), None) => Some(
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(forwarded_address)
+                    .unwrap_or(peer),
+            ),
+            _ => Some(peer),
+        };
+    }
+    let mut vouched = peer;
+    for hop in hops.into_iter().rev() {
+        let Some(ip) = hop.and_then(forwarded_address) else {
+            break;
+        };
+        if !trusted_peer(proxies, ip) {
+            return Some(ip);
+        }
+        vouched = ip;
+    }
+    Some(vouched)
+}
+
+/// The client address of a request ([`client_address`]); `None` where the
+/// connection has none, as in tests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClientAddress(pub Option<IpAddr>);
+
+impl ClientAddress {
+    pub fn of(parts: &Parts, app: &AppState) -> Self {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| addr.ip());
+        Self(client_address(
+            app.trusted_proxies.as_deref().map(Vec::as_slice),
+            peer,
+            &parts.headers,
+        ))
+    }
+
+    /// As the audit log has it: the address in its usual form, or null.
+    pub fn json(self) -> serde_json::Value {
+        self.0
+            .map_or(serde_json::Value::Null, |ip| ip.to_string().into())
+    }
+}
+
+impl<S> FromRequestParts<S> for ClientAddress
+where
+    AppState: axum::extract::FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let app: AppState = AppState::from_ref(state);
+        Ok(Self::of(parts, &app))
+    }
+}
+
+/// How long someone signed in through single sign-on makes no request
+/// before their next is a sign-in again.
+const SIGN_IN_GAP: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// How many addresses of one person [`SignIns`] keeps; past it, the one
+/// seen longest ago is forgotten.
+const SIGN_IN_ADDRESSES: usize = 8;
+
+/// From where each person who signs in through single sign-on made requests,
+/// and when last: `trust_header` has no session, so a request from an address
+/// they made none from within [`SIGN_IN_GAP`] is taken for a sign-in. Several
+/// addresses a person goes back and forth between (both IPv4 and IPv6, a NAT
+/// with several exits, a relay) are each one sign-in. In memory: a restart
+/// counts each person's next request again.
+#[derive(Debug, Clone, Default)]
+pub struct SignIns(Arc<Mutex<HashMap<UserId, Vec<(Option<IpAddr>, Instant)>>>>);
+
+impl SignIns {
+    /// Notes a request of `user` from `from` at `now`; whether it signs them in.
+    pub fn note(&self, user: UserId, from: Option<IpAddr>, now: Instant) -> bool {
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let addresses = seen.entry(user).or_default();
+        addresses.retain(|&(_, at)| now.saturating_duration_since(at) < SIGN_IN_GAP);
+        if let Some(known) = addresses.iter_mut().find(|(ip, _)| *ip == from) {
+            known.1 = now;
+            return false;
+        }
+        if addresses.len() >= SIGN_IN_ADDRESSES
+            && let Some(oldest) = addresses
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(i, _)| i)
+        {
+            addresses.swap_remove(oldest);
+        }
+        addresses.push((from, now));
+        true
+    }
+}
+
 /// Resolved subject of an incoming request. Handlers take this as an
 /// extractor parameter to know "who is calling".
 #[derive(Debug, Clone)]
@@ -353,6 +512,19 @@ pub async fn resolve(parts: &Parts, app: &AppState) -> Result<AuthedUser, ApiErr
             if user.disabled {
                 return Err(ApiError::Forbidden("this account is disabled".into()));
             }
+            let from = ClientAddress::of(parts, app);
+            if app.sign_ins.note(user.id, from.0, Instant::now()) {
+                let db = app.db.clone();
+                let details = serde_json::json!({
+                    "by": "trust_header",
+                    "browser": crate::api::login::browser(&parts.headers),
+                    "ip": from.json(),
+                });
+                tokio::spawn(async move {
+                    crate::audit::record_user_action(&db, user.id, "login.signed_in", details)
+                        .await;
+                });
+            }
             return Ok(AuthedUser::of(user, false));
         }
         // trust_header on but no header present: refuse rather than
@@ -466,6 +638,7 @@ pub(crate) mod tests {
             bootstrap_user_id: bootstrap,
             passwords: crate::login::Passwords::default(),
             trusted_proxies: trust.then(|| Arc::new(trusted_proxies(&[]).expect("loopback"))),
+            sign_ins: SignIns::default(),
             identity: IdentityHeader::from_config(&TrustHeaderConfig::default()).expect("default"),
             http: reqwest::Client::new(),
             registry,
@@ -960,5 +1133,184 @@ pub(crate) mod tests {
             .expect("request");
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(resp.text().await.expect("body"), bs.to_string());
+    }
+
+    fn forwarded(lines: &[(&'static str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in lines {
+            headers.append(*name, value.parse().expect("value"));
+        }
+        headers
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().expect("address")
+    }
+
+    #[test]
+    fn the_client_is_the_rightmost_address_of_no_trusted_proxy() {
+        let this_host = None;
+        let two = forwarded(&[("x-forwarded-for", "198.51.100.1, 203.0.113.5")]);
+        // What a peer not trusted says of the client is not taken.
+        assert_eq!(
+            client_address(this_host, Some(ip("192.0.2.8")), &two),
+            Some(ip("192.0.2.8"))
+        );
+        // A proxy on this host added the address it was called from.
+        for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert_eq!(
+                client_address(this_host, Some(ip(peer)), &two),
+                Some(ip("203.0.113.5")),
+                "{peer}"
+            );
+        }
+        assert_eq!(client_address(this_host, None, &two), None);
+
+        let proxies = trusted_proxies(&["10.0.0.0/8".to_string()]).expect("cidr");
+        let behind = Some(proxies.as_slice());
+        let peer = Some(ip("10.0.0.2"));
+        for (lines, client) in [
+            (vec!["198.51.100.1, 203.0.113.5, 10.0.0.7"], "203.0.113.5"),
+            (vec!["198.51.100.1", "203.0.113.5, 10.0.0.7"], "203.0.113.5"),
+            // Only proxies: the farthest one.
+            (vec!["10.0.0.9, 10.0.0.7"], "10.0.0.9"),
+            // Not an address: no further than the proxies before it.
+            (vec!["203.0.113.5, unknown, 10.0.0.7"], "10.0.0.7"),
+            (vec!["203.0.113.5, <script>"], "10.0.0.2"),
+            (vec!["[2001:db8::1]:443"], "2001:db8::1"),
+            (vec!["[2001:db8::2]"], "2001:db8::2"),
+            (vec!["203.0.113.5:4711"], "203.0.113.5"),
+            (vec!["::ffff:203.0.113.5"], "203.0.113.5"),
+            // The proxies of trust_header are trusted, not this host.
+            (vec!["203.0.113.5, 127.0.0.1"], "127.0.0.1"),
+        ] {
+            let headers = forwarded(
+                &lines
+                    .iter()
+                    .map(|l| ("x-forwarded-for", *l))
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                client_address(behind, peer, &headers),
+                Some(ip(client)),
+                "{lines:?}"
+            );
+        }
+        assert_eq!(
+            client_address(behind, Some(ip("127.0.0.1")), &two),
+            Some(ip("127.0.0.1")),
+            "this host is not one of the proxies"
+        );
+        let mut garbled = HeaderMap::new();
+        garbled.append("x-forwarded-for", "203.0.113.5".parse().expect("value"));
+        garbled.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"\xff10.0.0.7").expect("bytes"),
+        );
+        assert_eq!(client_address(behind, peer, &garbled), peer);
+    }
+
+    #[test]
+    fn x_real_ip_is_read_without_x_forwarded_for() {
+        let real = forwarded(&[("x-real-ip", " 203.0.113.5 ")]);
+        assert_eq!(
+            client_address(None, Some(ip("127.0.0.1")), &real),
+            Some(ip("203.0.113.5"))
+        );
+        assert_eq!(
+            client_address(None, Some(ip("192.0.2.8")), &real),
+            Some(ip("192.0.2.8"))
+        );
+        for odd in [
+            forwarded(&[("x-real-ip", "somewhere")]),
+            forwarded(&[("x-real-ip", "203.0.113.5"), ("x-real-ip", "198.51.100.1")]),
+        ] {
+            assert_eq!(
+                client_address(None, Some(ip("127.0.0.1")), &odd),
+                Some(ip("127.0.0.1"))
+            );
+        }
+        let both = forwarded(&[
+            ("x-real-ip", "198.51.100.1"),
+            ("x-forwarded-for", "203.0.113.5"),
+        ]);
+        assert_eq!(
+            client_address(None, Some(ip("127.0.0.1")), &both),
+            Some(ip("203.0.113.5"))
+        );
+    }
+
+    #[test]
+    fn a_single_sign_on_sign_in_is_a_first_request_after_a_while_or_from_elsewhere() {
+        let sign_ins = SignIns::default();
+        let ada = UserId::new();
+        let home = Some(ip("203.0.113.5"));
+        let away = Some(ip("198.51.100.1"));
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        assert!(sign_ins.note(ada, home, at(0)));
+        assert!(!sign_ins.note(ada, home, at(60)));
+        assert!(
+            sign_ins.note(UserId::new(), home, at(60)),
+            "each person apart"
+        );
+        assert!(sign_ins.note(ada, away, at(120)));
+        assert!(!sign_ins.note(ada, away, at(120 + SIGN_IN_GAP.as_secs() - 1)));
+        let later = 120 + 2 * SIGN_IN_GAP.as_secs();
+        assert!(sign_ins.note(ada, away, at(later)));
+    }
+
+    #[test]
+    fn going_back_and_forth_between_addresses_is_a_sign_in_from_each() {
+        let sign_ins = SignIns::default();
+        let ada = UserId::new();
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let (a, b) = (Some(ip("203.0.113.5")), Some(ip("2001:db8::5")));
+        let noted = [a, b, a, b, a, b]
+            .into_iter()
+            .enumerate()
+            .filter(|&(i, from)| sign_ins.note(ada, from, at(60 * i as u64)))
+            .count();
+        assert_eq!(noted, 2);
+
+        // Only so many are kept: the one seen longest ago is forgotten.
+        let bob = UserId::new();
+        let many: Vec<Option<IpAddr>> = (1..=SIGN_IN_ADDRESSES + 1)
+            .map(|i| Some(ip(&format!("198.51.100.{i}"))))
+            .collect();
+        for (i, &from) in many.iter().enumerate() {
+            assert!(sign_ins.note(bob, from, at(i as u64)));
+        }
+        assert!(!sign_ins.note(bob, many[SIGN_IN_ADDRESSES], at(100)));
+        assert!(sign_ins.note(bob, many[0], at(101)), "forgotten");
+    }
+
+    #[tokio::test]
+    async fn a_single_sign_on_sign_in_is_audited_with_the_address() {
+        let (app, _bs) = state_with(true).await;
+        let alice = add_external(&app, "alice@example.com").await;
+        let mut parts = parts_with_header(HEADER_NAME, "alice@example.com");
+        parts
+            .headers
+            .insert("x-forwarded-for", "203.0.113.5".parse().expect("value"));
+        for _ in 0..3 {
+            assert_eq!(resolve(&parts, &app).await.expect("ok").id, alice);
+        }
+        let mut recorded: Vec<String> = Vec::new();
+        for _ in 0..100 {
+            recorded = sqlx::query_scalar(
+                "SELECT json_extract(details, '$.ip') FROM audit_log \
+                 WHERE action = 'login.signed_in' AND json_extract(details, '$.by') = 'trust_header'",
+            )
+            .fetch_all(&app.db)
+            .await
+            .expect("audit");
+            if !recorded.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(recorded, ["203.0.113.5"], "once, with the client's address");
     }
 }

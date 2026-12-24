@@ -44,7 +44,13 @@ export default function GatewayAuditPage() {
       <p className="mb-8 text-sm" style={muted}>
         {t("body")}
       </p>
-      <AuditLog team={null} prefixes={ACTION_PREFIXES} denied={t("notOperator")} names={names} />
+      <AuditLog
+        team={null}
+        prefixes={ACTION_PREFIXES}
+        denied={t("notOperator")}
+        names={names}
+        searchable
+      />
     </div>
   );
 }

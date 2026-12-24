@@ -7,9 +7,11 @@
 //! must never block the underlying mutation.
 //!
 //! Read paths support filtering by team, user, agent, and time window.
-//! Pagination is `(limit, before)`-style: pass the oldest `created_at`
-//! you've seen as `before` and `limit` rows older than that come back.
-//! Cheaper than offsets for an append-only timeline.
+//! Pagination is `(limit, before, before_id)`-style: pass the `created_at`
+//! and `id` of the last row you've seen and `limit` rows after it in
+//! `(created_at, id)` order come back; rows of the same millisecond are not
+//! skipped at a page's edge. Cheaper than offsets for an append-only
+//! timeline.
 
 use chrono::{DateTime, Utc};
 use lanting_core::{AgentId, TeamId, UserId};
@@ -69,6 +71,14 @@ pub async fn record(pool: &SqlitePool, new: NewAuditEntry<'_>) -> Result<AuditEn
     fetch_one(pool, &id).await
 }
 
+/// Which addresses of `details.ip` an entry may have, as the gateway writes
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressMatch {
+    Is(String),
+    Begins(String),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ListFilter {
     pub team_id: Option<TeamId>,
@@ -78,9 +88,15 @@ pub struct ListFilter {
     /// When not empty, only these actions: a name that ends with `.` stands
     /// for every action it begins.
     pub actions: &'static [&'static str],
+    /// Of the client address `details.ip` holds (issue #503).
+    pub ip: Option<AddressMatch>,
     /// "Older than" anchor for pagination — pass the oldest `created_at`
     /// seen so far, get the next page back.
     pub before: Option<DateTime<Utc>>,
+    /// With `before`, the `id` of the oldest row seen: rows of the same
+    /// `created_at` and a smaller id come too. Without it, only rows older
+    /// than `before`.
+    pub before_id: Option<String>,
     /// Cap on rows returned. Bound your dashboard pagination off this.
     pub limit: u32,
 }
@@ -133,15 +149,35 @@ pub async fn list(pool: &SqlitePool, filter: ListFilter) -> Result<Vec<AuditEntr
         sql.push_str(&any.join(" OR "));
         sql.push(')');
     }
+    match &filter.ip {
+        Some(AddressMatch::Is(ip)) => {
+            sql.push_str(" AND json_extract(details, '$.ip') = ?");
+            binds.push(ip.clone());
+        }
+        Some(AddressMatch::Begins(start)) => {
+            sql.push_str(" AND substr(json_extract(details, '$.ip'), 1, length(?)) = ?");
+            binds.push(start.clone());
+            binds.push(start.clone());
+        }
+        None => {}
+    }
     if let Some(before) = filter.before {
         // SQLite's `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')` produces
         // millisecond-precision timestamps. Match the same width when
         // we serialise a DateTime back for comparison so lexicographic
         // ordering across mixed-precision strings doesn't bite us.
-        sql.push_str(" AND created_at < ?");
-        binds.push(before.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+        let before = before.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        if let Some(id) = &filter.before_id {
+            sql.push_str(" AND (created_at < ? OR (created_at = ? AND id < ?))");
+            binds.push(before.clone());
+            binds.push(before);
+            binds.push(id.clone());
+        } else {
+            sql.push_str(" AND created_at < ?");
+            binds.push(before);
+        }
     }
-    sql.push_str(" ORDER BY created_at DESC LIMIT ?");
+    sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
     let mut q = sqlx::query_as::<_, EntryRow>(sqlx::AssertSqlSafe(sql));
     for v in &binds {
         q = q.bind(v);
@@ -361,6 +397,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn by_the_client_address() {
+        let pool = connect_in_memory().await.expect("db");
+        let u = user_id(&pool).await;
+        for details in [
+            serde_json::json!({"ip": "203.0.113.5"}),
+            serde_json::json!({"ip": "203.0.113.51"}),
+            serde_json::json!({"ip": "198.51.100.1"}),
+            serde_json::json!({"ip": null}),
+            serde_json::json!({"note": "203.0.113.5"}),
+        ] {
+            record(
+                &pool,
+                NewAuditEntry {
+                    team_id: None,
+                    user_id: u,
+                    agent_id: None,
+                    action: "login.signed_in",
+                    details,
+                },
+            )
+            .await
+            .expect("record");
+        }
+        let found = |ip: AddressMatch| {
+            let pool = pool.clone();
+            async move {
+                let mut ips: Vec<String> = list(
+                    &pool,
+                    ListFilter {
+                        ip: Some(ip),
+                        limit: 10,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("list")
+                .into_iter()
+                .map(|e| e.details["ip"].as_str().unwrap_or_default().to_string())
+                .collect();
+                ips.sort();
+                ips
+            }
+        };
+        assert_eq!(
+            found(AddressMatch::Is("203.0.113.5".into())).await,
+            ["203.0.113.5"]
+        );
+        assert_eq!(
+            found(AddressMatch::Begins("203.0.113.".into())).await,
+            ["203.0.113.5", "203.0.113.51"]
+        );
+        assert!(found(AddressMatch::Is("192.0.2.1".into())).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn pagination_with_before() {
         let pool = connect_in_memory().await.expect("db");
         let u = user_id(&pool).await;
@@ -403,5 +494,56 @@ mod tests {
         assert_eq!(next.len(), 2);
         // No overlap between pages.
         assert!(next.iter().all(|r| !first.iter().any(|f| f.id == r.id)));
+    }
+
+    #[tokio::test]
+    async fn a_page_edge_inside_one_millisecond_skips_nothing() {
+        let pool = connect_in_memory().await.expect("db");
+        let u = user_id(&pool).await;
+        for i in 0..5 {
+            sqlx::query(
+                "INSERT INTO audit_log (id, user_id, action, created_at) \
+                 VALUES (?1, ?2, 'x.y', '2026-12-24T11:57:00.123Z')",
+            )
+            .bind(format!("0000000{i}"))
+            .bind(u.to_string())
+            .execute(&pool)
+            .await
+            .expect("insert");
+        }
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor: Option<(DateTime<Utc>, String)> = None;
+        loop {
+            let page = list(
+                &pool,
+                ListFilter {
+                    limit: 2,
+                    before: cursor.as_ref().map(|(at, _)| *at),
+                    before_id: cursor.as_ref().map(|(_, id)| id.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list");
+            let Some(last) = page.last() else { break };
+            cursor = Some((last.created_at, last.id.clone()));
+            seen.extend(page.into_iter().map(|e| e.id));
+        }
+        assert_eq!(
+            seen,
+            ["00000004", "00000003", "00000002", "00000001", "00000000"]
+        );
+        // Without the id, as before: only what is older.
+        let older = list(
+            &pool,
+            ListFilter {
+                limit: 10,
+                before: cursor.map(|(at, _)| at),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("list");
+        assert!(older.is_empty());
     }
 }

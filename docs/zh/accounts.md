@@ -27,6 +27,7 @@ allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000", "https://la
 ```
 # Caddy
 lanting.example.com {
+    # Caddy 自己把 X-Forwarded-For 设为客户端的地址。
     reverse_proxy 127.0.0.1:3000 {
         header_up -X-Forwarded-Prefix
     }
@@ -47,12 +48,18 @@ server {
         proxy_set_header X-Forwarded-Prefix "";
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
+        # 客户端的地址，供审计日志使用。不设置时，nginx 会原样转发客户端
+        # 自己在这两个头里写的内容，而网关信任本机。
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_read_timeout 1h;
     }
 }
 ```
 
 密码以 Argon2id 哈希的形式保存在网关的数据库中。浏览器在 cookie 中持有一个随机令牌（`HttpOnly`、`SameSite=Lax`，经 https 时为 `Secure`），数据库只保存它的哈希；30 天未使用、本人让它退出（**你的账号**页面会列出已登录的浏览器），或本人在另一个浏览器上修改了密码时，它就会退出登录。同一个用户名输错五次密码后，之后每次尝试都要等待，最长 30 秒；本人以前登录过的浏览器除外（由另一个 cookie `lanting_browser` 识别），因此一直猜密码的人无法把别人挡在自己的浏览器之外。在这种情况下，新的浏览器可以用链接登录。登录、失败的登录、链接和各项更改都记录在审计日志中（`login.*`、`user.*`），在主机上进行的也会记录，并标注 `on_host`，运维者可以在[网关的审计日志](dashboard.md#the-gateways-audit-log)中查看；用不存在的用户名进行的尝试记录在网关的日志中。[备份](install.md#backup-and-restore)包含账号及其密码的哈希，但不包含任何浏览器的登录状态和链接。
+
+**登录来自哪里**（issue #503）。浏览器的请求所记录的 `login.*` 事件（登录、登录失败、退出登录、设置密码、生成链接、开启或关闭登录）都带有 `ip`：在网关能担保的范围内，客户端的地址。这就是连接来自的地址，除非连接来自网关信任的代理，判断方式与 `X-Forwarded-Prefix` 相同：本机（回环地址），或启用 `trust_header` 时只有 `allowed_proxies`。对于这样的代理，网关从右往左读取 `X-Forwarded-For`（每个代理都会追加调用它的地址），取第一个不属于受信代理的地址；如果没有这样的地址，取最远的代理的地址；如果某一项不是地址，取它之前最后一个代理的地址。没有这个请求头时，取 `X-Real-IP`。来自其他对端时，这两个请求头都会被忽略。只记录 IPv4 或 IPv6 地址（带端口或方括号的写法只记地址本身；IPv6 形式的 IPv4 地址记为 IPv4）。在同一台主机上的 nginx 之后，只要 nginx 设置了客户端地址（`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `X-Real-IP $remote_addr`，本页的示例都这样做了），记录的就是客户端的地址；不设置时，nginx 会原样转发客户端在这两个头里写的内容，而网关信任本机，于是记录什么由客户端决定，或者记成 `127.0.0.1`。Caddy 自己会把 `X-Forwarded-For` 设为客户端的地址。在 Cloudflare 和 nginx 之后，记录的是 Cloudflare 的地址，除非 nginx 从 Cloudflare 取得客户端地址（`set_real_ip_from` 加上 Cloudflare 的地址段，以及 `real_ip_header CF-Connecting-IP`）。如果代理原样转发客户端自己的 `X-Forwarded-For` 而不追加，客户端就能决定记录什么。在主机上进行的操作（标注 `on_host`）没有地址。运维者可以在[网关的审计日志](dashboard.md#the-gateways-audit-log)中按地址查找；地址与审计日志的其他内容保留同样长的时间。
 
 <a id="multi-user-mode-behind-an-sso-proxy"></a>
 ## 在 SSO 代理之后运行多用户模式
@@ -83,6 +90,8 @@ header = "X-Forwarded-Email"
 2. 外部 id 与该值相等的用户。匹配是精确且区分大小写的：`Alice@example.com` 和 `alice@example.com` 是不同的身份，因此请严格按代理发出的值配置。外部 id 为可见 ASCII 字符（允许中间有空格），不含逗号，且不能是 UUID。
 
 其他情况一律返回 403；用户不会被自动创建。请求中该头出现多次时会被拒绝。请求头名称不能是 HTTP 已在使用的名称（`Host`、`Cookie`、`Authorization`、`Connection` 等）。
+
+登录由代理完成，而不是兰亭，所以兰亭没有自己的登录：一个人的第一次请求、12 小时没有请求之后的第一次请求，以及来自另一个地址的第一次请求，会被记为 `login.signed_in`，带 `"by": "trust_header"`、浏览器和请求来自的[地址](#accounts)。网关只在内存中记着上次见到每个人的时间，因此重启之后，每个人的下一次请求会再记一次。启用 `trust_header` 时没有运维者，所以这些记录要在网关的数据库中查看，或由本人通过 `/me/audit-log` 查看。
 
 使用代理将发送的值来创建用户：
 
@@ -156,6 +165,10 @@ location / {
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $connection_upgrade;   # map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+    # 客户端的地址，供审计日志使用。不设置时，nginx 会原样转发客户端
+    # 自己在这两个头里写的内容，而网关信任本机。
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Real-IP $remote_addr;
     proxy_pass http://127.0.0.1:3000;
 }
 ```
