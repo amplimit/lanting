@@ -10,6 +10,8 @@ const login = {
     wrong: "That name and password do not go together.",
     slow: "Too many wrong passwords. Try again in half a minute.",
     forgot: "Forgot it? Ask whoever runs this gateway for a new link.",
+    twoSessions:
+      "This browser has two sign-in cookies for this address, one of them set by another page of the same domain, and neither is taken, so signing in does not last. Clear this site's cookies in the browser's settings, then sign in again.",
   },
   join: {
     title: "Choose a password",

@@ -28,6 +28,7 @@ const sidebar = {
   settings: "settings",
   people: "people",
   account: "your account",
+  accountOf: "your account, signed in as {name}",
   signOut: "sign out",
   status: {
     live: "live",

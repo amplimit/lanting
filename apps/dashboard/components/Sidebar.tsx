@@ -442,7 +442,8 @@ function Bar() {
                 pathname={pathname}
                 icon={CircleUser}
                 label={me.display_name}
-                about={t("account")}
+                about={me.name ? t("accountOf", { name: me.name }) : t("account")}
+                detail={me.name && me.name !== me.display_name ? me.name : undefined}
                 narrow={narrow}
               />
               <SignOut narrow={narrow} />
@@ -569,6 +570,7 @@ function SidebarLink({
   icon: Icon,
   label,
   about,
+  detail,
   count = 0,
   narrow,
 }: {
@@ -578,6 +580,8 @@ function SidebarLink({
   label: string;
   /** What it leads to, when the label does not say. */
   about?: string;
+  /** A second line under the label, where a pointer may not be to hover. */
+  detail?: string;
   /** How much there waits for the reader. */
   count?: number;
   /** Narrowed to its icon from md up. */
@@ -598,7 +602,16 @@ function SidebarLink({
       }}
     >
       <Icon size={16} className="shrink-0" aria-hidden="true" />
-      <span className={narrow ? "md:sr-only" : ""}>{label}</span>
+      {detail ? (
+        <span className={`flex min-w-0 flex-col ${narrow ? "md:sr-only" : ""}`}>
+          <span className="truncate">{label}</span>
+          <span className="truncate text-xs" style={{ color: "var(--color-body)" }} aria-hidden="true">
+            {detail}
+          </span>
+        </span>
+      ) : (
+        <span className={narrow ? "md:sr-only" : ""}>{label}</span>
+      )}
       {count > 0 && (
         <span className={`pill ml-auto text-xs ${narrow ? "md:hidden" : ""}`} style={COUNT_STYLE} aria-hidden="true">
           {count}

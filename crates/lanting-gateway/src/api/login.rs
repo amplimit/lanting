@@ -40,14 +40,22 @@ fn session(caller: Option<&Extension<Caller>>) -> Option<&str> {
 }
 
 /// Refuses where signing in would not last: before anything is changed for it.
-fn over_https(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+fn would_last(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     if crate::login::wants_https(headers, state) {
         return Err(ApiError::BadRequest(
             "this address is listed with https: open the page over https".into(),
         ));
     }
+    if crate::login::two_sessions(headers) {
+        return Err(ApiError::BadRequest(TWO_SESSIONS.into()));
+    }
     Ok(())
 }
+
+/// What is wrong with a browser that sends two session cookies here.
+const TWO_SESSIONS: &str = "this browser has two sign-in cookies for this address, \
+     one of them set by another page of the domain, and takes neither: \
+     clear this site's cookies in the browser, then sign in again";
 
 /// Sign `user` in on the browser that sent `headers`, by the password of hash
 /// `present`.
@@ -66,7 +74,7 @@ async fn let_in(
     let mut response = StatusCode::NO_CONTENT.into_response();
     let cookies = response.headers_mut();
     cookies.append(header::SET_COOKIE, cookie(Some(&token), headers));
-    let before = browser_token(headers);
+    let before = browser_token(headers, state);
     if let Some(token) = logins::remember_browser(&state.db, user, present, before).await? {
         cookies.append(header::SET_COOKIE, browser_cookie(&token, headers));
     }
@@ -75,7 +83,7 @@ async fn let_in(
 
 /// Whether `user` signed in before on the browser that sent `headers`.
 async fn known(state: &AppState, user: UserId, headers: &HeaderMap) -> Result<bool, ApiError> {
-    match browser_token(headers) {
+    match browser_token(headers, state) {
         Some(token) => Ok(logins::knows_browser(&state.db, user, token).await?),
         None => Ok(false),
     }
@@ -106,13 +114,13 @@ pub async fn sign_in(
     Json(req): Json<SignIn>,
 ) -> Result<Response, ApiError> {
     must_be_on(&state).await?;
-    over_https(&state, &headers)?;
+    would_last(&state, &headers)?;
     let name = req.name.trim();
     let (user, hash) = match logins::by_name(&state.db, name).await? {
         Some((user, hash)) => (Some(user), hash),
         None => (None, None),
     };
-    let sender = match (&user, browser_token(&headers)) {
+    let sender = match (&user, browser_token(&headers, &state)) {
         (Some(user), Some(token)) if known(&state, user.id, &headers).await? => {
             Sender::Known(token.to_string())
         }
@@ -212,7 +220,7 @@ pub async fn link_password(
     Json(req): Json<LinkPassword>,
 ) -> Result<Response, ApiError> {
     must_be_on(&state).await?;
-    over_https(&state, &headers)?;
+    would_last(&state, &headers)?;
     // Before anything is hashed: whoever has no link costs nothing.
     let user = logins::link_user(&state.db, &req.token)
         .await?
@@ -291,7 +299,7 @@ pub async fn turn_on(
     Json(req): Json<SignIn>,
 ) -> Result<Response, ApiError> {
     user.must_operate("the login")?;
-    over_https(&state, &headers)?;
+    would_last(&state, &headers)?;
     if logins::is_on(&state.db).await? {
         return Err(ApiError::Conflict("the login is on already".into()));
     }
@@ -390,7 +398,7 @@ pub async fn change_password(
     let keep = session(caller.as_ref());
     let here = logins::Here {
         session: keep,
-        browser: browser_token(&headers),
+        browser: browser_token(&headers, &state),
     };
     logins::set_password(&state.db, user.id, &present, &hash, here)
         .await
@@ -1747,6 +1755,69 @@ mod tests {
         )
         .await;
         assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+        // Told so on the sign-in page, and signing in again, which would not
+        // help, is refused with what does.
+        let info = |page: &Page| {
+            let page = Page {
+                app: page.app.clone(),
+                cookie: page.cookie.clone(),
+            };
+            async move {
+                under(
+                    &page,
+                    Method::GET,
+                    "/api/auth/info",
+                    "/schen",
+                    local,
+                    Value::Null,
+                )
+                .await
+                .body
+            }
+        };
+        assert_eq!(
+            info(&tossed).await,
+            json!({ "login": true, "two_sessions": true })
+        );
+        assert_eq!(info(&anyone).await, json!({ "login": true }));
+        assert!(info(&schen).await["version"].is_string());
+        let refused = under(
+            &tossed,
+            Method::POST,
+            "/api/login",
+            "/schen",
+            local,
+            json!({ "name": "ada", "password": PASSWORD }),
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(!refused.headers.contains_key(header::SET_COOKIE));
+        let error = refused.body["error"].as_str().unwrap();
+        assert!(error.contains("clear this site's cookies"), "{error}");
+        // So with two browser cookies: neither is taken, and each sign-in
+        // would be a new browser that pushes the older ones out.
+        let browsers = Page {
+            app: anyone.app.clone(),
+            cookie: Some("__Secure-lanting_browser=a; __Secure-lanting_browser=b".into()),
+        };
+        assert_eq!(
+            info(&browsers).await,
+            json!({ "login": true, "two_sessions": true })
+        );
+        let refused = under(
+            &browsers,
+            Method::POST,
+            "/api/login",
+            "/schen",
+            local,
+            json!({ "name": "ada", "password": PASSWORD }),
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(!refused.headers.contains_key(header::SET_COOKIE));
+        // Who is signed in shows, by the name they signed in with.
+        let me = under(&schen, Method::GET, "/api/me", "/schen", local, Value::Null).await;
+        assert_eq!(me.body["name"], "ada");
         // Neither the root's cookie is taken under the path, nor the path's
         // at the root.
         let root = under(&schen, Method::GET, "/api/me", "", local, Value::Null).await;
@@ -1829,6 +1900,48 @@ mod tests {
             let page = get(prefix, [127, 0, 0, 1]).await;
             assert_eq!(page.status, StatusCode::BAD_REQUEST, "{prefix}");
         }
+    }
+
+    #[tokio::test]
+    async fn over_https_the_browser_is_known_by_the_host_s_own_cookie_alone() {
+        let (state, anyone) = fresh().await;
+        let _ = on(&anyone).await;
+        state.allowed_origins.store(std::sync::Arc::new(vec![
+            "https://lanting.example.com".into(),
+        ]));
+        let sign_in = |page: &Page| {
+            let page = Page {
+                app: page.app.clone(),
+                cookie: page.cookie.clone(),
+            };
+            async move {
+                let right = json!({ "name": "ada", "password": PASSWORD });
+                let answer = under(&page, Method::POST, "/api/login", "", [127, 0, 0, 1], right);
+                let answer = answer.await;
+                assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.body);
+                answer
+            }
+        };
+        let browser = |answer: &Answer| {
+            answer
+                .headers
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|c| c.to_str().ok())
+                .find(|c| c.contains("lanting_browser="))
+                .map(str::to_string)
+        };
+        let first = sign_in(&anyone).await;
+        let cookie = browser(&first).unwrap();
+        assert!(cookie.starts_with("__Host-lanting_browser="), "{cookie}");
+        let again = sign_in(&anyone.kept(&first)).await;
+        assert_eq!(browser(&again), None, "known by it");
+        // The same token in a cookie any page of the domain over http can set
+        // is not taken, as the session's is not: the browser is a new one.
+        let mut plain = anyone.kept(&first);
+        plain.cookie = plain.cookie.map(|c| c.replace("__Host-", ""));
+        let planted = sign_in(&plain).await;
+        assert!(browser(&planted).is_some());
     }
 
     #[tokio::test]
