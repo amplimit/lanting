@@ -92,19 +92,23 @@ export function AuditLog({
 
   const who = (id: string) => names[id] ?? t("someone", { id: id.slice(0, 8) });
 
+  const alert = (error || refused) && (
+    <div
+      className="card px-4 py-3 text-sm"
+      style={{
+        color: "var(--color-danger)",
+        borderColor: "var(--color-danger-border)",
+      }}
+    >
+      {error ?? denied}
+    </div>
+  );
+  // Refused, there is nothing to filter or list.
+  if (refused) return <div className="grid gap-4">{alert}</div>;
+
   return (
     <div className="grid gap-4">
-      {(error || refused) && (
-        <div
-          className="card px-4 py-3 text-sm"
-          style={{
-            color: "var(--color-danger)",
-            borderColor: "var(--color-danger-border)",
-          }}
-        >
-          {error ?? denied}
-        </div>
-      )}
+      {alert}
 
       <div className="flex items-center gap-2">
         <span className="text-xs uppercase tracking-wider" style={{ color: "var(--color-body)" }}>
