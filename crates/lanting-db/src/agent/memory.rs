@@ -893,7 +893,7 @@ pub async fn active_keys(pool: &SqlitePool) -> Result<Vec<String>> {
 /// Give the entry of `from` and its history (issue #412) the key `to`,
 /// unless `to` holds an entry or ever did. Whether it did.
 pub async fn rename_key(pool: &SqlitePool, from: &str, to: &str) -> Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let taken: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT 1 FROM memory WHERE key = ?1 OR {} LIMIT 1",
         history_of("?1")

@@ -22,6 +22,7 @@ const MARK = "/__lanting_base_path__";
 const OUT = path.resolve(import.meta.dirname, "..", "out");
 const CHROME = process.env.CHROME || "google-chrome";
 const WAIT_MS = 30_000;
+const WHOLE_MS = 120_000;
 const TYPES = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -82,8 +83,8 @@ async function serve(base, outside) {
   return server;
 }
 
-/** Chrome, and the address of its DevTools. */
-async function launch(profile) {
+/** Chrome, and when it says it, the address of its DevTools. */
+function launch(profile) {
   const chrome = spawn(
     CHROME,
     [
@@ -99,7 +100,7 @@ async function launch(profile) {
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
   );
-  const devtools = await new Promise((resolve, reject) => {
+  const devtools = new Promise((resolve, reject) => {
     let said = "";
     chrome.stderr.on("data", (chunk) => {
       said += chunk;
@@ -195,19 +196,28 @@ if (!(await file("index.html"))) {
   process.exit(1);
 }
 const profile = await mkdtemp(path.join(tmpdir(), "under-a-path-"));
-const { chrome, devtools } = await launch(profile);
+let chrome;
+setTimeout(() => {
+  console.error(`not done within ${WHOLE_MS / 1000} s`);
+  chrome?.kill();
+  process.exit(1);
+}, WHOLE_MS).unref();
 let failed = false;
 try {
-  const page = await open(devtools);
+  const launched = launch(profile);
+  chrome = launched.chrome;
+  const page = await open(await launched.devtools);
   for (const base of ["/schen", ""]) await check(page, base);
   page.close();
 } catch (e) {
   console.error(e instanceof Error ? e.message : e);
   failed = true;
 } finally {
-  chrome.removeAllListeners("exit");
-  chrome.kill();
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  if (chrome) {
+    chrome.removeAllListeners("exit");
+    chrome.kill();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
   await rm(profile, { recursive: true, force: true }).catch(() => {});
 }
 process.exit(failed ? 1 : 0);
