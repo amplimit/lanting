@@ -1643,6 +1643,7 @@ mod tests {
         };
         file.signature = Signature::Unsigned;
         file.manifest = PackManifest::parse(SEMANTIC).expect("semantic");
+        file.owned_mounts = Vec::new();
         let written = file.text().expect("text");
         let read = InstalledPack::parse(&written).expect("parse");
         assert_eq!(read.signature, Signature::Unsigned);
