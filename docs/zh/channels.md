@@ -38,9 +38,10 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 
 - **以 config.toml 为准。** config.toml 中有的账号归 config.toml 管。网关在同一渠道、同一 id 下保存的聊天应用会以 `shadowed: true` 列出，只要 config.toml 中还有这个账号，它就不会运行。对于 config.toml 的账号，通过这个 API 只能修改 `dm_policy` 和 `group_policy`，并像 Agent 页面那样写入 config.toml（见[谁能触达机器人](#who-can-reach-a-bot)）；其余设置请在 config.toml 中修改。若 `[[bindings]]` 中有某个聊天应用账号的条目，则以它为准，而不是聊天应用指定的 Agent。
 - **聊天应用包含什么。** 一个 `telegram`、`lark`（Lark 或飞书，仅支持长连接）或 `discord` 账号；一个由 1 到 64 个小写字母、数字、`-` 和 `_` 组成的 id；它绑定的 Agent；与 config.toml 账号相同的策略（`dm_policy`、`allow_from`、`group_policy`、`allow_groups`、`admins`、`bot_username`）；以及平台的非机密设置（Lark：`app_id`，以及 `domain`，取 `lark` 或 `feishu`）。Agent 页面设置其策略的方式与 config.toml 的账号相同，只是写入数据库。
-- **适配器令牌。** 由网关生成，保存为凭据 `channel:<kind>` / `<id>`（用 `LANTING_AGE_KEY` 加密；没有它就无法创建聊天应用），因此适配器的接入方式与 config.toml 的账号相同。令牌只在创建它的那次响应中显示一次。按需重新生成的令牌会结束旧令牌接入的会话，旧令牌随即被拒绝。
+- **适配器令牌。** 由网关生成，保存为凭据 `channel:<kind>` / `<id>`（用 `LANTING_AGE_KEY` 加密；没有它就无法创建聊天应用），因此适配器的接入方式与 config.toml 的账号相同。令牌只在创建它的那次响应中显示一次。按需重新生成的令牌会结束旧令牌接入的会话，旧令牌随即被拒绝。它不会出现在凭据列表中（`GET /credentials`、`lanting credential list`），也不能在那里停用、删除或重新创建：只能由运维者在聊天应用的页面上操作。
 - **平台机密**（Telegram 和 Discord 的 `bot_token`、Lark 的 `app_secret`）逐个设置，加密保存为 `channel-app:<kind>` / `<id>.<field>`。任何响应都不会返回它们，只会说明每一项是 `set` 还是 `missing`；它们不会出现在凭据列表中（`GET /credentials`、`lanting credential list`），也不能在那里创建或修改，并且永远不能用来接入适配器。在适配器能从网关获取设置之前（#519 的后续步骤），请用适配器自己的配置文件和显示的适配器令牌运行它。
-- **暂停**后，聊天应用不再运行：其适配器的会话被关闭并被拒绝接入，它的消息也不会被路由，直到恢复为止。删除后，它的适配器令牌和机密也一并删除（config.toml 的某个账号正在使用的令牌会保留）。
+- **当前版本不认识的策略**（由更新的版本写入）会让聊天应用无法运行；它会以 `unknown_policy: true` 和 `read_only: true` 列出，只能删除。
+- **暂停**后，聊天应用不再运行：其适配器的会话被关闭并被拒绝接入，它的消息也不会被路由，直到恢复为止。删除后，它的适配器令牌和机密也一并删除，它放行的人（通过邀请或作为群）以及在它上面记下的信息（被拒绝的发送者、他们以前的 id、它所在群的帖子）也一并删除：之后以同一 id 重新创建的聊天应用，即使换了机器人或 Agent，也不会继承其中任何一项；如果创建时发现有遗留的这些数据，会先清除。config.toml 的某个账号正在使用的令牌会保留，config.toml 中同一 id 的账号放行的人也会保留。
 
 | 请求 | 作用 |
 |------|------|
@@ -53,7 +54,7 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 | `POST .../token` | 新的适配器令牌：返回 `{"chat_app", "adapter_token"}` |
 | `DELETE /settings/chat-apps/{channel}/{id}` | 删除（204） |
 
-每项修改都会记入审计：`chat_app.created`、`chat_app.updated`（附带修改了的字段名）、`chat_app.paused`、`chat_app.resumed`、`chat_app.secret.set`（附带字段）、`chat_app.token.regenerated` 和 `chat_app.deleted`；config.toml 的策略记为 `channel_account.policy.changed`。审计记录中从不包含机密。开启 `trust_header` 时，没有人是运维者，聊天应用只能来自 config.toml。
+每项修改都会记入审计：`chat_app.created`、`chat_app.updated`（附带修改了的字段名）、`chat_app.paused`、`chat_app.resumed`、`chat_app.secret.set`（附带字段）、`chat_app.token.regenerated` 和 `chat_app.deleted`；config.toml 的策略记为 `channel_account.policy.changed`。审计记录中从不包含机密。开启 `trust_header` 时，没有人是运维者：数据库中已有的聊天应用照常运行，但在关闭 `trust_header` 之前，没有人能在仪表盘上管理它们。
 
 <a id="chat-commands"></a>
 ## 聊天命令
@@ -168,7 +169,7 @@ allow_groups = ["tg:-1001234567890"] # 配合 "allowlist" 使用
 <a id="who-can-reach-a-bot"></a>
 ## 谁能触达机器人
 
-Agent 的设置页面无需 CLI 即可管理其机器人（**who can reach the bot**，仅所有者可用；`GET /agents/{id}/channel-access`）。对于绑定到该 Agent 的每个账号，它可以设置谁能在私聊中给它发消息（`dm_policy`：已放行的人，或任何人），以及在群中的规则（`group_policy`：关闭、已放行的群，或它被加入的任何群）。更改会写入 config.toml 中该账号的 `[[channels.<channel>.accounts]]` 表，保留文件的其余部分（包括注释），并立即生效，无需重启（`PUT .../channel-access/policy`，以 `channel_account.policy.changed` 记入审计日志，并附带原值）。写入的内容必须能被加载：如果 config.toml 以其他方式（内联表）定义该账号，或者存在网关无法加载的手动编辑，则文件保持原样、不做任何更改，页面会说明原因。将机器人向任何人开放之前会先确认。启用 `trust_header` 时，这些设置只能通过 config.toml 修改。开启群功能后，所有者会再次收到关闭期间被拒绝的群的通知；群功能关闭时无法放行群。该页面列出：
+Agent 的设置页面无需 CLI 即可管理其机器人（**who can reach the bot**，仅所有者可用；`GET /agents/{id}/channel-access`）。对于绑定到该 Agent 的每个账号，它可以设置谁能在私聊中给它发消息（`dm_policy`：已放行的人，或任何人），以及在群中的规则（`group_policy`：关闭、已放行的群，或它被加入的任何群）。对 config.toml 中账号的更改会写入它在 config.toml 中的 `[[channels.<channel>.accounts]]` 表，保留文件的其余部分（包括注释）；对网关保存的聊天应用的更改（见[网关保存的聊天应用](#chat-apps-from-the-dashboard)）会写入数据库。两者都立即生效，无需重启（`PUT .../channel-access/policy`，以 `channel_account.policy.changed` 记入审计日志，并附带原值）。写入的内容必须能被加载：如果 config.toml 以其他方式（内联表）定义该账号，或者存在网关无法加载的手动编辑，则文件保持原样、不做任何更改，页面会说明原因。将机器人向任何人开放之前会先确认。启用 `trust_header` 时，这里不能修改这些设置：config.toml 的账号在 config.toml 中修改，网关保存的聊天应用在关闭 `trust_header` 之前无法修改。开启群功能后，所有者会再次收到关闭期间被拒绝的群的通知；群功能关闭时无法放行群。该页面列出：
 
 - `allow_from` 中的发送者（只能在 config.toml 中修改）；
 - 通过邀请码或连接码、或由所有者放行的发送者，以及每个人是否已连接到兰亭账号（所有者自己的账号会被标注）。**remove** 会从其下一条消息起收回其访问权限（`DELETE .../channel-access/senders`）；所有者自己的已连接账号在连接期间始终保持放行。

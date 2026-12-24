@@ -20,7 +20,9 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use lanting_core::AgentId;
 use lanting_db::DbError;
-use lanting_db::repo::channel_accounts::{self as repo, AccountFields, ChannelAccount as Kept};
+use lanting_db::repo::channel_accounts::{
+    self as repo, AccountFields, ChannelAccount as Kept, Leftovers,
+};
 use lanting_db::repo::credentials::{self as creds, CredentialScope, NewCredential};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -253,6 +255,59 @@ fn keyring(state: &AppState) -> Result<&crate::keyring::KeyRing, ApiError> {
     })
 }
 
+/// `value`, encrypted for a credential.
+async fn seal(state: &AppState, value: &[u8]) -> Result<Vec<u8>, ApiError> {
+    keyring(state)?.seal(value).await.map_err(|e| {
+        tracing::error!(error = %e, "keyring encrypt failed for a chat app's credential");
+        ApiError::Internal("credential encryption failed".into())
+    })
+}
+
+/// Forget the keyring's cache of the credentials `removed` held.
+fn forget(state: &AppState, removed: &[Vec<u8>]) {
+    if let Some(ring) = &state.keyring {
+        for ciphertext in removed {
+            ring.forget(ciphertext);
+        }
+    }
+}
+
+/// The credentials of the chat app `channel` / `account_id`, by provider
+/// and name: its adapter token's, with `token`, and its platform secrets.
+fn credentials_of(channel: &str, account_id: &str, token: bool) -> Vec<(String, String)> {
+    let mut handles = Vec::new();
+    if token {
+        handles.push((token_provider(channel), account_id.to_string()));
+    }
+    if let Ok(kind) = kind_of(channel) {
+        handles.extend(
+            kind.secrets
+                .iter()
+                .map(|field| (secrets_provider(channel), secret_name(account_id, field))),
+        );
+    }
+    handles
+}
+
+/// Whether the credential `provider` / `name` of `scope` `scope_id` is the
+/// adapter token of a chat app the gateway keeps: changed only on its
+/// page, by the operator.
+pub async fn is_chat_app_token(
+    state: &AppState,
+    scope: CredentialScope,
+    scope_id: &str,
+    provider: &str,
+    name: Option<&str>,
+) -> Result<bool, ApiError> {
+    let (Some(channel), Some(name)) = (provider.strip_prefix("channel:"), name) else {
+        return Ok(false);
+    };
+    if scope != CredentialScope::User || scope_id != state.bootstrap_user_id.to_string() {
+        return Ok(false);
+    }
+    Ok(repo::find(&state.db, channel, name).await?.is_some())
+}
+
 /// Keep `value` as the credential `provider` / `name` of the gateway,
 /// encrypted, in place of what it held.
 async fn keep_credential(
@@ -262,10 +317,7 @@ async fn keep_credential(
     value: &[u8],
 ) -> Result<(), ApiError> {
     let ring = keyring(state)?;
-    let sealed = ring.seal(value).await.map_err(|e| {
-        tracing::error!(error = %e, "keyring encrypt failed for a chat app's credential");
-        ApiError::Internal("credential encryption failed".into())
-    })?;
+    let sealed = seal(state, value).await?;
     let owner = state.bootstrap_user_id.to_string();
     match creds::find_by_handle(&state.db, CredentialScope::User, &owner, provider, name).await? {
         Some(row) => {
@@ -294,21 +346,6 @@ async fn keep_credential(
     Ok(())
 }
 
-/// Remove the credential `provider` / `name` of the gateway, when there is
-/// one.
-async fn drop_credential(state: &AppState, provider: &str, name: &str) -> Result<(), ApiError> {
-    let owner = state.bootstrap_user_id.to_string();
-    if let Some(row) =
-        creds::find_by_handle(&state.db, CredentialScope::User, &owner, provider, name).await?
-    {
-        creds::delete(&state.db, row.id).await?;
-        if let Some(ring) = &state.keyring {
-            ring.forget(&row.api_key_ciphertext);
-        }
-    }
-    Ok(())
-}
-
 /// A new adapter token.
 fn new_token() -> Result<String, ApiError> {
     Ok(lanting_db::repo::webhooks::generate_secret()?)
@@ -327,7 +364,8 @@ fn config_uses_token(config: &ChannelTables, channel: &str, account_id: &str) ->
 
 /// The chat app the gateway keeps as `channel` / `account_id`, to change:
 /// refused while config.toml has the account, or lets one of its accounts
-/// in with the chat app's token.
+/// in with the chat app's token, and when it has a policy this version
+/// does not know.
 async fn kept(state: &AppState, channel: &str, account_id: &str) -> Result<Kept, ApiError> {
     let config = state.channel_router.config();
     if config.account(channel, account_id).is_some() {
@@ -342,15 +380,35 @@ async fn kept(state: &AppState, channel: &str, account_id: &str) -> Result<Kept,
              {account_id}; change that in config.toml first"
         )));
     }
-    repo::find(&state.db, channel, account_id)
+    let row = repo::find(&state.db, channel, account_id)
         .await?
-        .ok_or(ApiError::NotFound)
+        .ok_or(ApiError::NotFound)?;
+    if channel_router::dashboard_account(&row).is_none() {
+        return Err(ApiError::Conflict(format!(
+            "the chat app {channel}/{account_id} has a policy this version does not know: it \
+             can only be removed"
+        )));
+    }
+    Ok(row)
 }
 
 /// Apply the chat apps the gateway keeps as the database has them now.
 async fn apply(state: &AppState) -> Result<(), ApiError> {
     state.channel_router.reload_dashboard(&state.db).await?;
     Ok(())
+}
+
+/// [`apply`] after a change the database has made already, which stands
+/// either way: a failure is logged, and the next change applies it.
+async fn apply_made(state: &AppState, channel: &str, account_id: &str) {
+    if let Err(e) = apply(state).await {
+        tracing::error!(
+            channel,
+            account = account_id,
+            error = ?e,
+            "the chat app is changed in the database, but could not be applied yet"
+        );
+    }
 }
 
 /// One chat app, as listed. Never a secret: of each, only whether it is set.
@@ -360,15 +418,20 @@ pub struct ChatAppView {
     pub account_id: String,
     /// `config` (config.toml's) or `dashboard` (kept by the gateway).
     pub source: &'static str,
-    /// Only its policies change here, written to config.toml.
+    /// Only its policies change here, written to config.toml; or, with
+    /// `unknown_policy`, it can only be removed.
     pub read_only: bool,
+    /// Kept by the gateway with a policy this version does not know, as a
+    /// later one may have written: it is not run, and can only be removed.
+    pub unknown_policy: bool,
     /// Kept by the gateway, but config.toml has the account too, which is
     /// what runs while it does.
     pub shadowed: bool,
     pub agent_id: Option<String>,
-    pub dm_policy: DmPolicy,
+    /// As config.toml writes it: `allowlist`, `open` or `off`.
+    pub dm_policy: String,
     pub allow_from: Vec<String>,
-    pub group_policy: GroupPolicy,
+    pub group_policy: String,
     pub allow_groups: Vec<String>,
     pub admins: Vec<String>,
     pub bot_username: Option<String>,
@@ -405,12 +468,13 @@ async fn config_view(
         account_id: account.id.clone(),
         source: "config",
         read_only: true,
+        unknown_policy: false,
         shadowed: false,
         agent_id: channel_router::agent_for_account(&config.bindings, channel, &account.id)
             .map(str::to_string),
-        dm_policy: account.dm_policy,
+        dm_policy: account.dm_policy.name().into(),
         allow_from: account.allow_from.clone(),
-        group_policy: account.group_policy,
+        group_policy: account.group_policy.name().into(),
         allow_groups: account.allow_groups.clone(),
         admins: account.admins.clone(),
         bot_username: account.bot_username.clone(),
@@ -434,9 +498,7 @@ async fn dashboard_view(
     config: &ChannelTables,
     row: &Kept,
 ) -> Result<ChatAppView, ApiError> {
-    let app = channel_router::dashboard_account(row).ok_or_else(|| {
-        ApiError::Conflict("the chat app has a policy this gateway does not know".into())
-    })?;
+    let known = channel_router::dashboard_account(row).is_some();
     let shadowed = config.account(&row.channel, &row.account_id).is_some();
     let mut secrets = BTreeMap::new();
     if let Ok(kind) = kind_of(&row.channel) {
@@ -455,24 +517,26 @@ async fn dashboard_view(
         }
     }
     let key = AccountKey::new(&row.channel, &row.account_id);
+    let fields = &row.fields;
     Ok(ChatAppView {
         channel: row.channel.clone(),
         account_id: row.account_id.clone(),
         source: "dashboard",
-        read_only: false,
+        read_only: !known,
+        unknown_policy: !known,
         shadowed,
-        agent_id: app.agent_id,
-        dm_policy: app.account.dm_policy,
-        allow_from: app.account.allow_from,
-        group_policy: app.account.group_policy,
-        allow_groups: app.account.allow_groups,
-        admins: app.account.admins,
-        bot_username: app.account.bot_username,
-        settings: row.fields.settings.clone(),
+        agent_id: fields.agent_id.map(|id| id.to_string()),
+        dm_policy: fields.dm_policy.clone(),
+        allow_from: fields.allow_from.clone(),
+        group_policy: fields.group_policy.clone(),
+        allow_groups: fields.allow_groups.clone(),
+        admins: fields.admins.clone(),
+        bot_username: fields.bot_username.clone(),
+        settings: fields.settings.clone(),
         secrets,
-        paused: row.fields.paused,
+        paused: fields.paused,
         revision: Some(row.revision),
-        connected: !shadowed && state.channel_router.is_live(&key).await,
+        connected: known && !shadowed && state.channel_router.is_live(&key).await,
         last_error: row.last_error.clone(),
         last_error_at: row.last_error_at,
         created_at: Some(row.created_at),
@@ -598,27 +662,42 @@ pub async fn create(
             channel_router::dashboard_token_ref(channel, account_id)
         )));
     }
-    let row = repo::create(&state.db, channel, account_id, &fields)
-        .await
-        .map_err(|e| match e {
-            DbError::Conflict(_) => ApiError::Conflict(format!(
-                "there is a chat app {channel}/{account_id} already"
-            )),
-            other => other.into(),
-        })?;
     let token = new_token()?;
-    if let Err(e) = keep_credential(
-        &state,
-        &token_provider(channel),
+    let sealed = seal(&state, token.as_bytes()).await?;
+    let owner = state.bootstrap_user_id.to_string();
+    let provider = token_provider(channel);
+    // An account of that name left its credentials, or who it let in,
+    // behind: they go, so the new one inherits none of it.
+    let handles = credentials_of(channel, account_id, true);
+    let (row, removed) = repo::create(
+        &state.db,
+        channel,
         account_id,
-        token.as_bytes(),
+        &fields,
+        Leftovers {
+            owner: &owner,
+            credentials: &handles,
+            access: true,
+        },
+        &NewCredential {
+            scope: CredentialScope::User,
+            scope_id: &owner,
+            provider: &provider,
+            name: Some(account_id),
+            api_key_ciphertext: &sealed,
+            priority: 0,
+            limits: json!({}),
+        },
     )
     .await
-    {
-        let _ = repo::delete(&state.db, channel, account_id).await;
-        return Err(e);
-    }
-    apply(&state).await?;
+    .map_err(|e| match e {
+        DbError::Conflict(_) => ApiError::Conflict(format!(
+            "there is a chat app {channel}/{account_id} already"
+        )),
+        other => other.into(),
+    })?;
+    forget(&state, &removed);
+    apply_made(&state, channel, account_id).await;
     audit::record(
         &state.db,
         user.id,
@@ -951,21 +1030,28 @@ pub async fn delete(
 ) -> Result<StatusCode, ApiError> {
     user.must_operate(WHAT)?;
     let _changing = state.channel_router.changing().await;
-    repo::delete(&state.db, &channel, &account_id).await?;
-    apply(&state).await?;
-    if !config_uses_token(&state.channel_router.config(), &channel, &account_id) {
-        drop_credential(&state, &token_provider(&channel), &account_id).await?;
-    }
-    if let Ok(kind) = kind_of(&channel) {
-        for field in kind.secrets {
-            drop_credential(
-                &state,
-                &secrets_provider(&channel),
-                &secret_name(&account_id, field),
-            )
-            .await?;
-        }
-    }
+    let config = state.channel_router.config();
+    let owner = state.bootstrap_user_id.to_string();
+    // A token one of config.toml's accounts uses stays, and so does who
+    // config.toml's account let in.
+    let handles = credentials_of(
+        &channel,
+        &account_id,
+        !config_uses_token(&config, &channel, &account_id),
+    );
+    let removed = repo::delete(
+        &state.db,
+        &channel,
+        &account_id,
+        Leftovers {
+            owner: &owner,
+            credentials: &handles,
+            access: config.account(&channel, &account_id).is_none(),
+        },
+    )
+    .await?;
+    forget(&state, &removed);
+    apply_made(&state, &channel, &account_id).await;
     audit::record(
         &state.db,
         user.id,
@@ -1165,6 +1251,81 @@ mod tests {
 
     fn path(channel: &str, account: &str) -> Path<(String, String)> {
         Path((channel.to_string(), account.to_string()))
+    }
+
+    fn row_fields(agent_id: Option<AgentId>, dm_policy: &str) -> AccountFields {
+        AccountFields {
+            agent_id,
+            dm_policy: dm_policy.into(),
+            allow_from: Vec::new(),
+            group_policy: "open".into(),
+            allow_groups: Vec::new(),
+            admins: Vec::new(),
+            bot_username: None,
+            settings: json!({}),
+            paused: false,
+        }
+    }
+
+    /// A chat app kept in the database without this API, as another
+    /// version of the gateway may have.
+    async fn keep_row(state: &AppState, channel: &str, account_id: &str, fields: &AccountFields) {
+        let owner = state.bootstrap_user_id.to_string();
+        let provider = token_provider(channel);
+        repo::create(
+            &state.db,
+            channel,
+            account_id,
+            fields,
+            Leftovers {
+                owner: &owner,
+                credentials: &[],
+                access: false,
+            },
+            &NewCredential {
+                scope: CredentialScope::User,
+                scope_id: &owner,
+                provider: &provider,
+                name: Some(account_id),
+                api_key_ciphertext: b"sealed",
+                priority: 0,
+                limits: json!({}),
+            },
+        )
+        .await
+        .expect("kept");
+    }
+
+    /// `sender` let in on `channel` / `account_id`, as an invite does.
+    async fn let_in(state: &AppState, channel: &str, account_id: &str, sender: &str) {
+        sqlx::query(
+            "INSERT INTO channel_allowlist (channel, account_id, sender_id) VALUES (?1, ?2, ?3)",
+        )
+        .bind(channel)
+        .bind(account_id)
+        .bind(sender)
+        .execute(&state.db)
+        .await
+        .expect("let in");
+    }
+
+    async fn allowed(state: &AppState, channel: &str, account_id: &str, sender: &str) -> bool {
+        lanting_db::repo::channel_access::is_allowed(&state.db, channel, account_id, sender)
+            .await
+            .expect("allowed")
+    }
+
+    async fn credentials_kept(state: &AppState) -> Vec<(String, Option<String>)> {
+        creds::list_for_scope(
+            &state.db,
+            CredentialScope::User,
+            &state.bootstrap_user_id.to_string(),
+        )
+        .await
+        .expect("credentials")
+        .into_iter()
+        .map(|c| (c.provider, c.name))
+        .collect()
     }
 
     async fn audit_details(state: &AppState) -> Vec<String> {
@@ -1446,24 +1607,13 @@ mod tests {
         // A chat app kept under the same name, as when config.toml gained
         // the account after: config.toml's runs, the database's is listed
         // as shadowed and is not changed.
-        repo::create(
-            &state.db,
+        keep_row(
+            &state,
             "telegram",
             "bot",
-            &AccountFields {
-                agent_id: Some(f.agent),
-                dm_policy: "open".into(),
-                allow_from: Vec::new(),
-                group_policy: "open".into(),
-                allow_groups: Vec::new(),
-                admins: Vec::new(),
-                bot_username: None,
-                settings: json!({}),
-                paused: false,
-            },
+            &row_fields(Some(f.agent), "open"),
         )
-        .await
-        .expect("kept");
+        .await;
         state
             .channel_router
             .reload_dashboard(&state.db)
@@ -1538,7 +1688,7 @@ mod tests {
         )
         .await
         .expect("policy");
-        assert_eq!((open.source, open.dm_policy), ("config", DmPolicy::Open));
+        assert_eq!((open.source, open.dm_policy.as_str()), ("config", "open"));
         assert!(
             std::fs::read_to_string(&config_path)
                 .expect("read")
@@ -1553,7 +1703,9 @@ mod tests {
                 .dm_policy,
             DmPolicy::Open
         );
-        // The shadowed one is removed without touching config.toml's.
+        // The shadowed one is removed without touching config.toml's, nor
+        // who config.toml's account let in.
+        let_in(&state, "telegram", "bot", "tg:9").await;
         delete(
             State(state.clone()),
             f.operator.clone(),
@@ -1568,6 +1720,7 @@ mod tests {
                 .account("telegram", "bot")
                 .is_some()
         );
+        assert!(allowed(&state, "telegram", "bot", "tg:9").await);
 
         // config.toml read again keeps the chat apps of the database.
         let _ = create(State(state.clone()), f.operator.clone(), Json(lark(None)))
@@ -1577,6 +1730,251 @@ mod tests {
         let tables = state.channel_router.tables();
         assert!(tables.account("lark", "sales").is_some());
         assert!(tables.account("telegram", "bot").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_chat_app_made_again_inherits_nothing_of_the_one_removed() {
+        let f = fixture().await;
+        let _ = create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            Json(lark(Some(f.agent))),
+        )
+        .await
+        .expect("create");
+        let _ = set_secret(
+            State(f.state.clone()),
+            f.operator.clone(),
+            Path(("lark".into(), "sales".into(), "app_secret".into())),
+            Json(SecretValue {
+                value: APP_SECRET.into(),
+            }),
+        )
+        .await
+        .expect("secret");
+        let_in(&f.state, "lark", "sales", "lark:ou_1").await;
+        delete(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("lark", "sales"),
+        )
+        .await
+        .expect("delete");
+        assert!(!allowed(&f.state, "lark", "sales", "lark:ou_1").await);
+        assert!(credentials_kept(&f.state).await.is_empty());
+
+        // What was left behind some other way (another version, a crash)
+        // goes when it is made again: another bot, for another agent.
+        let_in(&f.state, "lark", "sales", "lark:ou_1").await;
+        let owner = f.state.bootstrap_user_id.to_string();
+        creds::create(
+            &f.state.db,
+            NewCredential {
+                scope: CredentialScope::User,
+                scope_id: &owner,
+                provider: "channel-app:lark",
+                name: Some("sales.app_secret"),
+                api_key_ciphertext: b"the old bot's",
+                priority: 0,
+                limits: json!({}),
+            },
+        )
+        .await
+        .expect("left behind");
+        let (_, Json(again)) = create(State(f.state.clone()), f.operator.clone(), Json(lark(None)))
+            .await
+            .expect("again");
+        assert_eq!(again.chat_app.secrets.get("app_secret"), Some(&"missing"));
+        assert!(!allowed(&f.state, "lark", "sales", "lark:ou_1").await);
+        assert_eq!(
+            credentials_kept(&f.state).await,
+            [("channel:lark".to_string(), Some("sales".to_string()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chat_app_s_token_is_not_a_credential_to_change() {
+        use crate::api::credentials::{
+            self as api_creds, CreateCredentialRequest, UpdateCredentialRequest,
+        };
+        let f = fixture().await;
+        let _ = create(State(f.state.clone()), f.operator.clone(), Json(lark(None)))
+            .await
+            .expect("create");
+        let owner = f.state.bootstrap_user_id.to_string();
+        let token = creds::find_by_handle(
+            &f.state.db,
+            CredentialScope::User,
+            &owner,
+            "channel:lark",
+            "sales",
+        )
+        .await
+        .expect("lookup")
+        .expect("token");
+        let Json(listed) = api_creds::list(State(f.state.clone()), f.operator.clone())
+            .await
+            .expect("list");
+        assert!(
+            listed.iter().all(|c| c.id != token.id.to_string()),
+            "{listed:?}"
+        );
+        let id = || Path(token.id.to_string());
+        for r in [
+            api_creds::update(
+                State(f.state.clone()),
+                f.operator.clone(),
+                id(),
+                Json(UpdateCredentialRequest {
+                    priority: None,
+                    limits: None,
+                    enabled: Some(false),
+                }),
+            )
+            .await
+            .map(|_| ()),
+            api_creds::delete(State(f.state.clone()), f.operator.clone(), id())
+                .await
+                .map(|_| ()),
+        ] {
+            assert!(matches!(r, Err(ApiError::NotFound)), "{r:?}");
+        }
+        let anew = |name: &str| {
+            api_creds::create(
+                State(f.state.clone()),
+                f.operator.clone(),
+                Json(CreateCredentialRequest {
+                    provider: "channel:lark".into(),
+                    name: Some(name.into()),
+                    api_key: "mine".into(),
+                    priority: 0,
+                    limits: json!({}),
+                }),
+            )
+        };
+        match anew("sales").await {
+            Err(ApiError::Conflict(why)) => assert!(why.contains("chat app"), "{why}"),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        let still = creds::find_by_id(&f.state.db, token.id)
+            .await
+            .expect("find")
+            .expect("kept");
+        assert!(still.enabled);
+        assert_eq!(still.api_key_ciphertext, token.api_key_ciphertext);
+        // One of that provider that is no chat app's is a credential as any.
+        let (_, Json(other)) = anew("other").await.expect("ordinary");
+        let Json(listed) = api_creds::list(State(f.state.clone()), f.operator.clone())
+            .await
+            .expect("list");
+        assert!(listed.iter().any(|c| c.id == other.id));
+    }
+
+    #[tokio::test]
+    async fn a_chat_app_with_a_policy_unknown_here_is_listed_and_can_be_removed() {
+        let f = fixture().await;
+        keep_row(
+            &f.state,
+            "telegram",
+            "later",
+            &row_fields(None, "allowlist"),
+        )
+        .await;
+        // A policy a later version writes, after a migration that takes it.
+        let mut conn = f.state.db.acquire().await.expect("connection");
+        for sql in [
+            "PRAGMA ignore_check_constraints = ON",
+            "UPDATE channel_accounts SET dm_policy = 'pairing' WHERE account_id = 'later'",
+            "PRAGMA ignore_check_constraints = OFF",
+        ] {
+            sqlx::query(sql).execute(&mut *conn).await.expect(sql);
+        }
+        drop(conn);
+        f.state
+            .channel_router
+            .reload_dashboard(&f.state.db)
+            .await
+            .expect("reload");
+        let _ = create(State(f.state.clone()), f.operator.clone(), Json(lark(None)))
+            .await
+            .expect("create");
+        assert!(
+            f.state
+                .channel_router
+                .tables()
+                .account("telegram", "later")
+                .is_none(),
+            "it is not run"
+        );
+        let Json(all) = list(State(f.state.clone()), f.operator.clone())
+            .await
+            .expect("the list is not refused");
+        let later = all
+            .accounts
+            .iter()
+            .find(|a| a.account_id == "later")
+            .expect("listed");
+        assert!(later.read_only && later.unknown_policy && !later.connected);
+        assert_eq!(later.dm_policy, "pairing");
+        assert!(
+            all.accounts
+                .iter()
+                .any(|a| a.account_id == "sales" && !a.unknown_policy && !a.read_only)
+        );
+        let Json(one) = get(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("telegram", "later"),
+        )
+        .await
+        .expect("get");
+        assert!(one.unknown_policy);
+        for refused in [
+            pause(
+                State(f.state.clone()),
+                f.operator.clone(),
+                path("telegram", "later"),
+            )
+            .await
+            .map(|_| ()),
+            update(
+                State(f.state.clone()),
+                f.operator.clone(),
+                path("telegram", "later"),
+                Json(ChatAppChange {
+                    dm_policy: Some(DmPolicy::Open),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map(|_| ()),
+            regenerate_token(
+                State(f.state.clone()),
+                f.operator.clone(),
+                path("telegram", "later"),
+            )
+            .await
+            .map(|_| ()),
+        ] {
+            assert!(matches!(refused, Err(ApiError::Conflict(_))), "{refused:?}");
+        }
+        delete(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("telegram", "later"),
+        )
+        .await
+        .expect("delete");
+        assert!(
+            repo::find(&f.state.db, "telegram", "later")
+                .await
+                .expect("find")
+                .is_none()
+        );
+        assert_eq!(
+            credentials_kept(&f.state).await,
+            [("channel:lark".to_string(), Some("sales".to_string()))]
+        );
     }
 
     #[tokio::test]

@@ -142,13 +142,83 @@ pub async fn find(
     row.map(ChannelAccount::try_from).transpose()
 }
 
-/// Keep account `account_id` of `channel`; a conflict when there is one.
+/// What goes with an account besides its row.
+#[derive(Debug, Clone, Copy)]
+pub struct Leftovers<'a> {
+    /// The user whose credentials (scope `user`) the account's are.
+    pub owner: &'a str,
+    /// Its credentials, by provider and name: its adapter token and the
+    /// platform's secrets.
+    pub credentials: &'a [(String, String)],
+    /// Who was let in on the account, by invite or as a group, and the
+    /// refusals, group parents and sender aliases noted on it. Left alone
+    /// while config.toml has the account too, which they are then for.
+    pub access: bool,
+}
+
+/// The tables that note who was let in on an account, and what was seen
+/// on it, by `(channel, account_id)`. `channel_allowlist` before the
+/// invites it names.
+const ACCESS_TABLES: &[&str] = &[
+    "channel_allowlist",
+    "channel_invites",
+    "channel_groups",
+    "channel_group_parents",
+    "channel_refusals",
+    "channel_sender_aliases",
+];
+
+/// Remove `leftovers` of `account_id` of `channel`: the ciphertexts of the
+/// credentials removed.
+async fn clear(
+    tx: &mut sqlx::SqliteConnection,
+    channel: &str,
+    account_id: &str,
+    leftovers: Leftovers<'_>,
+) -> Result<Vec<Vec<u8>>> {
+    if leftovers.access {
+        for table in ACCESS_TABLES {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE channel = ?1 AND account_id = ?2"
+            )))
+            .bind(channel)
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    let mut removed = Vec::new();
+    for (provider, name) in leftovers.credentials {
+        let gone: Option<Vec<u8>> = sqlx::query_scalar(
+            "DELETE FROM credentials \
+             WHERE scope = ?1 AND scope_id = ?2 AND provider = ?3 AND name = ?4 \
+             RETURNING api_key",
+        )
+        .bind(crate::repo::credentials::CredentialScope::User.as_str())
+        .bind(leftovers.owner)
+        .bind(provider)
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        removed.extend(gone);
+    }
+    Ok(removed)
+}
+
+/// Keep account `account_id` of `channel`, with `token`, its adapter
+/// token's credential, in one transaction; a conflict when there is one.
+/// What an account of that name left behind goes first, so the new one
+/// inherits none of it: the account kept, and the ciphertexts of the
+/// credentials removed.
 pub async fn create(
     pool: &SqlitePool,
     channel: &str,
     account_id: &str,
     fields: &AccountFields,
-) -> Result<ChannelAccount> {
+    leftovers: Leftovers<'_>,
+    token: &crate::repo::credentials::NewCredential<'_>,
+) -> Result<(ChannelAccount, Vec<Vec<u8>>)> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let done = sqlx::query(
         "INSERT INTO channel_accounts (channel, account_id, agent_id, dm_policy, allow_from, \
          group_policy, allow_groups, admins, bot_username, settings, paused) \
@@ -166,14 +236,18 @@ pub async fn create(
     .bind(fields.bot_username.as_deref())
     .bind(json(&fields.settings, "channel_accounts.settings")?)
     .bind(i64::from(fields.paused))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if done.rows_affected() == 0 {
         return Err(DbError::Conflict("channel_accounts (channel, account_id)"));
     }
-    find(pool, channel, account_id)
+    let removed = clear(&mut *tx, channel, account_id, leftovers).await?;
+    crate::repo::credentials::insert(&mut *tx, token).await?;
+    tx.commit().await?;
+    let made = find(pool, channel, account_id)
         .await?
-        .ok_or(DbError::NotFound)
+        .ok_or(DbError::NotFound)?;
+    Ok((made, removed))
 }
 
 /// Set what the operator sets of the account, as it is at `revision`: a
@@ -248,16 +322,27 @@ async fn changed(
     Ok(now)
 }
 
-pub async fn delete(pool: &SqlitePool, channel: &str, account_id: &str) -> Result<()> {
+/// Remove account `account_id` of `channel` and `leftovers`, in one
+/// transaction: the ciphertexts of the credentials removed. Not found when
+/// it is not kept, and then nothing is removed.
+pub async fn delete(
+    pool: &SqlitePool,
+    channel: &str,
+    account_id: &str,
+    leftovers: Leftovers<'_>,
+) -> Result<Vec<Vec<u8>>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let done = sqlx::query("DELETE FROM channel_accounts WHERE channel = ?1 AND account_id = ?2")
         .bind(channel)
         .bind(account_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     if done.rows_affected() == 0 {
         return Err(DbError::NotFound);
     }
-    Ok(())
+    let removed = clear(&mut *tx, channel, account_id, leftovers).await?;
+    tx.commit().await?;
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -266,6 +351,7 @@ mod tests {
 
     use super::*;
     use crate::connect_in_memory;
+    use crate::repo::credentials::{CredentialScope, NewCredential};
 
     fn fields(agent_id: Option<AgentId>) -> AccountFields {
         AccountFields {
@@ -297,17 +383,188 @@ mod tests {
         .id
     }
 
+    const OWNER: &str = "the-gateway-s-user";
+
+    fn handles(channel: &str, id: &str) -> Vec<(String, String)> {
+        vec![
+            (format!("channel:{channel}"), id.to_string()),
+            (format!("channel-app:{channel}"), format!("{id}.bot_token")),
+        ]
+    }
+
+    fn leftovers(handles: &[(String, String)], access: bool) -> Leftovers<'_> {
+        Leftovers {
+            owner: OWNER,
+            credentials: handles,
+            access,
+        }
+    }
+
+    fn credential<'a>(provider: &'a str, name: &'a str, key: &'a [u8]) -> NewCredential<'a> {
+        NewCredential {
+            scope: CredentialScope::User,
+            scope_id: OWNER,
+            provider,
+            name: Some(name),
+            api_key_ciphertext: key,
+            priority: 0,
+            limits: serde_json::json!({}),
+        }
+    }
+
+    async fn keep(
+        pool: &SqlitePool,
+        channel: &str,
+        id: &str,
+        fields: &AccountFields,
+    ) -> Result<ChannelAccount> {
+        let handles = handles(channel, id);
+        let provider = format!("channel:{channel}");
+        create(
+            pool,
+            channel,
+            id,
+            fields,
+            leftovers(&handles, true),
+            &credential(&provider, id, b"token"),
+        )
+        .await
+        .map(|(made, _)| made)
+    }
+
+    async fn remove(pool: &SqlitePool, channel: &str, id: &str) -> Result<Vec<Vec<u8>>> {
+        delete(pool, channel, id, leftovers(&handles(channel, id), true)).await
+    }
+
+    async fn kept_credentials(pool: &SqlitePool) -> Vec<(String, String, Vec<u8>)> {
+        sqlx::query_as("SELECT provider, name, api_key FROM credentials ORDER BY provider")
+            .fetch_all(pool)
+            .await
+            .expect("credentials")
+    }
+
+    async fn let_in(pool: &SqlitePool, channel: &str, id: &str) -> i64 {
+        let mut n = 0;
+        for table in ACCESS_TABLES {
+            let (count,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE channel = ?1 AND account_id = ?2"
+            )))
+            .bind(channel)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("count");
+            n += count;
+        }
+        n
+    }
+
+    /// One row in each of [`ACCESS_TABLES`] for `channel` / `id`.
+    async fn note_access(pool: &SqlitePool, channel: &str, id: &str) {
+        crate::repo::channel_access::create_invite(pool, channel, id, chrono::Duration::hours(1))
+            .await
+            .expect("invite");
+        for sql in [
+            "INSERT INTO channel_allowlist (channel, account_id, sender_id) VALUES (?1, ?2, 's1')",
+            "INSERT INTO channel_groups (channel, account_id, group_id, source) \
+             VALUES (?1, ?2, 'g1', 'owner')",
+            "INSERT INTO channel_group_parents (channel, account_id, child_id, parent_id, \
+             parent_kind) VALUES (?1, ?2, 't1', 'g1', 'group')",
+            "INSERT INTO channel_refusals (channel, account_id, sender_id, first_at, last_at) \
+             VALUES (?1, ?2, 's2', '2026-12-24T00:00:00.000Z', '2026-12-24T00:00:00.000Z')",
+            "INSERT INTO channel_sender_aliases (channel, account_id, alias, sender_id) \
+             VALUES (?1, ?2, 'old', 's1')",
+        ] {
+            sqlx::query(sql)
+                .bind(channel)
+                .bind(id)
+                .execute(pool)
+                .await
+                .expect(sql);
+        }
+        assert_eq!(let_in(pool, channel, id).await, 6);
+    }
+
+    #[tokio::test]
+    async fn an_account_made_again_inherits_nothing_of_the_one_removed() {
+        let pool = connect_in_memory().await.expect("db");
+        keep(&pool, "telegram", "bot", &fields(None))
+            .await
+            .expect("create");
+        note_access(&pool, "telegram", "bot").await;
+        crate::repo::credentials::create(
+            &pool,
+            credential("channel-app:telegram", "bot.bot_token", b"old-bot"),
+        )
+        .await
+        .expect("secret");
+        // Another account's are left alone.
+        note_access(&pool, "telegram", "other").await;
+
+        let removed = remove(&pool, "telegram", "bot").await.expect("delete");
+        assert_eq!(removed.len(), 2, "its token and its secret");
+        assert_eq!(let_in(&pool, "telegram", "bot").await, 0);
+        assert!(kept_credentials(&pool).await.is_empty());
+        assert_eq!(let_in(&pool, "telegram", "other").await, 6);
+
+        // What was left behind some other way goes when one is made again.
+        note_access(&pool, "telegram", "bot").await;
+        crate::repo::credentials::create(
+            &pool,
+            credential("channel-app:telegram", "bot.bot_token", b"old-bot"),
+        )
+        .await
+        .expect("secret");
+        let handles = handles("telegram", "bot");
+        let (_, removed) = create(
+            &pool,
+            "telegram",
+            "bot",
+            &fields(None),
+            leftovers(&handles, true),
+            &credential("channel:telegram", "bot", b"new-token"),
+        )
+        .await
+        .expect("create");
+        assert_eq!(removed, [b"old-bot".to_vec()]);
+        assert_eq!(let_in(&pool, "telegram", "bot").await, 0);
+        assert_eq!(
+            kept_credentials(&pool).await,
+            [(
+                "channel:telegram".to_string(),
+                "bot".to_string(),
+                b"new-token".to_vec()
+            )]
+        );
+
+        // Made where it is kept already, nothing of it is touched.
+        note_access(&pool, "telegram", "bot").await;
+        assert!(matches!(
+            keep(&pool, "telegram", "bot", &fields(None)).await,
+            Err(DbError::Conflict(_))
+        ));
+        assert_eq!(let_in(&pool, "telegram", "bot").await, 6);
+        assert_eq!(kept_credentials(&pool).await.len(), 1);
+
+        // While config.toml has the account too, who was let in stays.
+        delete(&pool, "telegram", "bot", leftovers(&handles, false))
+            .await
+            .expect("delete");
+        assert_eq!(let_in(&pool, "telegram", "bot").await, 6);
+        assert!(kept_credentials(&pool).await.is_empty());
+    }
+
     #[tokio::test]
     async fn an_account_round_trips_and_changes_by_revision() {
         let pool = connect_in_memory().await.expect("db");
         let agent = agent(&pool).await;
-        let made = create(&pool, "lark", "sales", &fields(Some(agent)))
+        let made = keep(&pool, "lark", "sales", &fields(Some(agent)))
             .await
             .expect("create");
         assert_eq!(made.fields, fields(Some(agent)));
         assert_eq!((made.revision, made.token_revision), (1, 1));
         assert!(matches!(
-            create(&pool, "lark", "sales", &fields(None)).await,
+            keep(&pool, "lark", "sales", &fields(None)).await,
             Err(DbError::Conflict(_))
         ));
 
@@ -336,9 +593,9 @@ mod tests {
         assert_eq!((set.revision, set.token_revision), (4, 2));
 
         assert_eq!(list(&pool).await.expect("list").len(), 1);
-        delete(&pool, "lark", "sales").await.expect("delete");
+        remove(&pool, "lark", "sales").await.expect("delete");
         assert!(matches!(
-            delete(&pool, "lark", "sales").await,
+            remove(&pool, "lark", "sales").await,
             Err(DbError::NotFound)
         ));
         assert!(list(&pool).await.expect("list").is_empty());
@@ -348,7 +605,7 @@ mod tests {
     async fn an_agent_removed_unbinds_its_accounts() {
         let pool = connect_in_memory().await.expect("db");
         let agent = agent(&pool).await;
-        create(&pool, "telegram", "bot", &fields(Some(agent)))
+        keep(&pool, "telegram", "bot", &fields(Some(agent)))
             .await
             .expect("create");
         crate::repo::agents::delete(&pool, agent)

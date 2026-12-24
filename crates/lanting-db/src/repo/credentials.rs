@@ -85,6 +85,16 @@ pub struct NewCredential<'a> {
 }
 
 pub async fn create(pool: &SqlitePool, new: NewCredential<'_>) -> Result<Credential> {
+    let id = insert(pool, &new).await?;
+    find_by_id(pool, id).await?.ok_or(DbError::NotFound)
+}
+
+/// [`create`] on `executor`, a transaction's among them: the id it is kept
+/// as.
+pub(crate) async fn insert<'e, E>(executor: E, new: &NewCredential<'_>) -> Result<CredentialId>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
     let id = CredentialId::new();
     // App-layer guard for empty-string `name`. SQLite can't enforce
     // `CHECK (name IS NULL OR length(name) > 0)` after ALTER TABLE
@@ -117,10 +127,9 @@ pub async fn create(pool: &SqlitePool, new: NewCredential<'_>) -> Result<Credent
     .bind(new.api_key_ciphertext)
     .bind(new.priority)
     .bind(limits)
-    .execute(pool)
+    .execute(executor)
     .await?;
-
-    find_by_id(pool, id).await?.ok_or(DbError::NotFound)
+    Ok(id)
 }
 
 pub async fn find_by_id(pool: &SqlitePool, id: CredentialId) -> Result<Option<Credential>> {

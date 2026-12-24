@@ -80,14 +80,29 @@ pub async fn list(
 ) -> Result<Json<Vec<CredentialView>>, ApiError> {
     let creds =
         repo::list_for_scope(&state.db, CredentialScope::User, &user.id.to_string()).await?;
-    // A chat app's platform secrets are its own (issue #519).
-    Ok(Json(
-        creds
-            .into_iter()
-            .filter(|c| !crate::api::chat_apps::is_app_secret(&c.provider))
-            .map(CredentialView::from)
-            .collect(),
-    ))
+    // A chat app's platform secrets and adapter token are its own (issue
+    // #519).
+    let mut shown = Vec::with_capacity(creds.len());
+    for c in creds {
+        if !belongs_to_a_chat_app(&state, &c).await? {
+            shown.push(CredentialView::from(c));
+        }
+    }
+    Ok(Json(shown))
+}
+
+/// Whether `cred` is one of a chat app's: a platform secret, or the
+/// adapter token of one the gateway keeps. Those change on its page only.
+async fn belongs_to_a_chat_app(state: &AppState, cred: &Credential) -> Result<bool, ApiError> {
+    Ok(crate::api::chat_apps::is_app_secret(&cred.provider)
+        || crate::api::chat_apps::is_chat_app_token(
+            state,
+            cred.scope,
+            &cred.scope_id,
+            &cred.provider,
+            cred.name.as_deref(),
+        )
+        .await?)
 }
 
 pub async fn create(
@@ -108,6 +123,21 @@ pub async fn create(
     }
 
     let owner = user.id.to_string();
+    if crate::api::chat_apps::is_chat_app_token(
+        &state,
+        CredentialScope::User,
+        &owner,
+        &req.provider,
+        req.name.as_deref(),
+    )
+    .await?
+    {
+        return Err(ApiError::Conflict(
+            "that is the adapter token of a chat app the gateway keeps; give it a new one on \
+             its page (/settings/chat-apps)"
+                .into(),
+        ));
+    }
     // Encrypt the user-supplied plaintext API key before it crosses
     // the DB boundary. KeyRing is `None` only on a
     // fresh install where the operator hasn't set LANTING_AGE_KEY AND
@@ -231,7 +261,7 @@ async fn ensure_owner(
         .ok_or(ApiError::NotFound)?;
     if cred.scope != CredentialScope::User
         || cred.scope_id != user.id.to_string()
-        || crate::api::chat_apps::is_app_secret(&cred.provider)
+        || belongs_to_a_chat_app(state, &cred).await?
     {
         return Err(ApiError::NotFound);
     }
