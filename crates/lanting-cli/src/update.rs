@@ -15,7 +15,9 @@
 //! [`COMPONENTS`] or found by its systemd unit, is given its own latest
 //! release the same way: checked, put in place with the old binary kept,
 //! its units restarted and watched, and its old binary put back alone when
-//! they do not come up. Packs are found and reported, not updated.
+//! they do not come up. Packs are reported, not updated: those `lanting
+//! pack` installed with whether a newer release is out (`lanting pack
+//! update` installs it), and those found otherwise.
 
 use std::ffi::OsString;
 use std::io::Read as _;
@@ -25,8 +27,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, anyhow, bail};
 use lanting_core::release;
 use lanting_core::upgrade::{ComponentStatus as Status, StepId};
-use sha2::{Digest as _, Sha256};
 
+use crate::download::{Github, check_sha256, client, exists, fetch, latest, releases};
+use crate::lock::Lock;
 use crate::{paths, progress};
 
 /// The binaries a release must bring; others it brings named `lanting*` are
@@ -47,6 +50,9 @@ const START_WITHIN: Duration = Duration::from_secs(600);
 
 /// Bytes of an archive the command takes.
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Bytes of a release's checksum file the command takes.
+const MAX_SUMS_BYTES: u64 = 64 * 1024;
 
 /// Bytes of one binary the command takes from an archive.
 const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
@@ -133,98 +139,6 @@ const WATCH: Watch = Watch {
     poll: Duration::from_secs(1),
 };
 
-fn client() -> anyhow::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent("lanting-cli")
-        .connect_timeout(Duration::from_secs(30))
-        .read_timeout(Duration::from_secs(120))
-        .build()
-        .context("building the HTTP client")
-}
-
-/// The tag and notes of the latest release at `api` (GitHub's address of a
-/// repository's latest release); `None` when the repository has none.
-async fn latest(http: &reqwest::Client, api: &str) -> anyhow::Result<Option<(String, String)>> {
-    #[derive(serde::Deserialize)]
-    struct Release {
-        tag_name: String,
-        #[serde(default)]
-        body: Option<String>,
-    }
-    let response = http
-        .get(api)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .context("asking GitHub for the latest release")?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    if !response.status().is_success() {
-        bail!(
-            "GitHub answered {} for the latest release",
-            response.status()
-        );
-    }
-    let release: Release = response
-        .json()
-        .await
-        .context("reading the latest release")?;
-    if release::parse_version(&release.tag_name).is_none() {
-        bail!(
-            "the latest release's tag {:?} is not a version",
-            release.tag_name
-        );
-    }
-    Ok(Some((release.tag_name, release.body.unwrap_or_default())))
-}
-
-async fn fetch(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
-    let mut response = http
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("downloading {url}"))?;
-    if !response.status().is_success() {
-        bail!("downloading {url}: {}", response.status());
-    }
-    if response
-        .content_length()
-        .is_some_and(|n| n > MAX_ARCHIVE_BYTES)
-    {
-        bail!("{url} is larger than an archive of Lanting can be");
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .with_context(|| format!("downloading {url}"))?
-    {
-        body.extend_from_slice(&chunk);
-        if body.len() as u64 > MAX_ARCHIVE_BYTES {
-            bail!("{url} is larger than an archive of Lanting can be");
-        }
-    }
-    Ok(body)
-}
-
-/// Whether `archive` is what `sums` (a `sha256sum` line) says.
-fn verify(archive: &[u8], sums: &str) -> anyhow::Result<()> {
-    let wanted = sums
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| anyhow!("the checksum file is empty"))?
-        .to_ascii_lowercase();
-    let got: String = Sha256::digest(archive)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if got != wanted {
-        bail!("the archive's checksum is not the release's: refusing to install it");
-    }
-    Ok(())
-}
-
 /// Whether `name` is one of the release's binaries: `lanting` or `lanting-…`.
 fn a_binary(name: &str) -> bool {
     name == "lanting"
@@ -290,16 +204,11 @@ const LOCK_FILE: &str = ".lanting-update.flock";
 /// moment only, to see whether an update runs.
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 
-/// The lock an update holds on `dir`: `flock` on its [`LOCK_FILE`], so it
-/// goes with the process however that ends (killed, or the machine
-/// stopped), and no file left behind stops the next update. The file holds
-/// the pid of the update that took it, for the one turned away to name.
-/// It stays when the lock goes: removed, an update that opened it just
-/// before could lock it while another locks a new file in its place.
+/// The lock an update holds on `dir`: [`Lock`] on its [`LOCK_FILE`].
 #[derive(Debug)]
 struct Updating {
-    /// Held, not read: closing it lets the lock go.
-    _file: std::fs::File,
+    /// Held, not read: dropping it lets the lock go.
+    _lock: Lock,
 }
 
 impl Updating {
@@ -309,131 +218,10 @@ impl Updating {
 
     /// [`Self::take`], waiting up to `wait` for a lock held meanwhile.
     fn take_within(dir: &Path, wait: Duration) -> anyhow::Result<Self> {
-        use std::io::{Seek as _, Write as _};
-
-        let path = dir.join(LOCK_FILE);
-        let until = Instant::now() + wait;
-        loop {
-            let mut file = open_lock(&path)?;
-            match file.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-                Err(std::fs::TryLockError::WouldBlock) => bail!(held_by(&mut file, &path)),
-                Err(std::fs::TryLockError::Error(e)) => {
-                    return Err(e).with_context(|| format!("locking {}", path.display()));
-                }
-            }
-            // A file removed or put in the place of this one meanwhile is
-            // not the one the next update locks: opened again.
-            if !is_at(&file, &path)? {
-                if Instant::now() >= until {
-                    bail!("{} kept changing while it was locked", path.display());
-                }
-                continue;
-            }
-            file.set_len(0)?;
-            file.rewind()?;
-            writeln!(file, "{}", std::process::id())?;
-            return Ok(Self { _file: file });
-        }
+        Ok(Self {
+            _lock: Lock::take(&dir.join(LOCK_FILE), "lanting update", wait)?,
+        })
     }
-}
-
-/// Open the update's lock file at `path`, made if it is not there: never
-/// through a link, only a regular file, root's when this runs as root (one
-/// another user owns could be held or removed by them), and only its owner
-/// can read or write it.
-fn open_lock(path: &Path) -> anyhow::Result<std::fs::File> {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path);
-    let denied = |e: &std::io::Error| matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM));
-    let file = match file {
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            bail!("{} is a link: remove it", path.display())
-        }
-        Err(e) if denied(&e) => {
-            bail!(
-                "cannot open {}: run it as root (sudo lanting update)",
-                path.display()
-            )
-        }
-        other => other.with_context(|| format!("opening {}", path.display()))?,
-    };
-    let meta = file.metadata()?;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let root = unsafe { libc::geteuid() } == 0;
-    lock_file_fits(meta.is_file(), meta.uid(), root)
-        .map_err(|why| anyhow!("{} {why}: remove it", path.display()))?;
-    match file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
-        Err(e) if denied(&e) => bail!(
-            "cannot set the mode of {}: run it as root (sudo lanting update)",
-            path.display()
-        ),
-        other => other.with_context(|| format!("setting the mode of {}", path.display()))?,
-    }
-    Ok(file)
-}
-
-/// Why a lock file that is a regular file or not (`regular`), owned by
-/// `uid`, is not one to lock, for an update that runs as root or not.
-fn lock_file_fits(regular: bool, uid: u32, root: bool) -> Result<(), String> {
-    if !regular {
-        return Err("is not a regular file".to_string());
-    }
-    if root && uid != 0 {
-        return Err(format!("is owned by uid {uid}, not root"));
-    }
-    Ok(())
-}
-
-/// Whether open `file` is the one at `path` still.
-fn is_at(file: &std::fs::File, path: &Path) -> anyhow::Result<bool> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let held = file.metadata()?;
-    Ok(match std::fs::symlink_metadata(path) {
-        Ok(there) => there.dev() == held.dev() && there.ino() == held.ino(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    })
-}
-
-/// What an update turned away says of lock file `file` at `path`: the pid of
-/// the update in it, when that process is there still.
-fn held_by(file: &mut std::fs::File, path: &Path) -> String {
-    let mut text = String::new();
-    let _ = file.read_to_string(&mut text);
-    // Named only while it is a lanting: a pid left in the file may be
-    // another process's by now.
-    let lanting = |pid: u32| {
-        std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| runs_lanting(&comm))
-    };
-    match text.trim().parse::<u32>() {
-        Ok(pid) if pid > 0 && lanting(pid) => {
-            format!("another lanting update runs (pid {pid})")
-        }
-        _ => format!(
-            "another process holds {}: an update runs, or something looks whether one does; \
-             try again",
-            path.display()
-        ),
-    }
-}
-
-/// Whether a process whose `/proc/<pid>/comm` is `comm` is a `lanting`.
-fn runs_lanting(comm: &str) -> bool {
-    comm.trim_end_matches('\n') == "lanting"
 }
 
 /// What [`swap`] did: the binaries it replaced (the old kept as
@@ -1107,6 +895,12 @@ async fn run_asked(
     if !check {
         progress::step(StepId::Adapters);
     }
+    let packs = crate::pack::installed(&crate::pack::Machine::system(), &http, &releases)
+        .await
+        .unwrap_or_else(|e| {
+            progress::warn(format!("The installed packs were not read: {e:#}"));
+            Vec::new()
+        });
     let mut rows = vec![gateway.row];
     rows.extend(
         update_components(
@@ -1118,6 +912,7 @@ async fn run_asked(
             check,
             &System,
             WATCH,
+            &packs,
         )
         .await,
     );
@@ -1307,10 +1102,16 @@ async fn gateway(
         std::env::consts::ARCH
     ));
     let url = format!("{}/{tag}/{archive_name}", releases.lanting_downloads());
-    let archive = fetch(http, &url).await?;
-    let sums = fetch(http, &format!("{url}.sha256")).await?;
+    let archive = fetch(http, &url, MAX_ARCHIVE_BYTES, "an archive of Lanting").await?;
+    let sums = fetch(
+        http,
+        &format!("{url}.sha256"),
+        MAX_SUMS_BYTES,
+        "a checksum file",
+    )
+    .await?;
     progress::step(StepId::Verify);
-    verify(&archive, &String::from_utf8_lossy(&sums))?;
+    check_sha256(&archive, &String::from_utf8_lossy(&sums))?;
     let names = unpack(&archive, stage.path(), &BINARIES)?;
 
     match backups {
@@ -1673,65 +1474,6 @@ fn preflight(
             anyhow!("{why}. Free some space on the server")
         }
     })
-}
-
-/// Where GitHub's API and its release downloads are.
-#[derive(Debug, Clone)]
-struct Github {
-    api: String,
-    downloads: String,
-}
-
-impl Default for Github {
-    fn default() -> Self {
-        Self {
-            api: "https://api.github.com".to_string(),
-            downloads: "https://github.com".to_string(),
-        }
-    }
-}
-
-impl Github {
-    /// The address of Lanting's latest release.
-    fn lanting_latest(&self) -> String {
-        format!("{}/repos/amplimit/lanting/releases/latest", self.api)
-    }
-
-    /// Where Lanting's releases are downloaded from: this, the tag, the
-    /// file's name.
-    fn lanting_downloads(&self) -> String {
-        format!("{}/amplimit/lanting/releases/download", self.downloads)
-    }
-}
-
-/// Where releases are looked for: GitHub, or in a build with the `e2e`
-/// feature (the end-to-end tests') the server at `LANTING_TEST_RELEASES`,
-/// which answers as GitHub would at both its API's paths and its
-/// downloads'.
-fn releases() -> Github {
-    match test_releases() {
-        Some(base) => {
-            let base = base.trim_end_matches('/').to_string();
-            Github {
-                api: base.clone(),
-                downloads: base,
-            }
-        }
-        None => Github::default(),
-    }
-}
-
-#[cfg(feature = "e2e")]
-fn test_releases() -> Option<String> {
-    std::env::var("LANTING_TEST_RELEASES")
-        .ok()
-        .filter(|base| !base.is_empty())
-}
-
-/// Without the `e2e` feature, releases are looked for on GitHub only.
-#[cfg(not(feature = "e2e"))]
-fn test_releases() -> Option<String> {
-    None
 }
 
 /// What [`COMPONENTS`] holds: the channel adapters and packs on this
@@ -2653,7 +2395,7 @@ async fn install(
     watch: Watch,
 ) -> Result<(Status, String, Vec<String>), String> {
     let error = |e: anyhow::Error| format!("{e:#}");
-    verify(archive, sums).map_err(error)?;
+    check_sha256(archive, sums).map_err(error)?;
     let binary = adapter
         .binary
         .canonicalize()
@@ -2778,21 +2520,6 @@ fn repo_name(repo: &str) -> Option<&str> {
     (fine(owner) && fine(name)).then_some(name)
 }
 
-/// Whether GitHub has the repository whose API address is `api`.
-async fn exists(http: &reqwest::Client, api: &str) -> anyhow::Result<bool> {
-    let response = http
-        .get(api)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .context("asking GitHub for the repository")?;
-    match response.status() {
-        reqwest::StatusCode::NOT_FOUND => Ok(false),
-        status if status.is_success() => Ok(true),
-        status => bail!("GitHub answered {status} for the repository"),
-    }
-}
-
 /// The step of one channel adapter: look at its latest release and, unless
 /// `check`, install it, restarting those of `units` that run; what the
 /// table says of units left as they are goes to `apart`.
@@ -2870,8 +2597,14 @@ async fn adapter_step(
     );
     progress::say(format!("Downloading {name} {tag}…"));
     let fetched = async {
-        let archive = fetch(http, &url).await?;
-        let sums = fetch(http, &format!("{url}.sha256")).await?;
+        let archive = fetch(http, &url, MAX_ARCHIVE_BYTES, "an archive of Lanting").await?;
+        let sums = fetch(
+            http,
+            &format!("{url}.sha256"),
+            MAX_SUMS_BYTES,
+            "a checksum file",
+        )
+        .await?;
         anyhow::Ok((archive, sums))
     }
     .await;
@@ -2975,8 +2708,9 @@ fn gather(
 }
 
 /// The adapters' and packs' step of [`run`], after the gateway's (which
-/// runs `gateway` now): a row for each. The list is written back when it
-/// changed, unless `check`.
+/// runs `gateway` now): a row for each, `packs` (those `lanting pack`
+/// installed) in place of the packs of the list they are. The list is
+/// written back when it changed, unless `check`.
 async fn update_components(
     http: &reqwest::Client,
     github: &Github,
@@ -2986,6 +2720,7 @@ async fn update_components(
     check: bool,
     host: &impl Host,
     watch: Watch,
+    packs: &[crate::pack::Looked],
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     if let Some(why) = &gathered.unread {
@@ -3033,6 +2768,14 @@ async fn update_components(
         ));
     }
     for pack in &gathered.list.packs {
+        let recorded = packs.iter().any(|installed| {
+            (!pack.repo.is_empty() && installed.repository.as_deref() == Some(pack.repo.as_str()))
+                || pack.name == installed.name
+                || pack.name.strip_prefix("lanting-pack-") == Some(installed.name.as_str())
+        });
+        if recorded {
+            continue;
+        }
         let (status, result) = if pack.skip {
             (
                 Status::Skipped,
@@ -3052,6 +2795,7 @@ async fn update_components(
             &result,
         ));
     }
+    rows.extend(packs.iter().map(|pack| pack_row(pack, check)));
     if !check
         && gathered.list != gathered.read
         && let Err(e) = gathered.list.write(&gathered.path)
@@ -3059,6 +2803,53 @@ async fn update_components(
         progress::warn(format!("{e:#}"));
     }
     rows
+}
+
+/// The row of `pack`, which `lanting pack` installed and updates; with
+/// `check`, whether a newer release is out.
+fn pack_row(pack: &crate::pack::Looked, check: bool) -> Row {
+    use crate::pack::Latest;
+    let name = pack
+        .repository
+        .as_deref()
+        .and_then(repo_name)
+        .unwrap_or(&pack.name);
+    let from = pack.version.as_deref().unwrap_or("-");
+    let run = format!("sudo lanting pack update {}", pack.name);
+    match &pack.latest {
+        Latest::Newer(tag) if check => Row::new(
+            name,
+            from,
+            tag,
+            Status::Newer,
+            &format!("newer release out: {run}"),
+        ),
+        Latest::Newer(tag) => Row::new(
+            name,
+            from,
+            tag,
+            Status::NotUpdated,
+            &format!("not updated by lanting update: {run}"),
+        ),
+        Latest::Current(tag) => Row::new(name, from, tag, Status::Current, "current"),
+        Latest::FromFile => Row::new(
+            name,
+            from,
+            "-",
+            Status::NotUpdated,
+            "installed from a file: lanting pack install a newer one",
+        ),
+        Latest::NoRelease => Row::new(
+            name,
+            from,
+            "-",
+            Status::Skipped,
+            "skipped: it has no release",
+        ),
+        Latest::Unknown(why) => {
+            Row::new(name, from, "-", Status::Skipped, &format!("skipped: {why}"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3145,9 +2936,6 @@ mod tests {
         // This test's process is not a `lanting`, so its pid is not named.
         assert!(!err.to_string().contains("(pid"), "{err}");
         assert!(err.to_string().contains("try again"), "{err}");
-        assert!(runs_lanting("lanting\n"));
-        assert!(!runs_lanting("lanting-gateway\n"));
-        assert!(!runs_lanting("lanting-cli-1a2b\n"));
         drop(first);
         let again = Updating::take(dir.path()).expect("let go when dropped");
         drop(again);
@@ -3189,54 +2977,6 @@ mod tests {
         std::fs::write(dir.path().join(".lanting-update.lock"), "").unwrap();
         drop(Updating::take(dir.path()).expect("the old file stops nothing"));
         assert!(dir.path().join(".lanting-update.lock").exists(), "left");
-    }
-
-    #[test]
-    fn a_lock_file_is_a_regular_file_of_root_s() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
-        std::fs::write(&target, "").unwrap();
-        std::os::unix::fs::symlink(&target, dir.path().join(LOCK_FILE)).unwrap();
-        let err = Updating::take(dir.path()).expect_err("a link");
-        assert!(err.to_string().contains("is a link"), "{err}");
-        std::fs::remove_file(dir.path().join(LOCK_FILE)).unwrap();
-        std::fs::create_dir(dir.path().join(LOCK_FILE)).unwrap();
-        assert!(Updating::take(dir.path()).is_err(), "a directory");
-
-        assert!(lock_file_fits(true, 0, true).is_ok());
-        assert!(lock_file_fits(true, 1000, false).is_ok());
-        let err = lock_file_fits(true, 1000, true).unwrap_err();
-        assert!(err.contains("uid 1000"), "{err}");
-        assert!(lock_file_fits(false, 0, true).is_err());
-    }
-
-    #[test]
-    fn a_lock_file_put_in_place_of_the_one_locked_is_not_taken_for_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LOCK_FILE);
-        let file = open_lock(&path).unwrap();
-        assert!(is_at(&file, &path).unwrap());
-        std::fs::remove_file(&path).unwrap();
-        assert!(!is_at(&file, &path).unwrap(), "removed");
-        std::fs::write(&path, "").unwrap();
-        assert!(!is_at(&file, &path).unwrap(), "another in its place");
-    }
-
-    #[test]
-    fn an_archive_is_taken_only_with_the_release_s_checksum() {
-        let bytes = b"lanting";
-        let sum: String = Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        verify(
-            bytes,
-            &format!("{sum}  lanting-x86_64-unknown-linux-musl.tar.gz\n"),
-        )
-        .unwrap();
-        verify(bytes, &sum.to_uppercase()).unwrap();
-        assert!(verify(b"other", &sum).is_err());
-        assert!(verify(bytes, "").is_err());
     }
 
     #[test]
@@ -4018,16 +3758,6 @@ mod tests {
     }
 
     #[test]
-    fn releases_are_looked_for_on_github_unless_a_test_says() {
-        let github = Github::default();
-        assert_eq!(github.lanting_latest(), release::LATEST_RELEASE_API);
-        assert_eq!(github.lanting_downloads(), release::RELEASE_DOWNLOADS);
-        if std::env::var_os("LANTING_TEST_RELEASES").is_none() {
-            assert_eq!(releases().api, github.api);
-        }
-    }
-
-    #[test]
     fn the_check_is_written_as_json() {
         let rows = [
             Row::new(
@@ -4129,6 +3859,124 @@ mod tests {
         for (status, word) in words {
             assert_eq!(serde_json::to_value(status).unwrap(), word);
         }
+    }
+
+    #[tokio::test]
+    async fn packs_lanting_pack_installed_are_shown_in_place_of_the_list_s() {
+        use crate::pack::{Latest, Looked};
+        let listed = |name: &str, dir: &str| Pack {
+            name: format!("lanting-pack-{name}"),
+            repo: format!("amplimit/lanting-pack-{name}"),
+            path: PathBuf::from(format!("/opt/lanting/{dir}")),
+            version: None,
+            skip: false,
+        };
+        let list = Components {
+            adapters: Vec::new(),
+            packs: vec![
+                listed("browser", "playwright-cli"),
+                listed("video", "ffmpeg"),
+            ],
+        };
+        let gathered = Gathered {
+            path: PathBuf::from("/nonexistent/components.toml"),
+            read: list.clone(),
+            list,
+            unmanaged: Vec::new(),
+            unread: None,
+        };
+        let packs = vec![
+            Looked {
+                name: "browser".into(),
+                repository: Some("amplimit/lanting-pack-browser".into()),
+                version: Some("0.1.0".into()),
+                latest: Latest::Newer("v0.2.0".into()),
+            },
+            Looked {
+                name: "local".into(),
+                repository: None,
+                version: Some("1.0.0".into()),
+                latest: Latest::FromFile,
+            },
+            Looked {
+                name: "broken".into(),
+                repository: None,
+                version: None,
+                latest: Latest::Unknown("its record cannot be read: x".into()),
+            },
+        ];
+        let fake = Fake::new(Path::new("/nonexistent/lanting-channel-x"));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let rows = update_components(
+            &http,
+            &Github::default(),
+            gathered,
+            "0.4.3",
+            false,
+            true,
+            &fake,
+            QUICK,
+            &packs,
+        )
+        .await;
+        let got: Vec<(&str, &str, &str, Status, &str)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.name.as_str(),
+                    r.from.as_str(),
+                    r.to.as_str(),
+                    r.status,
+                    r.result.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "lanting-pack-video",
+                    "-",
+                    "-",
+                    Status::NotUpdated,
+                    "not updated by lanting update: run its setup.sh"
+                ),
+                (
+                    "lanting-pack-browser",
+                    "0.1.0",
+                    "v0.2.0",
+                    Status::Newer,
+                    "newer release out: sudo lanting pack update browser"
+                ),
+                (
+                    "local",
+                    "1.0.0",
+                    "-",
+                    Status::NotUpdated,
+                    "installed from a file: lanting pack install a newer one"
+                ),
+                (
+                    "broken",
+                    "-",
+                    "-",
+                    Status::Skipped,
+                    "skipped: its record cannot be read: x"
+                ),
+            ]
+        );
+        let row = pack_row(&packs[0], false);
+        assert_eq!(
+            (row.status, row.result.as_str()),
+            (
+                Status::NotUpdated,
+                "not updated by lanting update: sudo lanting pack update browser"
+            )
+        );
+        let current = Looked {
+            latest: Latest::Current("v0.1.0".into()),
+            ..packs[0].clone()
+        };
+        assert_eq!(pack_row(&current, true).status, Status::Current);
     }
 
     #[test]
@@ -4342,10 +4190,7 @@ mod tests {
             }
             tar.into_inner().unwrap().finish().unwrap();
         }
-        let sum: String = Sha256::digest(&out)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let sum = crate::download::sha256_hex(&out);
         (out, sum)
     }
 
@@ -4801,39 +4646,6 @@ mod tests {
         assert!(fake.restarted.borrow().is_empty());
     }
 
-    /// An HTTP server answering each path in `routes` with its status and
-    /// body, and 404 to any other; its address.
-    async fn serve(routes: Vec<(String, u16, Vec<u8>)>) -> String {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut request = Vec::new();
-                let mut chunk = [0u8; 1024];
-                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match socket.read(&mut chunk).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => request.extend_from_slice(&chunk[..n]),
-                    }
-                }
-                let request = String::from_utf8_lossy(&request);
-                let path = request.split_whitespace().nth(1).unwrap_or_default();
-                let (status, body) = routes
-                    .iter()
-                    .find(|(p, ..)| p == path)
-                    .map_or((404, &[][..]), |(_, status, body)| (*status, &body[..]));
-                let head = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(head.as_bytes()).await;
-                let _ = socket.write_all(body).await;
-            }
-        });
-        format!("http://{address}")
-    }
-
     #[tokio::test]
     async fn the_adapters_in_the_list_are_updated_and_the_list_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -4851,7 +4663,7 @@ mod tests {
         let download = format!(
             "/amplimit/lanting-channel-test/releases/download/v0.2.11/lanting-channel-test-{arch}.tar.gz"
         );
-        let base = serve(vec![
+        let base = crate::download::serve(vec![
             (
                 "/repos/amplimit/lanting-channel-test/releases/latest".into(),
                 200,
@@ -4946,7 +4758,15 @@ mod tests {
 
         let gathered = gather(&path, &[units.path()], nothing, &fake, false).unwrap();
         let rows = update_components(
-            &http, &github, gathered, "0.2.12", true, false, &fake, QUICK,
+            &http,
+            &github,
+            gathered,
+            "0.2.12",
+            true,
+            false,
+            &fake,
+            QUICK,
+            &[],
         )
         .await;
         let got: Vec<(&str, &str, &str, &str, bool)> = rows
@@ -5064,7 +4884,15 @@ mod tests {
         let before = std::fs::read_to_string(&path).unwrap();
         let gathered = gather(&path, &[units.path()], nothing, &fake, true).unwrap();
         let rows = update_components(
-            &http, &github, gathered, "0.2.12", false, true, &fake, QUICK,
+            &http,
+            &github,
+            gathered,
+            "0.2.12",
+            false,
+            true,
+            &fake,
+            QUICK,
+            &[],
         )
         .await;
         assert_eq!(rows[0].result, "current");
@@ -5076,7 +4904,15 @@ mod tests {
         assert!(gather(&unreadable, &[], nothing, &fake, false).is_err());
         let gathered = gather(&unreadable, &[], nothing, &fake, true).unwrap();
         let rows = update_components(
-            &http, &github, gathered, "0.2.12", false, true, &fake, QUICK,
+            &http,
+            &github,
+            gathered,
+            "0.2.12",
+            false,
+            true,
+            &fake,
+            QUICK,
+            &[],
         )
         .await;
         assert!(rows[0].result.starts_with("not read: reading"), "{rows:?}");

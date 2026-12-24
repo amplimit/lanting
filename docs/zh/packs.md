@@ -3,7 +3,7 @@
 
 [English](../en/packs.md) | **简体中文**
 
-某些 Agent 工作负载需要兰亭未内置于核心的能力（浏览器、代码解释器、厂商 CLI）。兰亭提供通用原语——bind mount、tmpfs mount、seccomp 放行——由外部能力包将它们组合起来。能力包位于独立的仓库中，安装在 `/opt/lanting/<pack>/` 下。`lanting update` 会列出它们但不会更新它们：请运行能力包较新版本的 `setup.sh`（见[升级](install.md#upgrading)）。
+某些 Agent 工作负载需要兰亭未内置于核心的能力（浏览器、代码解释器、厂商 CLI）。兰亭提供通用原语——bind mount、tmpfs mount、seccomp 放行——由外部能力包将它们组合起来。能力包位于独立的仓库中。`sudo lanting pack install <name>` 安装一个能力包（见[安装能力包](#installing-a-pack)）；`lanting update` 会列出能力包但不会更新它们（见[升级](install.md#upgrading)）。
 
 Shell 命令会得到 `LANTING_CHAT`，即它们所服务的聊天的 id，在该聊天的每一轮中都相同（没有聊天的轮次中不设置，例如心跳和定时任务）：在命令之间保持状态的能力包工具（例如浏览器的会话）可以为每个聊天各保留一份，而不是让一个 Agent 的所有聊天共用一份。
 
@@ -16,7 +16,7 @@ Shell 命令会得到 `LANTING_CHAT`，即它们所服务的聊天的 id，在�
 ## 能力包清单
 <a id="pack-manifest"></a>
 
-尚未使用：`lanting pack` 从包含它的版本起读取它（[#520](https://github.com/amplimit/lanting/issues/520)）。在此之前，请按能力包的 README 安装。
+`lanting pack` 从能力包的归档中读取它（[#520](https://github.com/amplimit/lanting/issues/520)）。发布版中还没有它的能力包，请按其 README 安装。
 
 每个能力包在顶层带有 `pack.toml`：它需要什么，由兰亭在不认识该能力包的情况下应用。兰亭不认识的键会被拒绝，`seccomp` 也会被拒绝：能力包永远不会放宽系统调用黑名单。
 
@@ -69,3 +69,31 @@ description = { en = "Browsers one agent may run at once; 0: no limit." }
 ```
 
 `lanting pack install` 把它安装的每个能力包解压后保存在 `/var/lib/lanting/packs/<name>/`（技能从这里复制，`lanting pack remove` 从这里运行卸载脚本），并在 `/etc/lanting/packs/<name>.toml` 中保留一条记录：清单、能力包的来源、它的 SHA-256、签名是否经过验证、安装的时间和安装者，以及它的哪些挂载目录是它创建的：移除时只会删除这些目录，而且只在没有其他已安装的能力包也声明它们时才删除。
+
+## 安装能力包
+<a id="installing-a-pack"></a>
+
+`lanting pack` 在网关所在的主机上以 root 身份安装、更新、列出和移除能力包。它是一条命令而不是仪表盘上的页面，这是有意为之：能力包的安装脚本以 root 身份运行，可能会安装系统软件包，所以安装它的人应当能先看清它是什么、是否适合公司（IT，或懂系统的 AI）。
+
+```bash
+sudo lanting pack install browser            # amplimit 的浏览器能力包，最新发布版
+sudo lanting pack install video@0.2.0        # 最新版之外的某个发布版
+sudo lanting pack install ./my-pack.tar.gz   # 来自别处的能力包归档
+sudo lanting pack list
+sudo lanting pack update                     # 每个从发布版安装的能力包，更新到更新的发布版
+sudo lanting pack remove video
+```
+
+- **按名称**：`browser`、`video` 或 `semantic`（或 `lanting-pack-<name>`），用 `@VERSION` 指定最新版之外的发布版。从 `amplimit/lanting-pack-<name>` 下载该发布版的 `lanting-pack-<name>-<version>.tar.gz`，连同它必须吻合的 `.sha256` 和它的 `.minisig`。其他能力包从文件安装。
+- **从文件安装**：文件旁边若有 `.sha256` 和 `.minisig`，同样会被核对。
+- **签名**：官方发布版用 minisign 签名，验证它们的公钥随 `lanting` 一起发布。签名不能用其中某个公钥验证、或没有签名的能力包，只有加上 `--unsigned-ok` 才会安装，并记录为未签名。由这些公钥之一签名、却验证不了归档的签名，即使加上该参数也会被拒绝：这个归档不是被签名的那个。发布密钥尚未生成，所以在某个兰亭版本带上它之前，每个能力包都需要 `--unsigned-ok`，提示信息也会这样说明。
+- **检查**：归档中只能有目录和普通文件，路径都在归档之内，`pack.toml` 位于顶层或唯一的顶层目录中。清单按[上文](#pack-manifest)读取；它必须适用于当前或更旧的兰亭（`lanting`），发布版的清单必须与该发布版的名称和版本一致。它列出的安装脚本、卸载脚本和技能必须都在归档中。
+- **同意**：随后它会说明能力包要求什么：来源、SHA-256 和签名、以 root 身份运行的安装脚本、每个 Agent 沙箱都会得到的挂载和 tmpfs，以及启用了它的 Agent 的限额、技能、设置和 MCP 服务器，并指出哪些服务器想要读取所有者的聊天。回答 yes 后才会安装；`--yes` 表示不经询问直接同意，在无人可问的地方必须给出。
+- **安装**：它的文件通过一次重命名放入 `/var/lib/lanting/packs/<name>/`（属于 root，权限 0755，归档中不可执行的文件为 0644），安装脚本以 root 身份从那里运行、没有输入，记录写入 `/etc/lanting/packs/<name>.toml`（权限 0644），`installed_by` 为运行 `sudo` 的用户（`SUDO_USER`）。清单中安装前不存在的挂载目录归该能力包所有：移除它时只会删除这些目录。安装脚本失败时，能力包保持原样：它在能力包挂载中创建的目录被删除，不写入记录；若是更新，原版本的文件被放回。它做的其他改动（例如系统软件包）不会撤销。
+- **更新**：`lanting pack update [name]` 为每个从发布版安装的能力包安装更新的发布版，过程与安装相同。从文件安装的能力包，用 `lanting pack install` 安装更新的文件来更新；相同或更旧的版本会被拒绝。能力包的文件一步与旧文件交换，其设置所在的文件保持原样，无论其安装脚本写入什么。
+- **列出**：`lanting pack list` 显示每个能力包的版本、来源、签名以及是否有更新的发布版。`lanting update` 的表格中也显示这些。
+- **移除**：`lanting pack remove <name>` 以 root 身份运行卸载脚本，然后删除记录、该能力包安装的挂载目录（链接只删除链接本身，绝不删除它指向的内容）和它的文件。当另一个已安装的能力包也有其中某个挂载时会被拒绝：请先移除那个能力包。安装脚本添加的系统软件包会保留：如果没有其他程序需要，请自行移除。
+
+同一时间只有一个 `lanting pack` 修改能力包：它持有 `/var/lib/lanting/packs/.lanting-pack.flock` 上的锁，另一个最多等待两秒，然后被拒绝。
+
+网关尚未读取这些记录（[#520](https://github.com/amplimit/lanting/issues/520)）：在此之前，能力包的挂载、tmpfs 和限额按其 README 在 `config.toml` 中设置。

@@ -72,6 +72,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
 
+  pack-e2e:
+    # `lanting pack` as root, end to end (issue #520): the demo pack of
+    # crates/lanting-cli/tests/fixtures/packs installed from a file,
+    # refused where it should be, updated keeping its settings, removed.
+    name: lanting pack end to end
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pack-e2e
+      - run: cargo build -p lanting-cli --bin lanting
+        env:
+          # No debug info: a smaller binary and a faster link.
+          CARGO_PROFILE_DEV_DEBUG: '0'
+      # The script runs only where CI=true (or LANTING_E2E_THROWAWAY=1):
+      # sudo is told to keep CI.
+      - run: sudo --preserve-env=CI ./scripts/pack-e2e.sh target/debug/lanting
+
   dashboard:
     name: dashboard
     timeout-minutes: 15

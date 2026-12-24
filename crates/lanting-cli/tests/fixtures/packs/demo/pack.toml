@@ -1,0 +1,27 @@
+# A pack for the tests of `lanting pack` (issue #520): lanting-cli's, and
+# the end-to-end job's. It installs /opt/lanting/demo with a settings file.
+name = "demo"
+version = "0.1.0"
+lanting = "0.4.0"
+installer = "setup.sh"
+uninstaller = "uninstall.sh"
+skills = ["SKILL.md"]
+
+[description]
+en = "A pack for the tests of lanting pack."
+zh = "用于测试 lanting pack 的能力包。"
+
+[limits]
+memory_mb = 256
+
+[[mounts]]
+path = "/opt/lanting/demo"
+
+[[settings]]
+name = "level"
+file = "/opt/lanting/demo/settings.conf"
+type = "int"
+default = 1
+min = 0
+max = 9
+description = { en = "How much the demo does.", zh = "演示做多少。" }

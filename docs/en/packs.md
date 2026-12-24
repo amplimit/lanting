@@ -2,7 +2,7 @@
 
 **English** | [简体中文](../zh/packs.md)
 
-Some agent workloads need capabilities Lanting doesn't build into core (browser, code interpreter, vendor CLI). Lanting provides generic primitives — bind mounts, tmpfs mounts, seccomp allowances — and external capability packs wire them together. Packs live in separate repositories and install under `/opt/lanting/<pack>/`. `lanting update` lists them but does not update them: run a pack's newer `setup.sh` (see [Upgrading](install.md#upgrading)).
+Some agent workloads need capabilities Lanting doesn't build into core (browser, code interpreter, vendor CLI). Lanting provides generic primitives — bind mounts, tmpfs mounts, seccomp allowances — and external capability packs wire them together. Packs live in separate repositories. `sudo lanting pack install <name>` installs one (see [Installing a pack](#installing-a-pack)); `lanting update` lists packs but does not update them (see [Upgrading](install.md#upgrading)).
 
 Shell commands get `LANTING_CHAT`, the id of the chat they run for, the same in every turn of that chat (unset in turns that have no chat, such as heartbeats and scheduled tasks): a pack's tool that keeps state between commands, such as the browser's session, can keep one per chat instead of the chats of an agent sharing one.
 
@@ -14,7 +14,7 @@ Shell commands get `LANTING_CHAT`, the id of the chat they run for, the same in 
 
 ## Pack manifest
 
-Not used yet: `lanting pack` reads it from the release that ships it ([#520](https://github.com/amplimit/lanting/issues/520)). Until then, install a pack as its README says.
+`lanting pack` reads it from the pack's archive ([#520](https://github.com/amplimit/lanting/issues/520)). A pack whose release has none yet is installed as its README says.
 
 Each pack carries `pack.toml` at its top: what it needs, which Lanting applies without knowing the pack. A key Lanting does not know is refused, and so is `seccomp`: a pack never relaxes the syscall blocklist.
 
@@ -67,3 +67,30 @@ description = { en = "Browsers one agent may run at once; 0: no limit." }
 ```
 
 `lanting pack install` keeps each pack it installs, unpacked, in `/var/lib/lanting/packs/<name>/` (skills are copied from there, and `lanting pack remove` runs the uninstaller from there), and a record of it in `/etc/lanting/packs/<name>.toml`: the manifest, where the pack came from, its SHA-256, whether its signature was verified, when and by whom it was installed, and which of its mounts it created, the only ones removing it may delete, and then only if no other installed pack has them too.
+
+## Installing a pack
+
+`lanting pack` installs, updates, lists and removes packs, as root, on the gateway's host. It is a command, not a page of the dashboard, on purpose: a pack's installer runs as root and may install system packages, so whoever installs one can see first what it is and whether it suits the company (IT, or an AI that knows the system).
+
+```bash
+sudo lanting pack install browser            # amplimit's browser pack, its latest release
+sudo lanting pack install video@0.2.0        # a release other than the latest
+sudo lanting pack install ./my-pack.tar.gz   # a pack's archive from elsewhere
+sudo lanting pack list
+sudo lanting pack update                     # each pack installed from a release, to a newer release
+sudo lanting pack remove video
+```
+
+- **By name**: `browser`, `video` or `semantic` (or `lanting-pack-<name>`), with `@VERSION` for a release other than the latest. The release's `lanting-pack-<name>-<version>.tar.gz` is downloaded from `amplimit/lanting-pack-<name>`, with its `.sha256`, which it must match, and its `.minisig`. Any other pack is installed from its file.
+- **From a file**: the `.sha256` and `.minisig` beside it, when they are there, are checked the same way.
+- **Signatures**: official releases are signed with minisign, and the public keys that verify them ship in `lanting`. A pack whose signature does not verify with one of them, or that has none, is installed only with `--unsigned-ok`, and recorded as unsigned. A signature made with one of those keys that does not verify the archive is refused even then: the archive is not the one that was signed. No release key has been made yet, so until a release of Lanting ships one every pack needs `--unsigned-ok`, and the message says so.
+- **Checked**: the archive holds only directories and regular files, at paths within it, with `pack.toml` at its top or in its one top directory. The manifest is read as [above](#pack-manifest); it must be for this Lanting or an older one (`lanting`), and a release's must have the release's name and version. The installer, uninstaller and skills it names must be in the archive.
+- **Agreed to**: then it says what the pack asks for: where it comes from, its SHA-256 and signature, the installer that runs as root, the mounts and tmpfs every agent's sandbox gets, and the limits, skills, settings and MCP servers of an agent it is enabled for, with the servers that would like the owner's chats. It is installed once you answer yes; `--yes` agrees without being asked, and is needed where nobody can be asked.
+- **Installed**: its files are put in `/var/lib/lanting/packs/<name>/` in one rename (root's, mode 0755 or, for a file not executable in the archive, 0644), its installer runs from there as root with no input, and its record is written to `/etc/lanting/packs/<name>.toml` (mode 0644), `installed_by` the user who ran `sudo` (`SUDO_USER`). The mounts of the manifest that were not there before are the pack's own: the only ones removing it deletes. An installer that fails leaves the pack as it was: the directories it made in the pack's mounts removed, no record written and, for an update, the files of the version before back. What else it changed, such as system packages, stays.
+- **Updated**: `lanting pack update [name]` installs the newer release of each pack installed from a release, as installing does. A pack installed from a file is updated by `lanting pack install` of a newer file; the same or an older version is refused. The pack's files are exchanged with the old ones in one step, and the files its settings are in are kept as they were, whatever its installer writes.
+- **Listed**: `lanting pack list` shows each pack's version, where it came from, its signature and whether a newer release is out. `lanting update` shows the same in its table.
+- **Removed**: `lanting pack remove <name>` runs the uninstaller as root, then deletes the record, the mounts the pack installed (a link as a link, never what it points at) and its files. It is refused while another installed pack has one of those mounts too: remove that one first. The system packages its installer added stay: remove them yourself if nothing else needs them.
+
+One `lanting pack` changes packs at a time: it holds a lock on `/var/lib/lanting/packs/.lanting-pack.flock`, and another waits up to two seconds for it, then is turned away.
+
+The gateway does not read the records yet ([#520](https://github.com/amplimit/lanting/issues/520)): until it does, a pack's mounts, tmpfs and limits are set in `config.toml` as its README says.
