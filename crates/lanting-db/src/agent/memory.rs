@@ -881,6 +881,41 @@ pub async fn key_known(pool: &SqlitePool, key: &str) -> Result<bool> {
     Ok(found.is_some())
 }
 
+/// The keys of the active entries.
+pub async fn active_keys(pool: &SqlitePool) -> Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT key FROM memory WHERE archived_at IS NULL ORDER BY key")
+            .fetch_all(pool)
+            .await?,
+    )
+}
+
+/// Give the entry of `from` and its history (issue #412) the key `to`,
+/// unless `to` holds an entry or ever did. Whether it did.
+pub async fn rename_key(pool: &SqlitePool, from: &str, to: &str) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let taken: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM memory WHERE key = ?1 OR {} LIMIT 1",
+        history_of("?1")
+    )))
+    .bind(to)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if taken.is_some() {
+        return Ok(false);
+    }
+    let renamed = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE memory SET key = ?2 || substr(key, length(?1) + 1) WHERE key = ?1 OR {}",
+        history_of("?1")
+    )))
+    .bind(from)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(renamed.rows_affected() > 0)
+}
+
 /// Audit helper: list every archived row that ever held this key (the
 /// dashboard's "what did you used to think" view): those under the key
 /// itself and its history.

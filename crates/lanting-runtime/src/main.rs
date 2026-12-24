@@ -869,6 +869,7 @@ async fn run(
     //     subagent cleanup).
     let aging_pool = pool.clone();
     let _aging_task = tokio::spawn(async move {
+        memory_aging::mend_keys(&aging_pool).await;
         memory_aging::run(aging_pool).await;
     });
 

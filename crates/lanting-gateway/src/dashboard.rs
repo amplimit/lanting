@@ -211,20 +211,24 @@ fn by_prefix(mut response: Response, prefixed: bool) -> Response {
     let headers = response.headers_mut();
     headers.append(header::VARY, HeaderValue::from_static("x-forwarded-prefix"));
     if prefixed {
-        let cache = headers
-            .get(header::CACHE_CONTROL)
-            .map_or(HeaderValue::from_static("private"), private);
+        let cache = private(headers.get_all(header::CACHE_CONTROL));
         headers.insert(header::CACHE_CONTROL, cache);
     }
     response
 }
 
-/// `Cache-Control` as `value` has it, for this browser alone: `public`
-/// becomes `private`, and `no-store` stays as it is.
-fn private(value: &HeaderValue) -> HeaderValue {
-    let Ok(text) = value.to_str() else {
+/// `Cache-Control` as `values` have it, all of them taken as one list, for
+/// this browser alone: `public` becomes `private`, and with `no-store` it
+/// stays as it is. Without any, `private`.
+fn private(values: header::GetAll<'_, HeaderValue>) -> HeaderValue {
+    let Ok(texts) = values
+        .iter()
+        .map(HeaderValue::to_str)
+        .collect::<Result<Vec<_>, _>>()
+    else {
         return HeaderValue::from_static("no-store");
     };
+    let text = texts.join(",");
     let directives = text.split(',').map(str::trim).filter(|d| !d.is_empty());
     let name = |d: &str| {
         d.split('=')
@@ -234,7 +238,7 @@ fn private(value: &HeaderValue) -> HeaderValue {
             .to_ascii_lowercase()
     };
     if directives.clone().any(|d| name(d) == "no-store") {
-        return value.clone();
+        return HeaderValue::from_str(&text).unwrap_or(HeaderValue::from_static("no-store"));
     }
     let kept = directives.filter(|d| !matches!(name(d).as_str(), "public" | "private"));
     let cache = std::iter::once("private")
@@ -342,16 +346,9 @@ async fn serve<E: Embed>(method: Method, uri: Uri, headers: HeaderMap) -> Respon
 
 /// Where [`MARK`] stands in `data`, each after the one before.
 fn marks(data: &[u8]) -> Vec<usize> {
-    let mut found = Vec::new();
-    let mut from = 0;
-    while let Some(at) = data
-        .get(from..)
-        .and_then(|rest| rest.windows(MARK.len()).position(|window| window == MARK))
-    {
-        found.push(from + at);
-        from += at + MARK.len();
-    }
-    found
+    // The mark has no part that could stand over its own start, so the
+    // places found do not overlap.
+    memchr::memmem::find_iter(data, MARK).collect()
 }
 
 /// `data` with the mark at each of `at` replaced by `prefix`.
@@ -369,12 +366,16 @@ fn replaced(data: &[u8], at: &[usize], prefix: &str) -> Vec<u8> {
 
 /// The file as served under `prefix`.
 fn content(file: rust_embed::EmbeddedFile, prefix: &str) -> Bytes {
-    let at = MARKS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(file.metadata.sha256_hash())
-        .or_insert_with(|| marks(&file.data).into())
-        .clone();
+    let hash = file.metadata.sha256_hash();
+    let known = || MARKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let found = known().get(&hash).cloned();
+    // Looked for without the lock: a large file does not keep the others
+    // waiting the first time.
+    let at = found.unwrap_or_else(|| {
+        let at: Arc<[usize]> = marks(&file.data).into();
+        known().insert(hash, Arc::clone(&at));
+        at
+    });
     match file.data {
         data if !at.is_empty() => Bytes::from(replaced(&data, &at, prefix)),
         Cow::Borrowed(data) => Bytes::from_static(data),
@@ -679,8 +680,31 @@ mod tests {
             ("no-store", "no-store"),
             ("private, No-Store", "private, No-Store"),
         ] {
-            assert_eq!(private(&HeaderValue::from_static(from)), to, "{from}");
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(from));
+            assert_eq!(
+                private(headers.get_all(header::CACHE_CONTROL)),
+                to,
+                "{from}"
+            );
         }
+        // Each `Cache-Control` the answer has counts, as caches read them as
+        // one list.
+        let mut headers = HeaderMap::new();
+        for value in ["public", "max-age=60", "no-store"] {
+            headers.append(header::CACHE_CONTROL, HeaderValue::from_static(value));
+        }
+        let all = private(headers.get_all(header::CACHE_CONTROL));
+        assert_eq!(all, "public,max-age=60,no-store", "no-store stays");
+        headers.remove(header::CACHE_CONTROL);
+        for value in ["public, max-age=60", "immutable"] {
+            headers.append(header::CACHE_CONTROL, HeaderValue::from_static(value));
+        }
+        let all = private(headers.get_all(header::CACHE_CONTROL));
+        assert_eq!(all, "private, max-age=60, immutable");
+        headers.remove(header::CACHE_CONTROL);
+        let none = private(headers.get_all(header::CACHE_CONTROL));
+        assert_eq!(none, "private");
     }
 
     #[tokio::test]

@@ -89,6 +89,9 @@ jobs:
       - run: npm run lint -- --max-warnings 0
       - run: npm run type-check
       - run: npm run build
+      # The export served under a path, as the gateway serves it, in Chrome:
+      # the sidebar's active link follows the page (issue #505).
+      - run: node scripts/under-a-path.mjs
 
   deny:
     name: cargo-deny

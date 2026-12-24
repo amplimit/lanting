@@ -34,6 +34,13 @@ with the API under `/api` and the web chat under `/ws` (see the
 install.sh do both. Pages that show one agent or team take its id from the
 address (`/agent/settings?id=<agent-id>`), since a static page cannot.
 
+The export has `/__lanting_base_path__` as its `basePath`, which the gateway
+replaces in each file with the path a proxy serves it under, or with nothing.
+`node scripts/under-a-path.mjs`, after the build, serves `out/` that way under
+`/schen` and at the root, opens it in headless Chrome (`google-chrome`, or
+`CHROME=<path>`) and checks that the sidebar's active link follows the page;
+CI runs it.
+
 ## Dev
 
 ```bash

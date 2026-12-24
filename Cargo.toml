@@ -90,6 +90,8 @@ http-body-util = "0.1"
 base64 = "0.22"
 x509-parser = "0.18"
 aho-corasick = "1"
+# Where the dashboard's base path mark stands in each file it serves.
+memchr = "2"
 
 # `web_fetch` page conversion (gateway, in a child process): HTML to
 # Markdown, PDF to text, legacy charsets to UTF-8. All pure Rust.
