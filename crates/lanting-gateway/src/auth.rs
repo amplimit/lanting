@@ -99,12 +99,17 @@ impl IdentityHeader {
 /// `GET /auth/info`: the identity header name, so the dashboard proxy can
 /// forward exactly that header, and the gateway version, so the dashboard
 /// can show a mismatch. Not a secret, served without identity; but a browser
-/// that is to sign in first is told that alone.
+/// that is to sign in first is told that alone, and why signing in will not
+/// last when it sends two session cookies.
 pub async fn info(
     State(app): State<AppState>,
     caller: Option<axum::Extension<crate::login::Caller>>,
+    headers: axum::http::HeaderMap,
 ) -> Json<serde_json::Value> {
     if let Some(axum::Extension(crate::login::Caller::Nobody)) = caller {
+        if crate::login::two_sessions(&headers) {
+            return Json(serde_json::json!({ "login": true, "two_sessions": true }));
+        }
         return Json(serde_json::json!({ "login": true }));
     }
     Json(serde_json::json!({
@@ -687,7 +692,7 @@ pub(crate) mod tests {
     async fn info_reports_the_identity_header() {
         let (mut app, _bs) = state_with(true).await;
         with_header(&mut app, "Remote-User", None);
-        let Json(body) = info(State(app), None).await;
+        let Json(body) = info(State(app), None, axum::http::HeaderMap::new()).await;
         assert_eq!(body["identity_header"], "remote-user");
         assert_eq!(body["trust_header"], true);
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));

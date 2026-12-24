@@ -31,6 +31,9 @@ pub struct MeView {
     pub operator: bool,
     /// Signed in with the dashboard's own login, and can sign out.
     pub signed_in: bool,
+    /// The name the caller signed in with, when they did: a session another
+    /// page of the domain had the browser take shows here.
+    pub name: Option<String>,
     /// The dashboard asks for no login though it is opened under a name that
     /// is not this host's own: whoever opens it can do everything.
     pub open_to_all: bool,
@@ -53,6 +56,13 @@ pub async fn get(
         !signed_in && state.trusted_proxies.is_none() && !crate::dashboard::named_locally(&headers);
     let language = lanting_db::repo::users::language(&state.db, user.id).await?;
     let theme = lanting_db::repo::users::theme(&state.db, user.id).await?;
+    let name = if signed_in {
+        lanting_db::repo::users::find_by_id(&state.db, user.id)
+            .await?
+            .and_then(|u| u.external_id)
+    } else {
+        None
+    };
     let id = user.id.to_string();
     Ok(Json(MeView {
         ws_token: id.clone(),
@@ -62,6 +72,7 @@ pub async fn get(
         theme,
         operator: user.operator,
         signed_in,
+        name,
         open_to_all,
         _phantom: None,
     }))

@@ -14,11 +14,14 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [twoSessions, setTwoSessions] = useState(false);
   useEffect(() => {
     // Nothing to do here when no login is asked for, or when signed in.
     api.authInfo().then(
       (info) => {
         if (!info.login || info.version) location.replace(afterLogin());
+        // Signing in would not last: why is said before it is tried.
+        else setTwoSessions(info.two_sessions === true);
       },
       () => {},
     );
@@ -37,7 +40,8 @@ export default function LoginPage() {
         setError(t("wrong"));
       } else if (e instanceof ApiError && e.status === 429) {
         setError(t("slow"));
-      } else {
+        // Refused for the two cookies, it says what is said already.
+      } else if (!(e instanceof ApiError && e.status === 400 && twoSessions)) {
         setError(e instanceof Error ? e.message : String(e));
       }
     }
@@ -53,7 +57,7 @@ export default function LoginPage() {
           type="password"
           autoComplete="current-password"
         />
-        <LoginError>{error}</LoginError>
+        <LoginError>{error ?? (twoSessions ? t("twoSessions") : null)}</LoginError>
         <button type="submit" className="btn-primary" disabled={busy}>
           {busy ? t("busy") : t("submit")}
         </button>

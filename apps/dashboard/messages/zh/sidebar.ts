@@ -29,6 +29,7 @@ const sidebar = {
   settings: "设置",
   people: "账号",
   account: "你的账号",
+  accountOf: "你的账号，以 {name} 登录",
   signOut: "退出登录",
   status: {
     live: "在线",

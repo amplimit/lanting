@@ -79,6 +79,8 @@ export type MeView = {
   operator?: boolean;
   /** Signed in with the dashboard's own login, and can sign out. */
   signed_in?: boolean;
+  /** The name the user signed in with, when they did. Absent before 0.4.4. */
+  name?: string | null;
   /** No login is asked for though the page is opened under a public name. */
   open_to_all?: boolean;
 };
@@ -1090,6 +1092,9 @@ export class ApiError extends Error {
 export type AuthInfo = {
   /** The dashboard asks for a login; to a browser that has none, all it is told. */
   login?: boolean;
+  /** The browser sends two session cookies for this path, so neither is
+   * taken: one set by another page of the domain. Told to it alone. */
+  two_sessions?: boolean;
   identity_header: string;
   trust_header: boolean;
   /** Absent on gateways that do not report their version. */

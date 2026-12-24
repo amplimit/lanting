@@ -342,10 +342,20 @@ fn token(headers: &HeaderMap, secure: bool) -> Option<&str> {
         .or_else(|| named(headers, "", COOKIE).filter(|_| !secure))
 }
 
-/// What the browser that sent `headers` is known by, when it is.
-pub fn browser_token(headers: &HeaderMap) -> Option<&str> {
+/// What the browser that sent `headers` is known by, when it is: as with
+/// [`token`], over https only by the cookie nobody but this host sets.
+pub fn browser_token<'a>(headers: &'a HeaderMap, state: &AppState) -> Option<&'a str> {
+    let secure = listed_with_https(headers, state);
     named(headers, https_prefix(headers), BROWSER_COOKIE)
-        .or_else(|| named(headers, "", BROWSER_COOKIE))
+        .or_else(|| named(headers, "", BROWSER_COOKIE).filter(|_| !secure))
+}
+
+/// Whether the browser sends two session cookies of the name this path's
+/// has, so that neither is taken (see `named`): signing in again does not
+/// help, clearing this site's cookies does.
+pub fn two_sessions(headers: &HeaderMap) -> bool {
+    let prefix = https_prefix(headers);
+    prefix == SECURE && values(headers, prefix, COOKIE).nth(1).is_some()
 }
 
 /// How the names of cookies set over https start, at this request's path.
@@ -363,20 +373,25 @@ fn https_prefix(headers: &HeaderMap) -> &'static str {
 /// is made to act in a session someone else signed in to. Whoever sees that
 /// is signed out until the other cookie is cleared.
 fn named<'a>(headers: &'a HeaderMap, prefix: &str, name: &str) -> Option<&'a str> {
-    let mut found = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|pair| {
-            let pair = pair.trim().strip_prefix(prefix)?;
-            pair.strip_prefix(name)?.strip_prefix('=')
-        });
+    let mut found = values(headers, prefix, name);
     let first = found.next()?;
     if prefix == SECURE && found.next().is_some() {
         return None;
     }
     Some(first)
+}
+
+/// The values of every cookie `prefix` + `name` the request has, in order.
+fn values<'a>(headers: &'a HeaderMap, prefix: &str, name: &str) -> impl Iterator<Item = &'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(move |pair| {
+            let pair = pair.trim().strip_prefix(prefix)?;
+            pair.strip_prefix(name)?.strip_prefix('=')
+        })
 }
 
 /// The cookie that keeps `token`, or with `None` forgets it. Only sent over
@@ -722,6 +737,27 @@ mod tests {
         );
         assert_eq!(token(&headers, true), Some("t0k"));
         assert_eq!(token(&headers, false), Some("t0k"));
+    }
+
+    #[test]
+    fn two_session_cookies_count_under_a_path_alone() {
+        let two = |cookies: &'static str, prefix: Option<&'static str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, HeaderValue::from_static(cookies));
+            if let Some(prefix) = prefix {
+                headers.insert(&crate::dashboard::PREFIX, HeaderValue::from_static(prefix));
+            }
+            two_sessions(&headers)
+        };
+        let doubled = "__Secure-lanting_session=a; x=y; __Secure-lanting_session=b";
+        assert!(two(doubled, Some("/schen")));
+        assert!(!two("__Secure-lanting_session=b", Some("/schen")));
+        let browsers = "__Secure-lanting_browser=a; __Secure-lanting_session=b; lanting_session=c";
+        assert!(!two(browsers, Some("/schen")), "of the session alone");
+        // At the root the `__Host-` one is taken, and only this host sets it.
+        assert!(!two(doubled, None));
+        let hosts = "__Host-lanting_session=a; __Host-lanting_session=b";
+        assert!(!two(hosts, None));
     }
 
     #[test]

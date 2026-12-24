@@ -442,7 +442,7 @@ function Bar() {
                 pathname={pathname}
                 icon={CircleUser}
                 label={me.display_name}
-                about={t("account")}
+                about={me.name ? t("accountOf", { name: me.name }) : t("account")}
                 narrow={narrow}
               />
               <SignOut narrow={narrow} />

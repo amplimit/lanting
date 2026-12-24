@@ -21,6 +21,7 @@ const isVoid = (e: unknown) => e instanceof ApiError && e.status === 409;
 
 export default function JoinPage() {
   const t = useTranslations("login.join");
+  const signIn = useTranslations("login.signIn");
   const token = useSyncExternalStore(
     onHash,
     () => location.hash.slice(1),
@@ -31,6 +32,14 @@ export default function JoinPage() {
   const [again, setAgain] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [twoSessions, setTwoSessions] = useState(false);
+  useEffect(() => {
+    // Signing in would not last: why is said before it is tried.
+    api.authInfo().then(
+      (info) => setTwoSessions(info.two_sessions === true),
+      () => {},
+    );
+  }, []);
   useEffect(() => {
     if (!token) return;
     let cancelled = false;
@@ -66,12 +75,15 @@ export default function JoinPage() {
       location.replace(`${basePath()}/`);
     } catch (e) {
       setBusy(false);
+      // Refused for the two cookies, it says what is said already.
+      if (e instanceof ApiError && e.status === 400 && twoSessions) return;
       setError(isVoid(e) ? t("void") : e instanceof Error ? e.message : String(e));
     }
   }
   return (
     <LoginCard title={t("title")}>
       {token === "" && <LoginError>{t("noToken")}</LoginError>}
+      {twoSessions && <LoginError>{signIn("twoSessions")}</LoginError>}
       {whose && (
         <form onSubmit={onSubmit} className="grid gap-4">
           <p className="text-sm wrap-anywhere" style={{ color: "var(--color-body)" }}>
