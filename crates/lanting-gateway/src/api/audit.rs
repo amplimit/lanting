@@ -23,8 +23,9 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use chrono::{DateTime, Utc};
 use lanting_core::{AgentId, TeamId, UserId};
-use lanting_db::repo::audit::{self as repo, AuditEntry, ListFilter};
+use lanting_db::repo::audit::{self as repo, AddressMatch, AuditEntry, ListFilter};
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::str::FromStr as _;
 
 use crate::AppState;
@@ -40,6 +41,8 @@ pub struct AuditQuery {
     pub user_id: Option<String>,
     pub agent_id: Option<String>,
     pub action_prefix: Option<String>,
+    /// The client address of a sign-in: an address, or the beginning of one.
+    pub ip: Option<String>,
     pub before: Option<DateTime<Utc>>,
     pub limit: Option<u32>,
 }
@@ -188,9 +191,34 @@ fn build_filter(team_id: Option<TeamId>, q: &AuditQuery) -> Result<ListFilter, A
         agent_id,
         action_prefix: q.action_prefix.clone(),
         actions: &[],
+        ip: q
+            .ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|ip| !ip.is_empty())
+            .map(address_match)
+            .transpose()?,
         before: q.before,
         limit: q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT),
     })
+}
+
+/// What `ip` of a query asks for: that address as the gateway writes it, or
+/// the addresses that begin so.
+fn address_match(ip: &str) -> Result<AddressMatch, ApiError> {
+    if let Ok(address) = IpAddr::from_str(ip) {
+        return Ok(AddressMatch::Is(address.to_canonical().to_string()));
+    }
+    if ip.len() <= 45
+        && ip
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b':')
+    {
+        return Ok(AddressMatch::Begins(ip.to_ascii_lowercase()));
+    }
+    Err(ApiError::BadRequest(
+        "ip: an IP address, or the beginning of one".into(),
+    ))
 }
 
 fn into_response(entries: Vec<AuditEntry>) -> AuditListResponse {
@@ -227,6 +255,7 @@ mod tests {
             user_id: user_id.map(|u| u.to_string()),
             agent_id: None,
             action_prefix: action_prefix.map(str::to_string),
+            ip: None,
             before: None,
             limit: None,
         }
@@ -303,5 +332,34 @@ mod tests {
         )
         .await;
         assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+    }
+
+    #[tokio::test]
+    async fn sign_ins_are_found_by_the_client_address() {
+        let (state, _) = crate::auth::tests::state_with(false).await;
+        let db = &state.db;
+        let bob = state.bootstrap_user_id;
+        for ip in ["203.0.113.5", "203.0.113.51", "2001:db8::7"] {
+            crate::audit::record_user_action(db, bob, "login.signed_in", json!({ "ip": ip })).await;
+        }
+        let by = |ip: &str| AuditQuery {
+            ip: Some(ip.to_string()),
+            ..asking(None, None)
+        };
+        for (ip, found) in [
+            ("203.0.113.5", 1),
+            (" ::ffff:203.0.113.5 ", 1),
+            ("203.0.113.", 2),
+            ("2001:DB8:", 1),
+            ("", 3),
+            ("192.0.2.1", 0),
+        ] {
+            assert_eq!(shown(&state, by(ip)).await.len(), found, "{ip:?}");
+        }
+        for bad in ["203.0.113.5' OR 1=1", "%", "localhost"] {
+            let refused =
+                list_for_gateway(State(state.clone()), reader(&state, true), Query(by(bad))).await;
+            assert!(matches!(refused, Err(ApiError::BadRequest(_))), "{bad}");
+        }
     }
 }

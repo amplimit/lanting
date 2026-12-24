@@ -5,7 +5,8 @@
  * gateway's own (`/settings/audit`).
  *
  * Pagination is `before=<rfc3339>` cursor-style — older pages hang off
- * the oldest visible row. The action filter is a prefix.
+ * the oldest visible row. The action filter is a prefix; the gateway's
+ * own log is also searched by the client address of sign-ins (issue #503).
  */
 
 import { useEffect, useRef, useState } from "react";
@@ -20,6 +21,7 @@ export function AuditLog({
   prefixes,
   denied,
   names = {},
+  searchable = false,
 }: {
   /** The team whose log it is; null for the gateway's own. */
   team: string | null;
@@ -28,6 +30,8 @@ export function AuditLog({
   denied: string;
   /** People's names by id; anyone else is shown by the start of their id. */
   names?: Record<string, string>;
+  /** Searched by client address. */
+  searchable?: boolean;
 }) {
   const t = useTranslations("audit");
   const format = useFormatter();
@@ -39,6 +43,9 @@ export function AuditLog({
   // The gateway refused: said in the dashboard's language as it is now.
   const [refused, setRefused] = useState(false);
   const [actionFilter, setActionFilter] = useState<string>(ALL);
+  // The address searched for, and what is typed in the box.
+  const [address, setAddress] = useState("");
+  const [typed, setTyped] = useState("");
 
   // Bumped on every filter change, so an older page requested under the
   // previous filter is dropped when it arrives.
@@ -51,6 +58,7 @@ export function AuditLog({
     try {
       const res = await api.auditLog(team, {
         actionPrefix: prefixOrNone(actionFilter),
+        ip: address,
         before: nextBefore,
       });
       if (started !== generation.current) return;
@@ -65,7 +73,7 @@ export function AuditLog({
 
   useEffect(() => {
     let cancelled = false;
-    api.auditLog(team, { actionPrefix: prefixOrNone(actionFilter) }).then(
+    api.auditLog(team, { actionPrefix: prefixOrNone(actionFilter), ip: address }).then(
       (res) => {
         if (cancelled) return;
         setEntries(res.entries);
@@ -88,7 +96,16 @@ export function AuditLog({
     return () => {
       cancelled = true;
     };
-  }, [team, actionFilter]);
+  }, [team, actionFilter, address]);
+
+  function search(ip: string) {
+    const wanted = ip.trim();
+    setTyped(wanted);
+    if (wanted === address) return;
+    generation.current += 1;
+    setLoading(true);
+    setAddress(wanted);
+  }
 
   const who = (id: string) => names[id] ?? t("someone", { id: id.slice(0, 8) });
 
@@ -110,26 +127,61 @@ export function AuditLog({
     <div className="grid gap-4">
       {alert}
 
-      <div className="flex items-center gap-2">
-        <span className="text-xs uppercase tracking-wider" style={{ color: "var(--color-body)" }}>
-          {t("filter")}
-        </span>
-        <select
-          value={actionFilter}
-          onChange={(e) => {
-            generation.current += 1;
-            setLoading(true);
-            setActionFilter(e.target.value);
-          }}
-          className="bg-transparent text-sm"
-          style={{ borderBottom: "1px solid var(--color-border-default)" }}
-        >
-          {[ALL, ...prefixes].map((p) => (
-            <option key={p} value={p}>
-              {p === ALL ? t("all") : p}
-            </option>
-          ))}
-        </select>
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+        <div className="flex items-center gap-2">
+          <span className="text-xs uppercase tracking-wider" style={{ color: "var(--color-body)" }}>
+            {t("filter")}
+          </span>
+          <select
+            value={actionFilter}
+            onChange={(e) => {
+              generation.current += 1;
+              setLoading(true);
+              setActionFilter(e.target.value);
+            }}
+            className="bg-transparent text-sm"
+            style={{ borderBottom: "1px solid var(--color-border-default)" }}
+          >
+            {[ALL, ...prefixes].map((p) => (
+              <option key={p} value={p}>
+                {p === ALL ? t("all") : p}
+              </option>
+            ))}
+          </select>
+        </div>
+        {searchable && (
+          <form
+            role="search"
+            className="flex items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              search(typed);
+            }}
+          >
+            <label
+              htmlFor="audit-address"
+              className="text-xs uppercase tracking-wider"
+              style={{ color: "var(--color-body)" }}
+            >
+              {t("address")}
+            </label>
+            <input
+              id="audit-address"
+              type="search"
+              value={typed}
+              onChange={(e) => {
+                setTyped(e.target.value);
+                // Cleared: everything again, without a press of Enter.
+                if (e.target.value === "") search("");
+              }}
+              placeholder={t("addressPlaceholder")}
+              spellCheck={false}
+              autoComplete="off"
+              className="bg-transparent font-mono text-sm"
+              style={{ borderBottom: "1px solid var(--color-border-default)", width: "16rem", maxWidth: "100%" }}
+            />
+          </form>
+        )}
       </div>
 
       {entries.length === 0 && loading ? (
@@ -152,6 +204,7 @@ export function AuditLog({
                       ? t("byAgent", { user: who(e.user_id), agent: e.agent_id.slice(0, 8) })
                       : t("by", { user: who(e.user_id) })}
                   </span>
+                  <Address ip={addressOf(e)} onSearch={searchable ? search : null} />
                 </div>
                 <span className="text-xs font-mono" style={{ color: "var(--color-body)" }}>
                   {format.dateTime(new Date(e.created_at), {
@@ -195,6 +248,33 @@ export function AuditLog({
       )}
     </div>
   );
+}
+
+/** The client address a sign-in recorded, beside who signed in. */
+function Address({ ip, onSearch }: { ip: string | null; onSearch: ((ip: string) => void) | null }) {
+  const t = useTranslations("audit");
+  if (ip === null) return null;
+  return (
+    <span className="ml-2 text-xs" style={{ color: "var(--color-body)" }}>
+      {"· "}
+      {onSearch ? (
+        <button
+          type="button"
+          onClick={() => onSearch(ip)}
+          title={t("sameAddress")}
+          className="font-mono hover:underline"
+        >
+          {ip}
+        </button>
+      ) : (
+        <span className="font-mono">{ip}</span>
+      )}
+    </span>
+  );
+}
+
+function addressOf(e: AuditEntryView): string | null {
+  return typeof e.details.ip === "string" ? e.details.ip : null;
 }
 
 function prefixOrNone(p: string): string | undefined {

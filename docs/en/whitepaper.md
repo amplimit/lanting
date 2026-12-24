@@ -59,7 +59,7 @@ Token caps are enforced by the gateway before a call is sent: per key, per perso
 
 ## The audit log
 
-The gateway records who did what, and when: sign-ins and failed ones, changes to accounts, teams, roles, policies, keys and secrets, approvals, requests between people, and more. It records actions, not chat messages, and never the values of keys or secrets; some entries carry what an action was about: a search query, an address read, a file name, the input of a tool call that waited for approval. Each person reads their own entries; a team's admins read the team's when their role allows it; the operator reads the gateway's own, whoever made them: updates, backups, sign-ins, accounts and the gateway's settings (see [Dashboard](dashboard.md#the-gateways-audit-log)).
+The gateway records who did what, and when: sign-ins and failed ones, with the address they came from ([which](accounts.md#accounts)), changes to accounts, teams, roles, policies, keys and secrets, approvals, requests between people, and more. It records actions, not chat messages, and never the values of keys or secrets; some entries carry what an action was about: a search query, an address read, a file name, the input of a tool call that waited for approval. Each person reads their own entries; a team's admins read the team's when their role allows it; the operator reads the gateway's own, whoever made them: updates, backups, sign-ins, accounts and the gateway's settings (see [Dashboard](dashboard.md#the-gateways-audit-log)).
 
 ## What it does not protect against
 

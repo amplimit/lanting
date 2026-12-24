@@ -95,6 +95,8 @@ struct AppState {
     /// (gateway refuses to start) for any non-loopback listen address — see
     /// startup guard in [`enforce_listen_safety`].
     pub trusted_proxies: Option<Arc<Vec<auth::IpCidr>>>,
+    /// Who signed in through single sign-on, for the audit log (issue #503).
+    pub sign_ins: auth::SignIns,
     /// Header carrying the identity (`trust_header.header`) and whether its
     /// value may match an internal user id.
     pub identity: auth::IdentityHeader,
@@ -658,6 +660,7 @@ async fn serve() -> anyhow::Result<()> {
         bootstrap_user_id: user.id,
         passwords: login::Passwords::default(),
         trusted_proxies,
+        sign_ins: auth::SignIns::default(),
         identity,
         http: http.clone(),
         registry: registry.clone(),

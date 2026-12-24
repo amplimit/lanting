@@ -1032,7 +1032,7 @@ export type AuditListResponse = {
 };
 
 /** What of an audit log to list; `before` is the page's anchor. */
-export type AuditFilter = { actionPrefix?: string; before?: string };
+export type AuditFilter = { actionPrefix?: string; ip?: string; before?: string };
 
 // The gateway answers errors with `{"error": "<kind>: <message>"}`; the
 // kind repeats the status, so only the message is shown.
@@ -1874,6 +1874,7 @@ export const api = {
     request<AuditListResponse>(
       `${team === null ? "/settings/audit-log" : `/teams/${team}/audit-log`}${qs({
         action_prefix: filter.actionPrefix,
+        ip: filter.ip,
         before: filter.before,
         limit,
       })}`,

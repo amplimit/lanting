@@ -131,10 +131,8 @@ pub async fn forwarded_prefix(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| addr.ip());
-    let trusted = peer.is_some_and(|ip| match state.trusted_proxies.as_deref() {
-        Some(proxies) => proxies.iter().any(|net| net.contains(ip)),
-        None => ip.to_canonical().is_loopback(),
-    });
+    let proxies = state.trusted_proxies.as_deref().map(Vec::as_slice);
+    let trusted = peer.is_some_and(|ip| crate::auth::trusted_peer(proxies, ip));
     let headers = request.headers_mut();
     if !trusted {
         headers.remove(&PREFIX);

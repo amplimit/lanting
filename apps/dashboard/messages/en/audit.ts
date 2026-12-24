@@ -2,6 +2,9 @@
 const audit = {
   filter: "filter:",
   all: "(all)",
+  address: "address:",
+  addressPlaceholder: "IP address, or its beginning",
+  sameAddress: "what came from this address",
   noEntries: "no entries.",
   someone: "{id}…",
   by: "by {user}",

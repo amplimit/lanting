@@ -69,6 +69,14 @@ pub async fn record(pool: &SqlitePool, new: NewAuditEntry<'_>) -> Result<AuditEn
     fetch_one(pool, &id).await
 }
 
+/// Which addresses of `details.ip` an entry may have, as the gateway writes
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressMatch {
+    Is(String),
+    Begins(String),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ListFilter {
     pub team_id: Option<TeamId>,
@@ -78,6 +86,8 @@ pub struct ListFilter {
     /// When not empty, only these actions: a name that ends with `.` stands
     /// for every action it begins.
     pub actions: &'static [&'static str],
+    /// Of the client address `details.ip` holds (issue #503).
+    pub ip: Option<AddressMatch>,
     /// "Older than" anchor for pagination — pass the oldest `created_at`
     /// seen so far, get the next page back.
     pub before: Option<DateTime<Utc>>,
@@ -132,6 +142,18 @@ pub async fn list(pool: &SqlitePool, filter: ListFilter) -> Result<Vec<AuditEntr
         sql.push_str(" AND (");
         sql.push_str(&any.join(" OR "));
         sql.push(')');
+    }
+    match &filter.ip {
+        Some(AddressMatch::Is(ip)) => {
+            sql.push_str(" AND json_extract(details, '$.ip') = ?");
+            binds.push(ip.clone());
+        }
+        Some(AddressMatch::Begins(start)) => {
+            sql.push_str(" AND substr(json_extract(details, '$.ip'), 1, length(?)) = ?");
+            binds.push(start.clone());
+            binds.push(start.clone());
+        }
+        None => {}
     }
     if let Some(before) = filter.before {
         // SQLite's `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')` produces
@@ -358,6 +380,61 @@ mod tests {
                 "update.started"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn by_the_client_address() {
+        let pool = connect_in_memory().await.expect("db");
+        let u = user_id(&pool).await;
+        for details in [
+            serde_json::json!({"ip": "203.0.113.5"}),
+            serde_json::json!({"ip": "203.0.113.51"}),
+            serde_json::json!({"ip": "198.51.100.1"}),
+            serde_json::json!({"ip": null}),
+            serde_json::json!({"note": "203.0.113.5"}),
+        ] {
+            record(
+                &pool,
+                NewAuditEntry {
+                    team_id: None,
+                    user_id: u,
+                    agent_id: None,
+                    action: "login.signed_in",
+                    details,
+                },
+            )
+            .await
+            .expect("record");
+        }
+        let found = |ip: AddressMatch| {
+            let pool = pool.clone();
+            async move {
+                let mut ips: Vec<String> = list(
+                    &pool,
+                    ListFilter {
+                        ip: Some(ip),
+                        limit: 10,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("list")
+                .into_iter()
+                .map(|e| e.details["ip"].as_str().unwrap_or_default().to_string())
+                .collect();
+                ips.sort();
+                ips
+            }
+        };
+        assert_eq!(
+            found(AddressMatch::Is("203.0.113.5".into())).await,
+            ["203.0.113.5"]
+        );
+        assert_eq!(
+            found(AddressMatch::Begins("203.0.113.".into())).await,
+            ["203.0.113.5", "203.0.113.51"]
+        );
+        assert!(found(AddressMatch::Is("192.0.2.1".into())).await.is_empty());
     }
 
     #[tokio::test]
