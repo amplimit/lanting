@@ -654,7 +654,7 @@ pub(crate) mod tests {
             seccomp_allow_extra: Vec::new(),
             agent_dns: Vec::new(),
             channels: Default::default(),
-            bindings: Arc::new(Vec::new()),
+            bindings: Default::default(),
             channel_router: crate::channel_router::ChannelRouter::new(),
             dm_reject_limiter: crate::api::channel::DmRejectLimiter::new(),
             invite_attempt_limiter: crate::api::channel::InviteAttemptLimiter::new(),

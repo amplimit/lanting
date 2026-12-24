@@ -451,7 +451,7 @@ async fn scope_of(
     if requested.starts_with(lanting_proto::AGENT_CONVERSATION) && agent.owner_id == user.id {
         return Ok(requested.to_string());
     }
-    linked_scopes(&state.db, &state.bindings, user.id, agent.id)
+    linked_scopes(&state.db, &state.bindings.load_full(), user.id, agent.id)
         .await?
         .into_iter()
         .find(|l| l.scope == requested)
@@ -664,7 +664,7 @@ pub async fn channel_chats(
     } else {
         Vec::new()
     };
-    for linked in linked_scopes(&state.db, &state.bindings, user.id, agent.id).await? {
+    for linked in linked_scopes(&state.db, &state.bindings.load_full(), user.id, agent.id).await? {
         let chats: Vec<Chat> = crate::api::agents::agent_data(
             &state,
             user.id,
@@ -722,7 +722,7 @@ pub async fn chat_move(
     Json(req): Json<ChatMove>,
 ) -> Result<StatusCode, ApiError> {
     let agent = crate::api::agents::resolve_agent(&id, &user, &state).await?;
-    let linked = linked_scopes(&state.db, &state.bindings, user.id, agent.id)
+    let linked = linked_scopes(&state.db, &state.bindings.load_full(), user.id, agent.id)
         .await?
         .into_iter()
         .find(|l| l.scope == req.scope)
@@ -1053,7 +1053,7 @@ mod scope_tests {
         .unwrap();
         let agent = row.id;
         let other_agent = lanting_core::AgentId::new();
-        state.bindings = Arc::new(vec![
+        state.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
             crate::config::ChannelBindingConfig {
                 agent_id: agent.to_string(),
                 channel: "telegram".into(),
@@ -1070,7 +1070,7 @@ mod scope_tests {
                 channel: "telegram".into(),
                 account_id: "other".into(),
             },
-        ]);
+        ]));
         let someone = lanting_db::repo::users::create(
             &state.db,
             lanting_db::repo::users::NewUser {
@@ -1102,7 +1102,7 @@ mod scope_tests {
             display_name: "owner".into(),
             operator: true,
         };
-        let scopes = linked_scopes(&state.db, &state.bindings, me.id, agent)
+        let scopes = linked_scopes(&state.db, &state.bindings.load_full(), me.id, agent)
             .await
             .unwrap();
         let mine = crate::channel_id_codec::encode("telegram", "bot", "tg:mine");

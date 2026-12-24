@@ -106,7 +106,7 @@ pub struct AgentSocketCtx {
     /// same config as `AppState`'s). Outbound channel messages are only delivered through
     /// accounts bound to the sending agent, to recipients its account's
     /// `dm_policy` allows (TOML `allow_from` or the invite allowlist in `db`).
-    pub bindings: Arc<Vec<crate::config::ChannelBindingConfig>>,
+    pub bindings: Arc<arc_swap::ArcSwap<Vec<crate::config::ChannelBindingConfig>>>,
     pub channels: std::sync::Arc<
         arc_swap::ArcSwap<std::collections::BTreeMap<String, crate::config::ChannelEntry>>,
     >,
@@ -1671,6 +1671,7 @@ async fn ask_owner_for_someone_else(
 fn bots_of(ctx: &AgentSocketCtx, agent_id: AgentId) -> Vec<(String, String)> {
     let agent = agent_id.to_string();
     ctx.bindings
+        .load()
         .iter()
         .filter(|b| b.agent_id == agent)
         .map(|b| (b.channel.clone(), b.account_id.clone()))
@@ -2012,7 +2013,7 @@ async fn channel_send_permitted(
 ) -> Result<(), crate::channel_router::OutboundRefusal> {
     crate::channel_router::send_permitted(
         &ctx.db,
-        &ctx.bindings,
+        &ctx.bindings.load_full(),
         &ctx.channels.load_full(),
         agent_id,
         channel,
@@ -4476,7 +4477,7 @@ mod tests {
             http: reqwest::Client::new(),
             webchat_router,
             channel_router: crate::channel_router::ChannelRouter::new(),
-            bindings: Arc::new(Vec::new()),
+            bindings: Default::default(),
             channels: Default::default(),
             admin_rpc: crate::admin_rpc::AdminRpc::new(),
             agent_requests: crate::agent_requests::Requests::default(),
@@ -5478,11 +5479,13 @@ mod tests {
         use lanting_proto::channel::ChannelFrame;
         let mut ctx = ctx_with(false, false).await;
         let ((ada, _, _hers_rx), (bob, his, _his_rx)) = two_people(&ctx).await;
-        ctx.bindings = Arc::new(vec![crate::config::ChannelBindingConfig {
-            agent_id: his.to_string(),
-            channel: "telegram".into(),
-            account_id: "bot".into(),
-        }]);
+        ctx.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
+            crate::config::ChannelBindingConfig {
+                agent_id: his.to_string(),
+                channel: "telegram".into(),
+                account_id: "bot".into(),
+            },
+        ]));
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -5979,11 +5982,13 @@ mod tests {
         use lanting_db::repo::channel_access;
         let mut ctx = ctx_with(false, false).await;
         let ((ada, _, _hers_rx), (bob, his, _his_rx)) = two_people(&ctx).await;
-        ctx.bindings = Arc::new(vec![crate::config::ChannelBindingConfig {
-            agent_id: his.to_string(),
-            channel: "telegram".into(),
-            account_id: "bot".into(),
-        }]);
+        ctx.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
+            crate::config::ChannelBindingConfig {
+                agent_id: his.to_string(),
+                channel: "telegram".into(),
+                account_id: "bot".into(),
+            },
+        ]));
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -7404,11 +7409,13 @@ mod tests {
         agent: AgentId,
         writing: bool,
     ) -> mpsc::Receiver<lanting_proto::channel::ChannelFrame> {
-        ctx.bindings = Arc::new(vec![crate::config::ChannelBindingConfig {
-            agent_id: agent.to_string(),
-            channel: "telegram".into(),
-            account_id: "bot".into(),
-        }]);
+        ctx.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
+            crate::config::ChannelBindingConfig {
+                agent_id: agent.to_string(),
+                channel: "telegram".into(),
+                account_id: "bot".into(),
+            },
+        ]));
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -7812,7 +7819,7 @@ mod tests {
         let (agent, _rx) = connected_agent(&ctx, owner, "a", serde_json::json!({})).await;
         let mut adapter = telegram_adapter(&mut ctx, agent, true).await;
         // The agent is bound elsewhere now.
-        ctx.bindings = Arc::new(Vec::new());
+        ctx.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new()));
         let channel_id = crate::channel_id_codec::encode("telegram", "bot", "tg:1");
         let (reply, _) = ctx.chat_replies.open(agent, 0, &channel_id, "c1", "t1");
         dispatch(
@@ -8584,11 +8591,13 @@ mod tests {
             .expect("user")
             .id;
         let (agent, _rx) = connected_agent(&ctx, owner, "bot", serde_json::json!({})).await;
-        ctx.bindings = Arc::new(vec![crate::config::ChannelBindingConfig {
-            agent_id: agent.to_string(),
-            channel: "telegram".into(),
-            account_id: "bot".into(),
-        }]);
+        ctx.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
+            crate::config::ChannelBindingConfig {
+                agent_id: agent.to_string(),
+                channel: "telegram".into(),
+                account_id: "bot".into(),
+            },
+        ]));
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -8734,11 +8743,13 @@ mod tests {
             .expect("user")
             .id;
         let (agent, _rx) = connected_agent(&ctx, owner, "bot", serde_json::json!({})).await;
-        ctx.bindings = Arc::new(vec![crate::config::ChannelBindingConfig {
-            agent_id: agent.to_string(),
-            channel: "telegram".into(),
-            account_id: "bot".into(),
-        }]);
+        ctx.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
+            crate::config::ChannelBindingConfig {
+                agent_id: agent.to_string(),
+                channel: "telegram".into(),
+                account_id: "bot".into(),
+            },
+        ]));
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),

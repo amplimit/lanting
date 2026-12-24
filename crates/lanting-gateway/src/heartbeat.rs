@@ -26,10 +26,8 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::agent_registry::AgentRegistry;
-use crate::config::{ChannelBindingConfig, ChannelEntry};
-
-/// The `[channels]` of the gateway's config.
-pub type Channels = std::collections::BTreeMap<String, ChannelEntry>;
+pub use crate::channel_router::Channels;
+use crate::config::ChannelBindingConfig;
 
 /// Default per-agent heartbeat interval if the agent's config doesn't override.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -46,7 +44,7 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(60);
 pub struct HeartbeatScheduler {
     registry: AgentRegistry,
     db: SqlitePool,
-    bindings: Arc<Vec<ChannelBindingConfig>>,
+    bindings: Arc<arc_swap::ArcSwap<Vec<ChannelBindingConfig>>>,
     channels: Arc<arc_swap::ArcSwap<Channels>>,
     state: Arc<Mutex<HashMap<AgentId, Instant>>>,
 }
@@ -144,7 +142,7 @@ impl HeartbeatScheduler {
     pub fn new(
         registry: AgentRegistry,
         db: SqlitePool,
-        bindings: Arc<Vec<ChannelBindingConfig>>,
+        bindings: Arc<arc_swap::ArcSwap<Vec<ChannelBindingConfig>>>,
         channels: Arc<arc_swap::ArcSwap<Channels>>,
     ) -> Self {
         Self {
@@ -213,8 +211,8 @@ impl HeartbeatScheduler {
         // queue: an agent whose queue is full misses this tick and is
         // retried on the next pass.
         for agent in due {
-            let channels = self.channels.load_full();
-            let tick = tick_for(&self.db, &self.bindings, &channels, &agent).await;
+            let (bindings, channels) = (self.bindings.load_full(), self.channels.load_full());
+            let tick = tick_for(&self.db, &bindings, &channels, &agent).await;
             match self
                 .registry
                 .try_send(agent.id, GatewayToAgent::HeartbeatTick(tick))
@@ -267,7 +265,7 @@ mod tests {
         let scheduler = HeartbeatScheduler::new(
             registry.clone(),
             db.clone(),
-            Arc::new(Vec::new()),
+            Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
             Arc::new(arc_swap::ArcSwap::from_pointee(Channels::new())),
         );
         (scheduler, registry, db, user.id)
@@ -522,7 +520,10 @@ mod tests {
             if channel == "telegram" {
                 accounts.push(account("closed", crate::config::DmPolicy::Allowlist));
             }
-            channels.insert(channel.to_string(), ChannelEntry { accounts });
+            channels.insert(
+                channel.to_string(),
+                crate::config::ChannelEntry { accounts },
+            );
         }
 
         let web =

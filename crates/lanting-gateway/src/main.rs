@@ -137,16 +137,15 @@ struct AppState {
     /// Channel-adapter accounts keyed by channel id. Source
     /// of truth for "which (channel, account) pairs are allowed to open
     /// a `/api/v1/channel` WS"; the WS handler rejects connections for
-    /// pairs not declared here. Who may reach each account is reloaded
-    /// live (issue #273); adding, dropping an account or changing its
-    /// `adapter_token_ref` waits for `lanting gateway restart`.
+    /// pairs not declared here. Swapped whole on a reload (issues #273,
+    /// #519): see [`channel_router::ChannelAccounts`].
     pub channels: std::sync::Arc<
         arc_swap::ArcSwap<std::collections::BTreeMap<String, crate::config::ChannelEntry>>,
     >,
     /// Cross-channel agent bindings. The router consults
-    /// this to translate inbound `(channel, account)` → `agent_id`. Startup
-    /// snapshot; `[[bindings]]` edits are restart-class.
-    pub bindings: Arc<Vec<config::ChannelBindingConfig>>,
+    /// this to translate inbound `(channel, account)` → `agent_id`. Swapped
+    /// whole on a reload, with `channels`.
+    pub bindings: Arc<arc_swap::ArcSwap<Vec<config::ChannelBindingConfig>>>,
     /// Per-(channel, account) outbound mpsc map for connected channel
     /// adapter daemons. Populated when a `/api/v1/channel` WS opens;
     /// drained when an agent replies — see [`crate::channel_router`].
@@ -219,6 +218,18 @@ struct AppState {
     pub people: people::People,
     /// Updating and backing up from the dashboard (issue #501).
     pub upgrade: Arc<upgrade::Upgrade>,
+}
+
+impl AppState {
+    /// The channel accounts, bindings and adapters' sessions, to swap.
+    #[must_use]
+    pub fn channel_accounts(&self) -> channel_router::ChannelAccounts {
+        channel_router::ChannelAccounts {
+            channels: Arc::clone(&self.channels),
+            bindings: Arc::clone(&self.bindings),
+            router: self.channel_router.clone(),
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -513,7 +524,6 @@ async fn serve() -> anyhow::Result<()> {
 
     let registry = AgentRegistry::new();
     let webchat_router = WebChatRouter::new();
-    let channel_router_state = channel_router::ChannelRouter::new();
     let cron_scheduler = cron::CronScheduler::new(
         db.clone(),
         registry.clone(),
@@ -580,6 +590,7 @@ async fn serve() -> anyhow::Result<()> {
         }
     }
     let reload_handles = ReloadHandles::from_config(&cfg).with_agents_memory(agents_cap);
+    let channel_router_state = reload_handles.channel_accounts.router.clone();
     let allowed_origins = reload_handles.allowed_origins.clone();
     let models = reload_handles.models.clone();
     let workspace_browse = reload_handles.workspace_browse.clone();
@@ -675,8 +686,8 @@ async fn serve() -> anyhow::Result<()> {
         tmpfs_mounts: cfg.tmpfs_mounts.clone(),
         seccomp_allow_extra: cfg.seccomp.allow_extra.clone(),
         agent_dns: cfg.network.agent_dns.clone(),
-        channels: reload_handles.channels.clone(),
-        bindings: Arc::new(cfg.bindings.clone()),
+        channels: reload_handles.channel_accounts.channels.clone(),
+        bindings: reload_handles.channel_accounts.bindings.clone(),
         channel_router: channel_router_state.clone(),
         dm_reject_limiter: crate::api::channel::DmRejectLimiter::new(),
         invite_attempt_limiter: crate::api::channel::InviteAttemptLimiter::new(),
@@ -776,8 +787,8 @@ async fn serve() -> anyhow::Result<()> {
         http,
         webchat_router,
         channel_router: channel_router_state.clone(),
-        bindings: Arc::new(cfg.bindings.clone()),
-        channels: reload_handles.channels.clone(),
+        bindings: reload_handles.channel_accounts.bindings.clone(),
+        channels: reload_handles.channel_accounts.channels.clone(),
         cron_scheduler: cron_scheduler.clone(),
         admin_rpc,
         agent_requests: agent_requests::Requests::default(),

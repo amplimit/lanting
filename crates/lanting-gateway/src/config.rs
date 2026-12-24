@@ -217,9 +217,8 @@ pub struct GatewayConfig {
     pub channels: std::collections::BTreeMap<String, ChannelEntry>,
     /// Cross-channel agent bindings. Each binding routes
     /// inbound messages from a `(channel, account_id)` pair to a
-    /// specific agent. Bindings are config-only — there is no DB
-    /// table; operators edit gateway.toml + restart (or hot-reload
-    /// once that path supports new TOML keys).
+    /// specific agent. Applied on a reload, with `[channels]` (issue
+    /// #519).
     #[serde(default)]
     pub bindings: Vec<ChannelBindingConfig>,
 }
@@ -598,56 +597,6 @@ impl Default for AttachmentLimits {
             file_chars: 30_000,
         }
     }
-}
-
-/// `running`'s accounts with who may reach each taken from `new` (issue
-/// #273): `dm_policy`, `allow_from`, `group_policy`, `allow_groups`,
-/// `admins` and `bot_username`, which apply to the next message. The
-/// accounts themselves stay as they run, each with the `adapter_token_ref`
-/// its adapter's session was let in by: those `new` adds or drops, or
-/// gives another token, are named in the second part, as they wait for a
-/// restart.
-#[must_use]
-pub fn with_policies_of(
-    running: &std::collections::BTreeMap<String, ChannelEntry>,
-    new: &std::collections::BTreeMap<String, ChannelEntry>,
-) -> (
-    std::collections::BTreeMap<String, ChannelEntry>,
-    Vec<String>,
-) {
-    let mut merged = running.clone();
-    let mut waiting = Vec::new();
-    for (channel, entry) in &mut merged {
-        for account in &mut entry.accounts {
-            let found = new
-                .get(channel)
-                .and_then(|e| e.accounts.iter().find(|a| a.id == account.id));
-            let Some(next) = found else {
-                waiting.push(format!("{channel}/{}", account.id));
-                continue;
-            };
-            account.dm_policy = next.dm_policy;
-            account.allow_from.clone_from(&next.allow_from);
-            account.group_policy = next.group_policy;
-            account.allow_groups.clone_from(&next.allow_groups);
-            account.admins.clone_from(&next.admins);
-            account.bot_username.clone_from(&next.bot_username);
-            if next.adapter_token_ref != account.adapter_token_ref {
-                waiting.push(format!("{channel}/{}", account.id));
-            }
-        }
-    }
-    for (channel, entry) in new {
-        for account in &entry.accounts {
-            let running_it = running
-                .get(channel)
-                .is_some_and(|e| e.accounts.iter().any(|a| a.id == account.id));
-            if !running_it {
-                waiting.push(format!("{channel}/{}", account.id));
-            }
-        }
-    }
-    (merged, waiting)
 }
 
 /// Set `key` of `table` to `text`, keeping what was written around the
@@ -2471,55 +2420,6 @@ mod tests {
             write_account_policy(&path, "telegram", "bot", Some(DmPolicy::Open), None).is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).expect("read"), broken);
-    }
-
-    #[test]
-    fn a_reload_takes_who_may_reach_an_account_and_leaves_the_accounts_as_they_run() {
-        let account = |id: &str, token: &str| ChannelAccount {
-            id: id.into(),
-            adapter_token_ref: token.into(),
-            dm_policy: DmPolicy::Allowlist,
-            allow_from: Vec::new(),
-            admins: Vec::new(),
-            bot_username: None,
-            group_policy: GroupPolicy::Off,
-            allow_groups: Vec::new(),
-        };
-        let mut running = std::collections::BTreeMap::new();
-        running.insert(
-            "telegram".to_string(),
-            ChannelEntry {
-                accounts: vec![
-                    account("a", "secret:a"),
-                    account("b", "secret:b"),
-                    account("c", "secret:c"),
-                ],
-            },
-        );
-        let mut new = running.clone();
-        let accounts = &mut new.get_mut("telegram").expect("telegram").accounts;
-        accounts[0].group_policy = GroupPolicy::Open;
-        accounts[0].allow_from = vec!["tg:1".into()];
-        accounts[1].adapter_token_ref = "secret:b2".into();
-        accounts[1].dm_policy = DmPolicy::Open;
-        accounts.remove(2);
-        accounts.push(account("d", "secret:d"));
-        let (merged, waiting) = with_policies_of(&running, &new);
-        let merged = &merged["telegram"].accounts;
-        assert_eq!(merged.len(), 3, "none added or dropped");
-        assert_eq!(merged[0].group_policy, GroupPolicy::Open);
-        assert_eq!(merged[0].allow_from, vec!["tg:1".to_string()]);
-        assert_eq!(
-            merged[1].adapter_token_ref, "secret:b",
-            "the session's token stays"
-        );
-        assert_eq!(
-            merged[1].dm_policy,
-            DmPolicy::Open,
-            "who may reach it does not wait"
-        );
-        assert_eq!(merged[2].id, "c");
-        assert_eq!(waiting, vec!["telegram/b", "telegram/c", "telegram/d"]);
     }
 
     #[test]

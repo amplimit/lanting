@@ -779,10 +779,15 @@ async fn own_scopes(
         "broadcast".to_string(),
     ];
     scopes.extend(
-        crate::api::conversation::linked_scopes(&state.db, &state.bindings, user.id, agent)
-            .await?
-            .into_iter()
-            .map(|l| l.scope),
+        crate::api::conversation::linked_scopes(
+            &state.db,
+            &state.bindings.load_full(),
+            user.id,
+            agent,
+        )
+        .await?
+        .into_iter()
+        .map(|l| l.scope),
     );
     Ok(scopes)
 }

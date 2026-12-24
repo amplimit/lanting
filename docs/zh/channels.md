@@ -20,6 +20,8 @@ Lark / Feishu 适配器通过 Lark 的长连接（无需公网 URL）或 HTTP We
 
 Discord 适配器会回复私信和服务器频道中的消息：在频道中提及机器人，或回复它的某条消息，会开启一个帖子（thread），即一个独立的对话；可以整个服务器放行，也可以逐个频道放行（见[群聊](#group-chats)）。机器人的配置方法见其 README。
 
+config.toml 中的账号（`[[channels.<channel>.accounts]]`）和 `[[bindings]]` 修改后无需重启即可生效：新增的账号可以立即接入；移除的账号，或修改了 `adapter_token_ref` 的账号，其适配器的会话会被关闭，于是适配器重新连接，被接入或被拒绝（见[配置](configuration.md)）。
+
 Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若账号设置为 `dm_policy = "allowlist"`（默认值），它只能给 `allow_from` 中的发送者或凭邀请码（见下文）放行的人发消息；若设置为 `dm_policy = "open"`，它可以给机器人在该平台上能触达的任何人发消息，因此 `open` 只应用于本就面向公众的机器人。在 `dm_policy = "allowlist"` 下，只有当某个群可以使用该机器人时（见[群聊](#group-chats)），它才能给这个群发消息；在 `open` 下，则可以发给机器人能触达的任何聊天，包括群。
 
 **放行与连接。** 这是两件不同的事，所有者自己的账号需要的是后者：
@@ -67,7 +69,7 @@ admins = ["tg:123456789"]
 <a id="invite-codes"></a>
 ## 邀请码
 
-运维者无需把每个团队成员都加入 `allow_from` 再重启网关，而可以为 `allowlist` 账号发放一次性邀请码：
+运维者无需把每个团队成员都加入 `allow_from`，而可以为 `allowlist` 账号发放一次性邀请码：
 
 ```sh
 lanting invite create --channel telegram --account acme-bot           # 24 小时后过期

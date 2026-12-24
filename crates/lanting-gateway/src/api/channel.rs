@@ -310,12 +310,14 @@ pub async fn handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    authenticate(&state, &q, &headers).await?;
+    let token_ref = authenticate(&state, &q, &headers).await?;
     let account_id = q.account.clone();
     let channel_id = q.channel.clone();
     let (since, writing) = (q.since, q.writing);
     Ok(ws.on_upgrade(move |socket| {
-        handle_session(socket, state, channel_id, account_id, since, writing)
+        handle_session(
+            socket, state, channel_id, account_id, token_ref, since, writing,
+        )
     }))
 }
 
@@ -432,7 +434,8 @@ pub async fn upload(
     if q.sender.len() > MAX_SENDER_BYTES {
         return Err(ApiError::BadRequest("the sender id is too long".into()));
     }
-    let agent_id = channel_router::agent_for_account(&state.bindings, &q.channel, &q.account)
+    let bindings = state.bindings.load_full();
+    let agent_id = channel_router::agent_for_account(&bindings, &q.channel, &q.account)
         .and_then(|a| lanting_core::AgentId::from_str(a).ok())
         .ok_or(ApiError::NotFound)?;
     // Before the body is read: only a sender the account answers may put
@@ -660,12 +663,13 @@ fn take_received(
 }
 
 /// Check that the request carries the adapter token of the configured
-/// `(channel, account)` it names.
+/// `(channel, account)` it names. The account's `adapter_token_ref` it was
+/// checked against.
 async fn authenticate(
     state: &AppState,
     q: &ChannelQuery,
     headers: &HeaderMap,
-) -> Result<(), ApiError> {
+) -> Result<String, ApiError> {
     let presented = headers
         .get(ADAPTER_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -789,7 +793,7 @@ async fn authenticate(
         account = %q.account,
         "channel adapter authenticated"
     );
-    Ok(())
+    Ok(account.adapter_token_ref.clone())
 }
 
 /// Best-effort constant-time byte comparison for adapter tokens.
@@ -876,11 +880,23 @@ async fn replay(
     );
 }
 
+/// Whether `(channel, account)` is configured, with `token_ref` its
+/// `adapter_token_ref`.
+fn still_let_in(state: &AppState, channel: &str, account: &str, token_ref: &str) -> bool {
+    state
+        .channels
+        .load()
+        .get(channel)
+        .and_then(|entry| entry.accounts.iter().find(|a| a.id == account))
+        .is_some_and(|a| a.adapter_token_ref == token_ref)
+}
+
 async fn handle_session(
     socket: WebSocket,
     state: AppState,
     channel_id: String,
     account_id: String,
+    token_ref: String,
     since: Option<u64>,
     writing: bool,
 ) {
@@ -907,6 +923,17 @@ async fn handle_session(
         .channel_router
         .register_as(key.clone(), frame_tx, since.is_some(), writing)
         .await;
+    // The account was dropped, or given another adapter_token_ref, while
+    // this adapter was let in: a reload closed the sessions open then, and
+    // this one is closed as they were (issue #519).
+    if !still_let_in(&state, &channel_id, &account_id, &token_ref) {
+        warn!(
+            channel = %channel_id,
+            account = %account_id,
+            "closing channel WS: the account was dropped or given another adapter_token_ref as it connected"
+        );
+        state.channel_router.drop_account(&key).await;
+    }
 
     // Separate mpsc for raw WS control frames (Pong replies to
     // protocol-level Pings). Keeps `ChannelRouter` typed on
@@ -1097,20 +1124,21 @@ async fn handle_session(
 /// startup `dangling_bindings` warning catches the inverse case).
 async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound) {
     crate::metrics::channel_message(channel, "in");
-    let agent_id_str =
-        match channel_router::agent_for_account(&state.bindings, channel, &inb.account_id) {
-            Some(s) => s,
-            None => {
-                warn!(
-                    channel,
-                    account = %inb.account_id,
-                    seq = inb.seq,
-                    sender = %inb.sender_id,
-                    "dropping inbound: no [[bindings]] entry for this (channel, account)"
-                );
-                return;
-            }
-        };
+    let bindings = state.bindings.load_full();
+    let agent_id_str = match channel_router::agent_for_account(&bindings, channel, &inb.account_id)
+    {
+        Some(s) => s,
+        None => {
+            warn!(
+                channel,
+                account = %inb.account_id,
+                seq = inb.seq,
+                sender = %inb.sender_id,
+                "dropping inbound: no [[bindings]] entry for this (channel, account)"
+            );
+            return;
+        }
+    };
     let agent_id = match lanting_core::AgentId::from_str(agent_id_str) {
         Ok(a) => a,
         Err(_) => {
@@ -3583,9 +3611,10 @@ pub async fn pairing_create(
     let mut codes = Vec::new();
     // An account bound to several agents goes to the first; only the
     // accounts whose messages reach this agent pair to it.
-    for binding in state.bindings.iter().filter(|b| {
+    let bindings = state.bindings.load_full();
+    for binding in bindings.iter().filter(|b| {
         b.agent_id == agent_id
-            && channel_router::agent_for_account(&state.bindings, &b.channel, &b.account_id)
+            && channel_router::agent_for_account(&bindings, &b.channel, &b.account_id)
                 == Some(agent_id.as_str())
     }) {
         let channels = state.channels.load_full();
@@ -3752,18 +3781,18 @@ pub struct ChannelAccessView {
 
 /// The channel accounts whose messages reach `agent`: those it is bound
 /// to first.
-fn reaching<'a>(
-    state: &'a AppState,
+fn reaching(
+    state: &AppState,
     agent: &lanting_core::AgentId,
-) -> Vec<(&'a str, crate::config::ChannelAccount)> {
+) -> Vec<(String, crate::config::ChannelAccount)> {
     let agent_id = agent.to_string();
     let channels = state.channels.load_full();
-    state
-        .bindings
+    let bindings = state.bindings.load_full();
+    bindings
         .iter()
         .filter(|b| {
             b.agent_id == agent_id
-                && channel_router::agent_for_account(&state.bindings, &b.channel, &b.account_id)
+                && channel_router::agent_for_account(&bindings, &b.channel, &b.account_id)
                     == Some(agent_id.as_str())
         })
         .filter_map(|b| {
@@ -3772,7 +3801,7 @@ fn reaching<'a>(
                 .accounts
                 .iter()
                 .find(|a| a.id == b.account_id)?;
-            Some((b.channel.as_str(), account.clone()))
+            Some((b.channel.clone(), account.clone()))
         })
         .collect()
 }
@@ -3801,6 +3830,7 @@ async fn channel_access_view(
     let now = chrono::Utc::now();
     let mut accounts = Vec::new();
     for (channel, account) in reaching(state, &agent.id) {
+        let channel = channel.as_str();
         let invites = channel_access::list_invites(&state.db, Some(channel), Some(&account.id))
             .await
             .map_err(internal)?
@@ -4189,9 +4219,7 @@ async fn set_policy(
     .await
     .map_err(|e| crate::api::ApiError::Internal(e.to_string()))?
     .map_err(|e| crate::api::ApiError::Conflict(format!("{e:#}")))?;
-    state.channels.rcu(|running| {
-        std::sync::Arc::new(crate::config::with_policies_of(running, &loaded.channels).0)
-    });
+    state.channel_accounts().reload(&loaded).await;
     // Groups turned away while groups were off may be told of again.
     if was.1 == crate::config::GroupPolicy::Off
         && group_policy.is_some_and(|p| p != crate::config::GroupPolicy::Off)
@@ -4526,11 +4554,13 @@ mod tests {
             .await
             .expect("agent")
             .id;
-            state.bindings = Arc::new(vec![ChannelBindingConfig {
-                agent_id: agent_id.to_string(),
-                channel: "telegram".into(),
-                account_id: "bot".into(),
-            }]);
+            state.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(vec![
+                ChannelBindingConfig {
+                    agent_id: agent_id.to_string(),
+                    channel: "telegram".into(),
+                    account_id: "bot".into(),
+                },
+            ]));
             let mut channels = std::collections::BTreeMap::new();
             channels.insert(
                 "telegram".to_string(),
@@ -4768,11 +4798,12 @@ mod tests {
 
             /// Whether the agent may write to `to` through the account.
             async fn may_send(&self, to: &str) -> bool {
-                let agent_id = lanting_core::AgentId::from_str(&self.state.bindings[0].agent_id)
-                    .expect("agent");
+                let bindings = self.state.bindings.load_full();
+                let agent_id =
+                    lanting_core::AgentId::from_str(&bindings[0].agent_id).expect("agent");
                 crate::channel_router::send_permitted(
                     &self.state.db,
-                    &self.state.bindings,
+                    &bindings,
                     &self.state.channels.load_full(),
                     agent_id,
                     "telegram",
@@ -5790,8 +5821,10 @@ mod tests {
                 "{welcome}"
             );
 
-            let agent_id: lanting_core::AgentId =
-                f.state.bindings[0].agent_id.parse().expect("agent id");
+            let agent_id: lanting_core::AgentId = f.state.bindings.load()[0]
+                .agent_id
+                .parse()
+                .expect("agent id");
             let agent = agent_repo::find_by_id(&f.state.db, agent_id)
                 .await
                 .expect("agent")
@@ -6438,7 +6471,7 @@ mod tests {
                 async move {
                     crate::channel_router::send_permitted(
                         &state.db,
-                        &state.bindings,
+                        &state.bindings.load_full(),
                         &state.channels.load_full(),
                         agent,
                         "telegram",
@@ -6579,7 +6612,7 @@ mod tests {
                 async move {
                     crate::channel_router::send_permitted(
                         &state.db,
-                        &state.bindings,
+                        &state.bindings.load_full(),
                         &state.channels.load_full(),
                         agent,
                         "telegram",
@@ -6771,7 +6804,7 @@ mod tests {
         #[tokio::test]
         async fn codes_are_made_only_by_the_owner_for_accounts_that_reach_the_agent() {
             let mut f = fixture(DmPolicy::Allowlist, &[]).await;
-            let agent = f.state.bindings[0].agent_id.clone();
+            let agent = f.state.bindings.load()[0].agent_id.clone();
             let made = pairing_create(
                 State(f.state.clone()),
                 as_user(f.owner),
@@ -6812,13 +6845,13 @@ mod tests {
             .await
             .expect("agent")
             .id;
-            let mut bindings = (*f.state.bindings).clone();
+            let mut bindings = (**f.state.bindings.load()).clone();
             bindings.push(ChannelBindingConfig {
                 agent_id: theirs.to_string(),
                 channel: "telegram".into(),
                 account_id: "bot".into(),
             });
-            f.state.bindings = Arc::new(bindings);
+            f.state.bindings = Arc::new(arc_swap::ArcSwap::from_pointee(bindings));
             let unbound = pairing_create(
                 State(f.state.clone()),
                 as_user(stranger),

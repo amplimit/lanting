@@ -19,6 +19,8 @@ The Lark / Feishu adapter takes Lark's events over Lark's long connection, which
 
 The Discord adapter answers private messages and server channels: a mention of the bot in a channel, or a reply to one of its messages, opens a thread, a conversation of its own, and a server can be let in as a whole or a channel at a time (see [Group chats](#group-chats)). See its README for the bot's setup.
 
+Accounts (`[[channels.<channel>.accounts]]`) and `[[bindings]]` in config.toml apply without a restart: an account added can connect at once, and one dropped or given another `adapter_token_ref` has its adapter's session closed, so the adapter connects again and is let in or refused (see [Configuration](configuration.md)).
+
 An agent can only send through the channel accounts that `[[bindings]]` binds to it. With an account's `dm_policy = "allowlist"` (the default) it can only message senders in `allow_from` or admitted with an invite code (below); with `dm_policy = "open"` it can message anyone the bot can reach on that platform, so use `open` only for bots meant to be public. With `dm_policy = "allowlist"`, it can message a group only while the group may use the bot (see [Group chats](#group-chats)); with `open`, any chat the bot can reach, groups included.
 
 **Admitted or connected.** These are two different things, and the owner needs the second for their own account:
@@ -64,7 +66,7 @@ A Telegram adapter that knows the command list sets it as the bot's command menu
 
 ## Invite codes
 
-Instead of adding every team member to `allow_from` and restarting the gateway, an operator can hand out one-time invite codes for an `allowlist` account:
+Instead of adding every team member to `allow_from`, an operator can hand out one-time invite codes for an `allowlist` account:
 
 ```sh
 lanting invite create --channel telegram --account acme-bot           # expires in 24h

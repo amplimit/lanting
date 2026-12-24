@@ -34,14 +34,15 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use lanting_proto::channel::{
     ChannelFrame, ChannelMessageContent, ChannelOutbound, ChannelWriting,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc};
-use tracing::warn;
+use tracing::{info, warn};
 
-use crate::config::{ChannelBindingConfig, ChannelEntry, DmPolicy};
+use crate::config::{ChannelBindingConfig, ChannelEntry, DmPolicy, GatewayConfig};
 
 /// Sliding window for the per-account replay buffer.
 const REPLAY_WINDOW: Duration = Duration::from_secs(300);
@@ -316,6 +317,15 @@ impl ChannelRouter {
         }
     }
 
+    /// Close the session of `key`'s adapter, if one is connected, and let
+    /// go of all kept for the account: its replay buffer, its seq and what
+    /// its adapter said of its groups. The sender dropped here is the
+    /// session's only lasting one, so its outbound task ends and closes the
+    /// WebSocket. Whether there was anything to drop.
+    pub async fn drop_account(&self, key: &AccountKey) -> bool {
+        self.inner.lock().await.remove(key).is_some()
+    }
+
     /// Deliver an agent reply through the adapter currently holding
     /// `(channel, account)`. Allocates the next gateway-side seq,
     /// constructs a `ChannelFrame::Outbound`, sends to the adapter's
@@ -559,11 +569,108 @@ fn evict_aged(replay: &mut VecDeque<ReplayEntry>) {
     }
 }
 
+/// The channel accounts.
+pub type Channels = std::collections::BTreeMap<String, ChannelEntry>;
+
+/// The channel accounts and `[[bindings]]` the gateway runs with, and the
+/// adapters' sessions. Both tables are swapped whole when they change and
+/// read where they are used, so the next connection, message and reply go
+/// by the new ones without a restart (issue #519).
+#[derive(Debug, Clone)]
+pub struct ChannelAccounts {
+    pub channels: Arc<ArcSwap<Channels>>,
+    pub bindings: Arc<ArcSwap<Vec<ChannelBindingConfig>>>,
+    pub router: ChannelRouter,
+}
+
+impl ChannelAccounts {
+    #[must_use]
+    pub fn from_config(cfg: &GatewayConfig, router: ChannelRouter) -> Self {
+        let (channels, bindings) = effective(cfg);
+        Self {
+            channels: Arc::new(ArcSwap::from_pointee(channels)),
+            bindings: Arc::new(ArcSwap::from_pointee(bindings)),
+            router,
+        }
+    }
+
+    /// Run with the accounts and bindings `cfg` gives from now on. The
+    /// accounts whose adapters were let in by what no longer holds, which
+    /// `cfg` drops or gives another `adapter_token_ref`: their sessions are
+    /// for [`Self::close`].
+    #[must_use]
+    pub fn swap(&self, cfg: &GatewayConfig) -> Vec<AccountKey> {
+        for d in crate::config::dangling_bindings(cfg) {
+            warn!(
+                index = d.index,
+                agent_id = %d.agent_id,
+                channel = %d.channel,
+                account_id = %d.account_id,
+                reason = ?d.reason,
+                "[[bindings]] entry names a channel account that is not configured; its \
+                 messages are dropped"
+            );
+        }
+        let (channels, bindings) = effective(cfg);
+        let next = Arc::new(channels);
+        let running = self.channels.swap(Arc::clone(&next));
+        self.bindings.store(Arc::new(bindings));
+        ended_accounts(&running, &next)
+    }
+
+    /// Close the sessions of `ended` and let go of what was kept for them,
+    /// so each adapter connects again and is let in by the accounts now
+    /// configured, or refused.
+    pub async fn close(&self, ended: &[AccountKey]) {
+        for key in ended {
+            if self.router.drop_account(key).await {
+                info!(
+                    channel = %key.channel,
+                    account = %key.account_id,
+                    "closed the session of a channel account that was dropped or given another \
+                     adapter_token_ref"
+                );
+            }
+        }
+    }
+
+    /// [`Self::swap`] and [`Self::close`].
+    pub async fn reload(&self, cfg: &GatewayConfig) -> Vec<AccountKey> {
+        let ended = self.swap(cfg);
+        self.close(&ended).await;
+        ended
+    }
+}
+
+/// The accounts and bindings to run with, made in this one place: those of
+/// config.toml.
+fn effective(cfg: &GatewayConfig) -> (Channels, Vec<ChannelBindingConfig>) {
+    (cfg.channels.clone(), cfg.bindings.clone())
+}
+
+/// The accounts of `running` that `next` drops or gives another
+/// `adapter_token_ref`.
+#[must_use]
+pub fn ended_accounts(running: &Channels, next: &Channels) -> Vec<AccountKey> {
+    running
+        .iter()
+        .flat_map(|(channel, entry)| {
+            entry.accounts.iter().filter_map(move |account| {
+                let kept = next
+                    .get(channel)
+                    .and_then(|e| e.accounts.iter().find(|a| a.id == account.id))
+                    .is_some_and(|a| a.adapter_token_ref == account.adapter_token_ref);
+                (!kept).then(|| AccountKey::new(channel, &account.id))
+            })
+        })
+        .collect()
+}
+
 /// Look up the agent_id bound to an incoming `(channel, account_id)`
 /// pair. Returns `None` when there's no binding — the inbound is
-/// dropped with a warn log. The operator notices via
-/// the `dangling_bindings` startup warnings, so the runtime path can
-/// be silent-drop.
+/// dropped with a warn log. The operator notices via the
+/// `dangling_bindings` warnings at startup and on each reload, so the
+/// runtime path can be silent-drop.
 #[must_use]
 pub fn agent_for_account<'a>(
     bindings: &'a [ChannelBindingConfig],
@@ -1403,5 +1510,80 @@ mod tests {
             .await
             .ok();
         assert_eq!(router.connected().await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_account_s_session_closes_and_its_buffer_goes() {
+        let router = ChannelRouter::new();
+        let key = AccountKey::new("telegram", "bot");
+        let (tx, mut rx) = mpsc::channel(4);
+        router.register(key.clone(), tx).await;
+        router
+            .deliver(
+                "telegram",
+                "bot",
+                "tg:1",
+                None,
+                ChannelMessageContent::Text { text: "hi".into() },
+            )
+            .await
+            .expect("delivered");
+        assert!(router.drop_account(&key).await);
+        assert!(matches!(rx.recv().await, Some(ChannelFrame::Outbound(_))));
+        assert!(rx.recv().await.is_none(), "the session's queue ends");
+        assert!(!router.is_live(&key).await);
+        let (next, _next_rx) = mpsc::channel(4);
+        router.register(key.clone(), next.clone()).await;
+        assert!(
+            router.replay_since(&key, 0, &next).await.is_empty(),
+            "nothing kept for the account is sent to its next adapter"
+        );
+        assert!(
+            !router
+                .drop_account(&AccountKey::new("telegram", "other"))
+                .await
+        );
+    }
+
+    #[test]
+    fn accounts_dropped_or_given_another_token_end_their_sessions() {
+        let channels = |text: &str| GatewayConfig::from_toml(text).expect("config").channels;
+        let running = channels(
+            "[[channels.telegram.accounts]]
+id = \"kept\"
+adapter_token_ref = \"secret:channel:telegram:kept\"
+
+[[channels.telegram.accounts]]
+id = \"rotated\"
+adapter_token_ref = \"secret:channel:telegram:rotated\"
+
+[[channels.lark.accounts]]
+id = \"dropped\"
+adapter_token_ref = \"secret:channel:lark:dropped\"
+",
+        );
+        let next = channels(
+            "[[channels.telegram.accounts]]
+id = \"kept\"
+adapter_token_ref = \"secret:channel:telegram:kept\"
+dm_policy = \"open\"
+
+[[channels.telegram.accounts]]
+id = \"rotated\"
+adapter_token_ref = \"secret:channel:telegram:rotated-2\"
+
+[[channels.telegram.accounts]]
+id = \"added\"
+adapter_token_ref = \"secret:channel:telegram:added\"
+",
+        );
+        assert_eq!(
+            ended_accounts(&running, &next),
+            [
+                AccountKey::new("lark", "dropped"),
+                AccountKey::new("telegram", "rotated")
+            ]
+        );
+        assert!(ended_accounts(&next, &next).is_empty());
     }
 }
