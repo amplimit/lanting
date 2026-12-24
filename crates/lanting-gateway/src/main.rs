@@ -499,6 +499,13 @@ async fn serve() -> anyhow::Result<()> {
         .with_agents_memory(agents_cap)
         .with_db(db.clone());
     let channel_router_state = reload_handles.channel_router.clone();
+    // The chat apps the gateway keeps join config.toml's accounts (issue #519).
+    match channel_router::dashboard_accounts(&db).await {
+        Ok(accounts) => {
+            let _ = channel_router_state.swap_dashboard(accounts);
+        }
+        Err(e) => warn!(error = %e, "could not read the chat apps kept by the gateway"),
+    }
     channel_router::check(&channel_router_state.tables(), &db).await;
     let allowed_origins = reload_handles.allowed_origins.clone();
     let models = reload_handles.models.clone();
@@ -1010,6 +1017,32 @@ fn management() -> Router<AppState> {
         .route(
             "/settings/backups",
             get(api::update::backups).merge(post(api::update::back_up).layer(few_bytes())),
+        )
+        .route(
+            "/settings/chat-apps",
+            get(api::chat_apps::list).post(api::chat_apps::create),
+        )
+        .route(
+            "/settings/chat-apps/{channel}/{account}",
+            get(api::chat_apps::get)
+                .patch(api::chat_apps::update)
+                .delete(api::chat_apps::delete),
+        )
+        .route(
+            "/settings/chat-apps/{channel}/{account}/pause",
+            post(api::chat_apps::pause),
+        )
+        .route(
+            "/settings/chat-apps/{channel}/{account}/resume",
+            post(api::chat_apps::resume),
+        )
+        .route(
+            "/settings/chat-apps/{channel}/{account}/token",
+            post(api::chat_apps::regenerate_token),
+        )
+        .route(
+            "/settings/chat-apps/{channel}/{account}/secrets/{field}",
+            put(api::chat_apps::set_secret).layer(few_bytes()),
         )
         .route("/settings/login/on", post(api::login::turn_on))
         .route("/settings/login/off", post(api::login::turn_off))

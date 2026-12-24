@@ -80,7 +80,14 @@ pub async fn list(
 ) -> Result<Json<Vec<CredentialView>>, ApiError> {
     let creds =
         repo::list_for_scope(&state.db, CredentialScope::User, &user.id.to_string()).await?;
-    Ok(Json(creds.into_iter().map(CredentialView::from).collect()))
+    // A chat app's platform secrets are its own (issue #519).
+    Ok(Json(
+        creds
+            .into_iter()
+            .filter(|c| !crate::api::chat_apps::is_app_secret(&c.provider))
+            .map(CredentialView::from)
+            .collect(),
+    ))
 }
 
 pub async fn create(
@@ -93,6 +100,11 @@ pub async fn create(
     }
     if req.provider.is_empty() {
         return Err(ApiError::BadRequest("provider must be non-empty".into()));
+    }
+    if crate::api::chat_apps::is_app_secret(&req.provider) {
+        return Err(ApiError::BadRequest(
+            "a chat app's platform secrets are set on its own page (/settings/chat-apps)".into(),
+        ));
     }
 
     let owner = user.id.to_string();
@@ -217,7 +229,10 @@ async fn ensure_owner(
     let cred = repo::find_by_id(&state.db, id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    if cred.scope != CredentialScope::User || cred.scope_id != user.id.to_string() {
+    if cred.scope != CredentialScope::User
+        || cred.scope_id != user.id.to_string()
+        || crate::api::chat_apps::is_app_secret(&cred.provider)
+    {
         return Err(ApiError::NotFound);
     }
     Ok(cred)

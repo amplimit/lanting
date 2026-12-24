@@ -1090,6 +1090,7 @@ mod scope_tests {
                         account_id: "other".into(),
                     },
                 ],
+                ..Default::default()
             });
         let someone = lanting_db::repo::users::create(
             &state.db,

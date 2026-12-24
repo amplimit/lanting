@@ -12,6 +12,7 @@ pub mod agent_secrets;
 pub mod agents;
 pub mod audit;
 pub mod channel_access;
+pub mod channel_accounts;
 pub mod credential_usage;
 pub mod credentials;
 pub mod cron;

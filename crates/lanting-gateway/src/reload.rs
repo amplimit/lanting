@@ -312,7 +312,7 @@ impl ReloadHandles {
             images: Arc::new(ArcSwap::from_pointee(cfg.images.clone())),
             attachments: Arc::new(ArcSwap::from_pointee(cfg.attachments.clone())),
             channel_router: crate::channel_router::ChannelRouter::new(
-                crate::channel_router::effective(cfg),
+                crate::channel_router::of_config(cfg),
             ),
             db: None,
             endpoints: Arc::new(cfg.llm.endpoints.clone()),
@@ -460,7 +460,7 @@ impl ReloadHandles {
         if channel_accounts
             && let Some(tables) = self
                 .channel_router
-                .swap(crate::channel_router::effective(new))
+                .swap(crate::channel_router::of_config(new))
         {
             info!(
                 bindings = tables.bindings.len(),

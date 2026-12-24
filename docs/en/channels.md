@@ -30,6 +30,30 @@ An agent can only send through the channel accounts that `[[bindings]]` binds to
 
 An owner whose own chat-app account is only admitted is treated as someone else there: the agent's shell, file and memory tools wait for their approval, which they can give only in the web chat (see [Tools in other people's conversations](chats.md#tools-in-other-peoples-conversations)); nothing they say there changes the agent's memory; the admin commands (`/model`, ...) need `admins`, and even then the calls that wait for the owner (shell, files, memory, MCP) are approved only from the web chat; and those chats are not searched with their others nor listed in the web chat. So connect your own account from the agent's settings page (**chat apps** > **connect**), even when the bot already answers it: open the link shown, or send the bot `/start <code>` (a bare code connects only an account the bot does not answer yet; one it answers passes it on to the agent). It stays admitted as before. The **chat apps** section lists connected accounts only. `lanting access list` shows the senders let in by `allow_from` or an invite, with `linked="<name>"` beside those connected (an `open` account's senders are not listed).
 
+<a id="chat-apps-from-the-dashboard"></a>
+## Chat apps kept by the gateway
+
+Besides the accounts in config.toml, the gateway keeps chat apps that the operator connects through the management API (`/settings/chat-apps`, operator only; the dashboard page for it comes later), in its database. Both run side by side, and a change to either applies at once, without a restart: config.toml read again keeps the chat apps, and a chat app changed keeps config.toml's accounts.
+
+- **config.toml wins.** An account config.toml has is config.toml's. A chat app the gateway keeps under the same channel and id is listed with `shadowed: true` and does not run while config.toml has the account. Of config.toml's account, only `dm_policy` and `group_policy` change through this API, written to config.toml as the agent's page writes them (see [Who can reach a bot](#who-can-reach-a-bot)); the rest is changed in config.toml. A `[[bindings]]` entry for a chat app's account wins over the agent the chat app names.
+- **What a chat app is.** A `telegram`, `lark` (Lark or Feishu, over the long connection only) or `discord` account; an id of 1 to 64 lowercase letters, digits, `-` and `_`; the agent it is bound to; the policies a config.toml account has (`dm_policy`, `allow_from`, `group_policy`, `allow_groups`, `admins`, `bot_username`); and the platform's settings that are not secret (Lark: `app_id`, and `domain`, `lark` or `feishu`). The agent's page sets its policies as it does for config.toml's accounts, in the database.
+- **Its adapter token.** The gateway makes it and keeps it as the credential `channel:<kind>` / `<id>` (encrypted with `LANTING_AGE_KEY`, without which no chat app is made), so the adapter connects as config.toml's do. It is shown once, in the answer that made it. A new one, made on request, ends the session the old one let in, and the old one is refused.
+- **The platform's secrets** (Telegram's and Discord's `bot_token`, Lark's `app_secret`) are set one at a time and kept encrypted as `channel-app:<kind>` / `<id>.<field>`. No answer gives one back, only whether each is `set` or `missing`; they are not listed with the credentials (`GET /credentials`, `lanting credential list`), cannot be made or changed there, and never let an adapter in. Until the adapters take their settings from the gateway (later steps of #519), run the adapter with its own config file and the adapter token shown.
+- **Paused**, a chat app is not run: its adapter's session is closed and it is refused, and its messages are not routed, until it is resumed. Removed, its adapter token and secrets go too (a token one of config.toml's accounts uses stays).
+
+| Request | Does |
+|---------|------|
+| `GET /settings/chat-apps` | the kinds a chat app can be, with their settings and secrets; config.toml's accounts (`source: "config"`, `read_only: true`) and the chat apps (`source: "dashboard"`), each with whether an adapter is connected (`connected`), its secrets `set` or `missing`, `revision`, `paused`, `last_error` |
+| `POST /settings/chat-apps` | make a chat app: `channel`, `account_id`, and `agent_id`, the policies and `settings` as wanted; answers `{"chat_app", "adapter_token"}` (201); 409 when config.toml has the account or the chat app is there already |
+| `GET /settings/chat-apps/{channel}/{id}` | one: config.toml's account when it has it, else the chat app |
+| `PATCH /settings/chat-apps/{channel}/{id}` | change what is given; `settings` replaces them all, `null` clears `agent_id` or `bot_username`, and `revision`, given, refuses a change made from an older read (409) |
+| `POST .../pause`, `POST .../resume` | stop or start running it |
+| `PUT .../secrets/{field}` | `{"value": "..."}`, replacing what was set; answers `{"field", "state": "set", "revision"}` |
+| `POST .../token` | a new adapter token: answers `{"chat_app", "adapter_token"}` |
+| `DELETE /settings/chat-apps/{channel}/{id}` | remove it (204) |
+
+Each change is audited: `chat_app.created`, `chat_app.updated` (with the names of the fields changed), `chat_app.paused`, `chat_app.resumed`, `chat_app.secret.set` (with the field), `chat_app.token.regenerated` and `chat_app.deleted`; config.toml's policies as `channel_account.policy.changed`. No secret is ever in one. With `trust_header` on, nobody is the operator, and chat apps are config.toml's only.
+
 ## Chat commands
 
 A message that is only a command is answered by the gateway or the agent and never reaches the model, in a channel conversation and in the dashboard chat (where typing `/` lists them). `/name@botname` works too; an unknown command, or a command given words it does not take, gets a short answer saying so.

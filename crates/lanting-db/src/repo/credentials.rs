@@ -280,6 +280,19 @@ pub async fn update(
     find_by_id(pool, id).await?.ok_or(DbError::NotFound)
 }
 
+/// Replace the key of `id` with `api_key_ciphertext`, already encrypted.
+pub async fn set_key(pool: &SqlitePool, id: CredentialId, api_key_ciphertext: &[u8]) -> Result<()> {
+    let result = sqlx::query("UPDATE credentials SET api_key = ?1 WHERE id = ?2")
+        .bind(api_key_ciphertext)
+        .bind(id.to_string())
+        .execute(pool)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(DbError::NotFound);
+    }
+    Ok(())
+}
+
 pub async fn set_enabled(pool: &SqlitePool, id: CredentialId, enabled: bool) -> Result<()> {
     let result = sqlx::query("UPDATE credentials SET enabled = ?1 WHERE id = ?2")
         .bind(i32::from(enabled))
