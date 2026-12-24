@@ -745,8 +745,9 @@ pub(crate) mod tests {
             .clone()
     }
 
-    #[tokio::test]
-    async fn the_watcher_does_not_wake_itself() {
+    /// `install` adds the record of `video` beside that of `browser`: the
+    /// watcher sees it, then reads no more, as nothing changes.
+    async fn seen_and_read_no_more(install: impl FnOnce(&Host)) {
         let host = Host::new();
         host.install("browser", &record("browser", &[], None));
         let packs = host.packs();
@@ -754,7 +755,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         // One change, read once: the reading opens the directory and the
         // records, which must not count as another change.
-        host.install("video", &record("video", &[], None));
+        install(&host);
         tokio::time::timeout(Duration::from_secs(20), async {
             while names(&packs) != ["browser", "video"] {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -767,6 +768,23 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(packs.reads(), reads, "read again with nothing changed");
         watcher.abort();
+    }
+
+    #[tokio::test]
+    async fn the_watcher_does_not_wake_itself() {
+        seen_and_read_no_more(|host| host.install("video", &record("video", &[], None))).await;
+    }
+
+    #[tokio::test]
+    async fn the_watcher_sees_a_record_renamed_into_place() {
+        // Written beside it under another name, then renamed into place.
+        seen_and_read_no_more(|host| {
+            let part = host.dir().join(".video.tmp");
+            std::fs::write(&part, record("video", &[], None)).expect("part");
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644)).expect("mode");
+            std::fs::rename(&part, host.dir().join("video.toml")).expect("rename");
+        })
+        .await;
     }
 
     #[test]
@@ -907,6 +925,83 @@ pub(crate) mod tests {
         assert!(pack::resolve_mount(root, "/opt/lanting", host.owner()).is_err());
     }
 
+    #[test]
+    fn a_relative_link_beside_its_target_is_followed() {
+        // The video pack's layout: `ffmpeg` a link to the version installed.
+        let host = Host::new();
+        host.make("/opt/lanting/ffmpeg-9.0");
+        std::os::unix::fs::symlink("ffmpeg-9.0", host.at("/opt/lanting/ffmpeg")).expect("link");
+        let resolved = pack::resolve_mount(host.root.path(), "/opt/lanting/ffmpeg", host.owner())
+            .expect("resolved");
+        assert_eq!(resolved, host.at("/opt/lanting/ffmpeg-9.0"));
+    }
+
+    #[test]
+    fn links_in_a_cycle_or_too_many_are_refused() {
+        let host = Host::new();
+        let root = host.root.path();
+        let owner = host.owner();
+        std::os::unix::fs::symlink("b", host.at("/opt/lanting/a")).expect("link");
+        std::os::unix::fs::symlink("a", host.at("/opt/lanting/b")).expect("link");
+        let cycle = pack::resolve_mount(root, "/opt/lanting/a", owner).expect_err("cycle");
+        assert!(cycle.to_string().contains("symbolic links"), "{cycle}");
+
+        // `chain-0` to `chain-1` and so on to `chain-41`, a directory: 40
+        // links from `chain-1` are followed, 41 from `chain-0` are not.
+        host.make("/opt/lanting/chain-41");
+        for at in 0..41 {
+            std::os::unix::fs::symlink(
+                format!("chain-{}", at + 1),
+                host.at(&format!("/opt/lanting/chain-{at}")),
+            )
+            .expect("link");
+        }
+        assert_eq!(
+            pack::resolve_mount(root, "/opt/lanting/chain-1", owner).expect("40 links"),
+            host.at("/opt/lanting/chain-41")
+        );
+        let many = pack::resolve_mount(root, "/opt/lanting/chain-0", owner).expect_err("41 links");
+        assert!(many.to_string().contains("more than 40"), "{many}");
+    }
+
+    #[test]
+    fn a_file_is_no_directory_to_go_through() {
+        let host = Host::new();
+        host.make("/opt/lanting/node");
+        std::fs::write(host.at("/opt/lanting/file"), "x").expect("file");
+        // `file/..` is `/opt/lanting` by its letters, but no path at all.
+        let through =
+            pack::resolve_mount(host.root.path(), "/opt/lanting/file/../node", host.owner())
+                .expect_err("through a file");
+        assert_eq!(
+            through.kind(),
+            std::io::ErrorKind::NotADirectory,
+            "{through}"
+        );
+    }
+
+    #[test]
+    fn a_mount_below_a_directory_others_may_write_in_is_refused() {
+        // `/opt` open to all: whoever may write there could swap
+        // `/opt/lanting`, though the link points to a safe place.
+        let host = Host::new();
+        host.make("/usr/share/lanting/ffmpeg");
+        std::os::unix::fs::symlink(
+            host.at("/usr/share/lanting/ffmpeg"),
+            host.at("/opt/lanting/ffmpeg"),
+        )
+        .expect("link");
+        let root = host.root.path();
+        assert!(pack::resolve_mount(root, "/opt/lanting/ffmpeg", host.owner()).is_ok());
+        std::fs::set_permissions(host.at("/opt"), Permissions::from_mode(0o777)).expect("mode");
+        let open =
+            pack::resolve_mount(root, "/opt/lanting/ffmpeg", host.owner()).expect_err("open");
+        assert!(
+            open.to_string().contains("may be written by others"),
+            "{open}"
+        );
+    }
+
     #[tokio::test]
     async fn a_mount_through_a_directory_others_may_write_in_is_refused() {
         let host = Host::new();
@@ -936,22 +1031,23 @@ pub(crate) mod tests {
         .expect("mode");
         assert!(pack::resolve_mount(root, "/opt/lanting/shared/inner", owner).is_err());
 
-        // A link held in a directory others may write in, though it points
-        // somewhere safe.
+        // A link held in a directory others may write in, or in a directory
+        // of its own below one, though it points somewhere safe: whoever
+        // may write there could swap what holds the link.
         host.make("/opt/lanting/safe");
-        host.make("/opt/lanting/drop");
-        std::os::unix::fs::symlink(
-            host.at("/opt/lanting/safe"),
-            host.at("/opt/lanting/drop/link"),
-        )
-        .expect("link");
+        host.make("/opt/lanting/drop/inner");
+        for link in ["/opt/lanting/drop/link", "/opt/lanting/drop/inner/link"] {
+            std::os::unix::fs::symlink(host.at("/opt/lanting/safe"), host.at(link)).expect("link");
+        }
         std::fs::set_permissions(host.at("/opt/lanting/drop"), Permissions::from_mode(0o777))
             .expect("mode");
-        let linked = pack::resolve_mount(root, "/opt/lanting/drop/link", owner).expect_err("link");
-        assert!(
-            linked.to_string().contains("is a symbolic link"),
-            "{linked}"
-        );
+        for link in ["/opt/lanting/drop/link", "/opt/lanting/drop/inner/link"] {
+            let refused = pack::resolve_mount(root, link, owner).expect_err(link);
+            assert!(
+                refused.to_string().contains("may be written by others"),
+                "{refused}"
+            );
+        }
 
         host.install(
             "open",
