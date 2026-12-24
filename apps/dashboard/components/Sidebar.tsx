@@ -587,13 +587,14 @@ function SidebarLink({
   /** Narrowed to its icon from md up. */
   narrow: boolean;
 }) {
-  const active = pathname === href;
+  const here = pathname === href;
+  const active = here || (href !== "/" && pathname?.startsWith(`${href}/`) === true);
   return (
     <Link
       href={href}
       title={about ?? (narrow ? label : undefined)}
       aria-label={about && `${label}, ${about}`}
-      aria-current={active ? "page" : undefined}
+      aria-current={here ? "page" : active ? "true" : undefined}
       className={`flex items-center gap-2 rounded px-2 py-1.5 text-sm transition-colors hover:bg-purple-wash ${narrow ? "md:justify-center md:py-2" : ""}`}
       style={{
         backgroundColor: active ? ACTIVE_BG : undefined,
