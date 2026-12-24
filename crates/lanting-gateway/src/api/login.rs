@@ -1743,6 +1743,27 @@ mod tests {
         assert!(!refused.headers.contains_key(header::SET_COOKIE));
         let error = refused.body["error"].as_str().unwrap();
         assert!(error.contains("clear this site's cookies"), "{error}");
+        // So with two browser cookies: neither is taken, and each sign-in
+        // would be a new browser that pushes the older ones out.
+        let browsers = Page {
+            app: anyone.app.clone(),
+            cookie: Some("__Secure-lanting_browser=a; __Secure-lanting_browser=b".into()),
+        };
+        assert_eq!(
+            info(&browsers).await,
+            json!({ "login": true, "two_sessions": true })
+        );
+        let refused = under(
+            &browsers,
+            Method::POST,
+            "/api/login",
+            "/schen",
+            local,
+            json!({ "name": "ada", "password": PASSWORD }),
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(!refused.headers.contains_key(header::SET_COOKIE));
         // Who is signed in shows, by the name they signed in with.
         let me = under(&schen, Method::GET, "/api/me", "/schen", local, Value::Null).await;
         assert_eq!(me.body["name"], "ada");

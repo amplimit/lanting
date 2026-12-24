@@ -350,12 +350,16 @@ pub fn browser_token<'a>(headers: &'a HeaderMap, state: &AppState) -> Option<&'a
         .or_else(|| named(headers, "", BROWSER_COOKIE).filter(|_| !secure))
 }
 
-/// Whether the browser sends two session cookies of the name this path's
-/// has, so that neither is taken (see `named`): signing in again does not
-/// help, clearing this site's cookies does.
+/// Whether the browser sends two session cookies, or two browser cookies, of
+/// the name this path's has, so that neither is taken (see `named`): signing
+/// in again does not help (without the browser's own, each sign-in would be
+/// a new browser and push older ones out), clearing this site's cookies does.
 pub fn two_sessions(headers: &HeaderMap) -> bool {
     let prefix = https_prefix(headers);
-    prefix == SECURE && values(headers, prefix, COOKIE).nth(1).is_some()
+    prefix == SECURE
+        && [COOKIE, BROWSER_COOKIE]
+            .into_iter()
+            .any(|name| values(headers, prefix, name).nth(1).is_some())
 }
 
 /// How the names of cookies set over https start, at this request's path.
@@ -752,8 +756,13 @@ mod tests {
         let doubled = "__Secure-lanting_session=a; x=y; __Secure-lanting_session=b";
         assert!(two(doubled, Some("/schen")));
         assert!(!two("__Secure-lanting_session=b", Some("/schen")));
-        let browsers = "__Secure-lanting_browser=a; __Secure-lanting_session=b; lanting_session=c";
-        assert!(!two(browsers, Some("/schen")), "of the session alone");
+        let one_each = "__Secure-lanting_browser=a; __Secure-lanting_session=b; lanting_session=c";
+        assert!(!two(one_each, Some("/schen")), "one of each name");
+        let browsers = "__Secure-lanting_browser=a; __Secure-lanting_session=b; \
+                        __Secure-lanting_browser=c";
+        assert!(two(browsers, Some("/schen")), "two browser cookies");
+        let plain = "__Secure-lanting_browser=a; lanting_browser=c";
+        assert!(!two(plain, Some("/schen")), "another name");
         // At the root the `__Host-` one is taken, and only this host sets it.
         assert!(!two(doubled, None));
         let hosts = "__Host-lanting_session=a; __Host-lanting_session=b";
