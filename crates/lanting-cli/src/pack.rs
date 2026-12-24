@@ -5,20 +5,25 @@
 //! (`lanting-pack-<name>-<version>.tar.gz`, with its `.sha256` and its
 //! minisign `.minisig`), or a `.tar.gz` someone brings, with those beside
 //! it if they have them. Its archive is checked against the checksum and
-//! its signature verified with a key Lanting ships ([`crate::signature`]);
-//! one not verified is installed only with `--unsigned-ok`. It is unpacked
+//! its signature verified with a key Lanting ships ([`crate::signature`]).
+//! One not verified is installed only with `--unsigned-ok`, before anything
+//! of it is unpacked: a file, or an official release while Lanting ships no
+//! release key; never over a version that verified. It is unpacked
 //! (directories and regular files only) into a directory beside the packs,
 //! its `pack.toml` checked, and what the manifest asks for shown and agreed
 //! to. Then its files are put in [`FILES_DIR`]`/<name>` in one rename (in
 //! place of the files of the version before, in one exchange), its
-//! installer runs as root from there, and its record is written
-//! ([`InstalledPack`], in [`REGISTRY_DIR`]). An installer that fails leaves
-//! the pack as it was: the files of the version before put back, the
-//! directories it made in the pack's mounts removed, no record written.
+//! installer runs as root from there (umask 0022, an environment of its
+//! own, at most [`SCRIPT_TIMEOUT`]), and its record is written
+//! ([`InstalledPack`], in [`REGISTRY_DIR`]). An installer that fails, or a
+//! record that cannot be written, leaves the pack as it was: the files of
+//! the version before put back, the directories made in the pack's mounts
+//! removed, the record the one before, or none.
 //!
 //! One `lanting pack` changes packs at a time: it holds a lock on
 //! [`LOCK_FILE`] in [`FILES_DIR`], as `lanting update` holds one beside the
-//! binaries.
+//! binaries, once it has checked that [`FILES_DIR`] and the directory it is
+//! in are root's and written by root only.
 
 use std::collections::BTreeSet;
 use std::ffi::CString;
@@ -69,6 +74,24 @@ const LOCK_FILE: &str = ".lanting-pack.flock";
 /// How long `lanting pack` waits for the lock.
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 
+/// How long a pack's installer or uninstaller may run: then it is stopped,
+/// with all it started, and an installer's pack put back as it was.
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// The `PATH` of a pack's installer and uninstaller.
+const SCRIPT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Variables of `lanting pack`'s own environment its scripts get too, when
+/// set: what they need to download through a proxy.
+const SCRIPT_PASSED: [&str; 6] = [
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+];
+
 /// The machine packs are installed on: `/`, or in tests a directory
 /// standing in for it.
 #[derive(Debug, Clone)]
@@ -76,8 +99,11 @@ pub struct Machine {
     root: PathBuf,
     /// Whether the commands need root, and give what they write to root.
     as_root: bool,
-    /// Variables installers and uninstallers get, besides the environment.
+    /// Variables installers and uninstallers get besides their own
+    /// ([`script_env`]): in tests, where the machine is.
     env: Vec<(String, String)>,
+    /// How long an installer or uninstaller may run ([`SCRIPT_TIMEOUT`]).
+    script_timeout: Duration,
     /// The minisign keys signatures are verified with.
     keys: Vec<String>,
     /// The packs taken by name: names and repositories, as [`OFFICIAL`].
@@ -155,6 +181,22 @@ struct Candidate {
     fetched: Fetched,
 }
 
+/// A pack's files put in place, its install not finished: what
+/// [`Machine::put_back`] needs to undo it.
+#[derive(Debug)]
+struct Placed<'a> {
+    name: &'a str,
+    /// Where the files were unpacked: those of the version before, once
+    /// `exchanged`.
+    stage: tempfile::TempDir,
+    target: &'a Path,
+    exchanged: bool,
+    /// The pack's mounts that were not there before.
+    made: &'a [String],
+    /// The settings files, as they were.
+    kept: &'a [(String, Vec<u8>)],
+}
+
 impl Machine {
     /// This machine.
     pub fn system() -> Self {
@@ -162,6 +204,7 @@ impl Machine {
             root: PathBuf::from("/"),
             as_root: true,
             env: Vec::new(),
+            script_timeout: SCRIPT_TIMEOUT,
             keys: signature::TRUSTED_KEYS
                 .iter()
                 .map(|key| (*key).to_string())
@@ -210,11 +253,71 @@ impl Machine {
         Ok(())
     }
 
-    /// The lock of `lanting pack`, [`FILES_DIR`] made first if need be.
+    /// The lock of `lanting pack`, taken once [`FILES_DIR`] and the
+    /// directory it is in are made if need be and checked ([`Self::own_dir`]),
+    /// with the umask of the process 0022: what it and the scripts it runs
+    /// make is not writable by others.
     fn lock(&self) -> anyhow::Result<Lock> {
+        // SAFETY: umask has no preconditions and cannot fail.
+        unsafe { libc::umask(0o022) };
         let files = self.files();
-        make_dir(&files)?;
+        let within = files
+            .parent()
+            .ok_or_else(|| anyhow!("{} is in no directory", files.display()))?;
+        if let Some(above) = within.parent() {
+            make_dir(above)?;
+        }
+        self.own_dir(within)?;
+        self.own_dir(&files)?;
         Lock::take(&files.join(LOCK_FILE), "lanting pack", LOCK_WAIT)
+    }
+
+    /// Make `dir` if it is missing, mode 0755, root's; then refuse it unless
+    /// it is a directory, not a link, root's (in tests, this user's), and
+    /// writable by nobody else: the files of the packs are kept in it, and
+    /// their scripts run from it as root.
+    fn own_dir(&self, dir: &Path) -> anyhow::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+        match std::fs::DirBuilder::new().mode(0o755).create(dir) {
+            Ok(()) => {
+                if self.as_root {
+                    std::os::unix::fs::lchown(dir, Some(0), Some(0))
+                        .with_context(|| format!("giving {} to root", dir.display()))?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("making {}", dir.display())),
+        }
+        let meta =
+            std::fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
+        let owner = if self.as_root {
+            0
+        } else {
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            unsafe { libc::geteuid() }
+        };
+        let why = if meta.file_type().is_symlink() {
+            Some("a link")
+        } else if !meta.is_dir() {
+            Some("not a directory")
+        } else if meta.uid() != owner {
+            Some("not root's")
+        } else if meta.mode() & 0o022 != 0 {
+            Some("writable by others than root")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            bail!(
+                "{} is {why}: the files of the packs are kept there and their installers run \
+                 from there as root, so it must be a directory of root's that only root writes \
+                 (chown root:root and chmod 755 it, once you know why it is not): refusing to \
+                 go on",
+                dir.display()
+            );
+        }
+        Ok(())
     }
 
     /// The pack `name` is: one of `Machine::official` also by its
@@ -369,7 +472,14 @@ impl Machine {
             .to_str()
             .ok_or_else(|| anyhow!("{} is not a path of UTF-8", absolute.display()))?
             .to_string();
-        let file = std::fs::File::open(&absolute).with_context(|| format!("opening {shown}"))?;
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&absolute)
+                .with_context(|| format!("opening {shown}"))?
+        };
         let meta = file.metadata()?;
         if !meta.is_file() {
             bail!("{shown} is not a file");
@@ -381,15 +491,14 @@ impl Machine {
         file.take(MAX_ARCHIVE_BYTES + 1)
             .read_to_end(&mut archive)
             .with_context(|| format!("reading {shown}"))?;
+        if archive.len() as u64 > MAX_ARCHIVE_BYTES {
+            bail!("{shown} is larger than a pack's archive can be");
+        }
         let beside = |extension: &str| -> anyhow::Result<Option<String>> {
-            let path = format!("{shown}.{extension}");
-            match std::fs::read(&path) {
-                Ok(bytes) if bytes.len() as u64 <= MAX_SIDE_BYTES => {
-                    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
-                }
-                Ok(_) => bail!("{path} is larger than it can be"),
+            let path = PathBuf::from(format!("{shown}.{extension}"));
+            match std::fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e).with_context(|| format!("reading {path}")),
+                _ => read_regular(&path, MAX_SIDE_BYTES).map(Some),
             }
         };
         if let Some(sums) = beside("sha256")? {
@@ -449,23 +558,48 @@ impl Machine {
         })
     }
 
+    /// Refuse `fetched` unless its signature verified or `unsigned_ok` lets
+    /// it in, which it does for a pack's file, and for an official release
+    /// only while this Lanting has no release key ([`signature::TRUSTED_KEYS`]
+    /// empty). Checked before anything of it is unpacked or read.
+    fn may_install(&self, fetched: &Fetched, unsigned_ok: bool) -> anyhow::Result<()> {
+        let Checked::Unverified(why) = &fetched.checked else {
+            return Ok(());
+        };
+        let release = matches!(fetched.source, PackSource::Release { .. });
+        if release && !self.keys.is_empty() {
+            bail!(
+                "{why}: an official release is installed only when its signature verifies with a \
+                 key this Lanting ships, --unsigned-ok or not: refusing it"
+            );
+        }
+        let until = if release {
+            " That lasts only until a release of Lanting ships its release key: from then on an \
+             official release that does not verify is refused, --unsigned-ok or not."
+        } else {
+            ""
+        };
+        if !unsigned_ok {
+            bail!(
+                "{why}: not installed. --unsigned-ok installs it all the same, if you trust where \
+                 it came from: its installer runs as root.{until}"
+            );
+        }
+        if release {
+            eprintln!("warning: {why}: going on, as --unsigned-ok asks.{until}");
+        }
+        Ok(())
+    }
+
     /// Show what `candidate` asks for and, once agreed to (or with `yes`),
-    /// install it over `previous`. One not verified needs `unsigned_ok`.
+    /// install it over `previous`: never one not verified over one that was.
     fn offer(
         &self,
         candidate: Candidate,
         previous: Option<&InstalledPack>,
-        unsigned_ok: bool,
         yes: bool,
     ) -> anyhow::Result<()> {
-        if let Checked::Unverified(why) = &candidate.fetched.checked
-            && !unsigned_ok
-        {
-            bail!(
-                "{why}: not installed. --unsigned-ok installs it all the same, if you trust where \
-                 it came from: its installer runs as root"
-            );
-        }
+        keeps_verified(&candidate.fetched.checked, previous)?;
         let name = candidate.manifest.name.clone();
         let version = candidate.manifest.version.clone();
         print!("{}", describe(&candidate, previous, &self.files_of(&name)));
@@ -516,7 +650,8 @@ impl Machine {
 
     /// Install `candidate` over `previous`: its files in place, its
     /// installer run, the settings files kept, its record written. An
-    /// installer that fails leaves the pack as it was.
+    /// installer that fails, or a record that cannot be written, leaves the
+    /// pack as it was ([`Self::put_back`]).
     fn apply(
         &self,
         candidate: Candidate,
@@ -542,24 +677,18 @@ impl Machine {
         let target = self.files_of(&name);
         set_mode(stage.path(), 0o755)?;
         let exchanged = place(stage.path(), &target)?;
+        let placed = Placed {
+            name: &name,
+            stage,
+            target: &target,
+            exchanged,
+            made: &made,
+            kept: &kept,
+        };
         if let Some(installer) = &manifest.installer
             && let Err(e) = self.run_script(&target, installer, "installer")
         {
-            let undone = self.undo(stage.path(), &target, exchanged, &made, &kept);
-            return Err(match undone {
-                Ok(()) if exchanged => e.context(format!(
-                    "{name} is not updated: the files of {name} as it was are back, and the directories its \
-                     installer made in the pack's mounts removed; what else it changed is not \
-                     undone"
-                )),
-                Ok(()) => e.context(format!(
-                    "{name} is not installed: the directories its installer made in the pack's \
-                     mounts are removed; what else it changed is not undone"
-                )),
-                Err(again) => e.context(format!(
-                    "{name} is not installed, and undoing it failed: {again:#}"
-                )),
-            });
+            return Err(self.put_back(e, placed));
         }
         let mut warning = None;
         if let Err(e) = self.write_settings(&kept) {
@@ -578,48 +707,127 @@ impl Machine {
             owned_mounts: owned,
             manifest,
         };
-        self.write_record(&record)?;
+        if let Err(e) = self.write_record(&record) {
+            return Err(self.put_back(
+                e.context("its installer ran, but its record could not be written"),
+                placed,
+            ));
+        }
         // What was at the target before, now at the stage's path, goes with it.
-        drop(stage);
+        drop(placed.stage);
         if let Some(warning) = warning {
             eprintln!("warning: {warning}");
         }
         Ok(record)
     }
 
-    /// Put the pack back as it was after its installer failed: the files of
-    /// the version before back (`exchanged`), or none; the directories
-    /// `made`, not there before, removed; the settings files as `kept`.
-    fn undo(
-        &self,
-        stage: &Path,
-        target: &Path,
-        exchanged: bool,
-        made: &[String],
-        kept: &[(String, Vec<u8>)],
-    ) -> anyhow::Result<()> {
-        if exchanged {
-            exchange(stage, target)?;
+    /// Put the pack back as it was once `failed` stopped its install: the
+    /// files of the version before back (exchanged again) or the new ones
+    /// removed, the directories made in its mounts removed, its settings
+    /// files as they were; its record is the one before, or none. What
+    /// `failed` is said with, then: what was done, or, when that fails too,
+    /// what is where and how to finish by hand, the files of the version
+    /// before kept.
+    fn put_back(&self, failed: anyhow::Error, placed: Placed<'_>) -> anyhow::Error {
+        let Placed {
+            name,
+            stage,
+            target,
+            exchanged,
+            made,
+            kept,
+        } = placed;
+        let files_back = if exchanged {
+            exchange(stage.path(), target)
         } else {
             std::fs::remove_dir_all(target)
-                .with_context(|| format!("removing {}", target.display()))?;
+                .with_context(|| format!("removing {}", target.display()))
+        };
+        if let Err(again) = files_back {
+            let how = if exchanged {
+                let old = stage.keep();
+                format!(
+                    "the files of {name} as it was are in {old}, the new ones in {target}, and its \
+                     record is the one before: put them back by hand (sudo mv -T {target} \
+                     {old}.new && sudo mv -T {old} {target} && sudo rm -rf {old}.new)",
+                    old = old.display(),
+                    target = target.display(),
+                )
+            } else {
+                format!(
+                    "no record is written, but its files are in {target}: remove them (sudo rm \
+                     -rf {target}) and what its installer made in {}",
+                    made.join(", "),
+                    target = target.display(),
+                )
+            };
+            return failed.context(format!(
+                "{name} is not {}, and putting it back as it was failed ({again:#}): {how}",
+                if exchanged { "updated" } else { "installed" }
+            ));
         }
-        for path in made {
-            self.delete_mount(path)?;
+        let rest = made
+            .iter()
+            .try_for_each(|path| self.delete_mount(path))
+            .and_then(|()| self.write_settings(kept));
+        let not = if exchanged {
+            "not updated: the files of the version before are back, its record the one before"
+        } else {
+            "not installed: its files are removed, no record is written"
+        };
+        match rest {
+            Ok(()) => failed.context(format!(
+                "{name} is {not}, and the directories made in the pack's mounts removed; what else \
+                 its installer changed is not undone"
+            )),
+            Err(again) => failed.context(format!(
+                "{name} is {not}, but the rest of putting it back failed ({again:#}): see to the \
+                 directories made in its mounts ({}) and its settings files by hand",
+                made.join(", ")
+            )),
         }
-        self.write_settings(kept)
     }
 
-    /// Run the pack's `script` (its `what`, `installer`) as this process
-    /// runs, from its files at `dir`, with no input.
+    /// Run the pack's `script` (its `what`, `installer`) from its files at
+    /// `dir`, with no input, in a process group of its own, its environment
+    /// only [`script_env`] and `Machine::env`. Stopped, with all its group,
+    /// after `Machine::script_timeout`.
     fn run_script(&self, dir: &Path, script: &str, what: &str) -> anyhow::Result<()> {
+        use std::os::unix::process::CommandExt as _;
+
         println!("Running its {what}, {script}…");
-        let status = std::process::Command::new(dir.join(script))
+        let mut child = std::process::Command::new(dir.join(script))
             .current_dir(dir)
+            .env_clear()
+            .envs(script_env())
             .envs(self.env.iter().map(|(key, value)| (key, value)))
             .stdin(std::process::Stdio::null())
-            .status()
+            .process_group(0)
+            .spawn()
             .with_context(|| format!("running its {what} {script}"))?;
+        let until = std::time::Instant::now() + self.script_timeout;
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .with_context(|| format!("waiting for its {what} {script}"))?
+            {
+                break status;
+            }
+            if std::time::Instant::now() >= until {
+                if let Ok(group) = libc::pid_t::try_from(child.id()) {
+                    // SAFETY: killpg has no preconditions; the group is the
+                    // child's own, made for it (process_group(0)).
+                    unsafe { libc::killpg(group, libc::SIGKILL) };
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "its {what} {script} did not finish in {}: it was stopped, with all it started",
+                    shown_duration(self.script_timeout)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
         if !status.success() {
             bail!("its {what} {script} failed ({status})");
         }
@@ -661,7 +869,8 @@ impl Machine {
     /// Write `record` in one rename, mode 0644, root's, in a directory of
     /// root's that only root writes (0755): as the gateway reads records.
     /// The file written first is `.<name>.toml.part`, which the gateway
-    /// does not take for a record.
+    /// does not take for a record. An error only when the record is not in
+    /// place: the one before is there still, or none.
     fn write_record(&self, record: &InstalledPack) -> anyhow::Result<()> {
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
@@ -695,13 +904,21 @@ impl Machine {
                 std::os::unix::fs::fchown(&file, Some(0), Some(0))?;
             }
             drop(file);
-            std::fs::rename(&fresh, &path)?;
-            std::fs::File::open(&dir)?.sync_all()
+            std::fs::rename(&fresh, &path)
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&fresh);
         }
-        written.with_context(|| format!("writing {}", path.display()))
+        written.with_context(|| format!("writing {}", path.display()))?;
+        // The record is in place: one not yet on disk is said, not undone.
+        if let Err(e) = std::fs::File::open(&dir).and_then(|d| d.sync_all()) {
+            eprintln!(
+                "warning: {} is written, but syncing {} failed: {e}",
+                path.display(),
+                dir.display()
+            );
+        }
+        Ok(())
     }
 
     /// Delete the mount `path` (absolute, as a manifest has it): a
@@ -734,6 +951,51 @@ impl Machine {
             Ok(_) => std::fs::remove_file(&target)
                 .with_context(|| format!("removing {}", target.display())),
         }
+    }
+}
+
+/// Refuse what `checked` shows when it is not verified and `previous`, the
+/// version installed, was: a pack verified is replaced only by one that is,
+/// whatever `--unsigned-ok` says.
+fn keeps_verified(checked: &Checked, previous: Option<&InstalledPack>) -> anyhow::Result<()> {
+    if let (Checked::Unverified(why), Some(previous)) = (checked, previous)
+        && let Signature::Verified { key_id } = &previous.signature
+    {
+        let name = &previous.manifest.name;
+        bail!(
+            "{why}: {name} {} is installed, and its signature verified (key {key_id}): a pack \
+             verified is not replaced by one that is not, --unsigned-ok or not. Remove it first \
+             (sudo lanting pack remove {name}) if you mean to install this one",
+            previous.manifest.version
+        );
+    }
+    Ok(())
+}
+
+/// The environment of a pack's installer and uninstaller, besides
+/// `Machine::env`: [`SCRIPT_PATH`], root's home, the C locale, and those of
+/// [`SCRIPT_PASSED`] that are set.
+fn script_env() -> Vec<(String, String)> {
+    let mut env = vec![
+        ("PATH".to_string(), SCRIPT_PATH.to_string()),
+        ("HOME".to_string(), "/root".to_string()),
+        ("LANG".to_string(), "C".to_string()),
+    ];
+    for key in SCRIPT_PASSED {
+        if let Ok(value) = std::env::var(key) {
+            env.push((key.to_string(), value));
+        }
+    }
+    env
+}
+
+/// `duration` in minutes, or seconds when not whole minutes.
+fn shown_duration(duration: Duration) -> String {
+    match duration.as_secs() {
+        60 => "a minute".to_string(),
+        s if s > 60 && s.is_multiple_of(60) => format!("{} minutes", s / 60),
+        1 => "a second".to_string(),
+        s => format!("{s} seconds"),
     }
 }
 
@@ -1459,6 +1721,10 @@ pub async fn install(
         }
         Wanted::File(path) => machine.read_archive(path)?,
     };
+    machine.may_install(&fetched, unsigned_ok)?;
+    if let Wanted::Release { name, .. } = &wanted {
+        keeps_verified(&fetched.checked, machine.record(name)?.as_ref())?;
+    }
     let candidate = machine.prepare(fetched)?;
     let name = candidate.manifest.name.clone();
     let previous = machine.record(&name)?;
@@ -1474,7 +1740,7 @@ pub async fn install(
             );
         }
     }
-    machine.offer(candidate, previous.as_ref(), unsigned_ok, yes)
+    machine.offer(candidate, previous.as_ref(), yes)
 }
 
 /// `lanting pack update`: install the newer release of the installed pack
@@ -1561,8 +1827,10 @@ impl Machine {
                 Some(tag.trim_start_matches('v')),
             )
             .await?;
+        self.may_install(&fetched, unsigned_ok)?;
+        keeps_verified(&fetched.checked, Some(record))?;
         let candidate = self.prepare(fetched)?;
-        self.offer(candidate, Some(record), unsigned_ok, yes)
+        self.offer(candidate, Some(record), yes)
     }
 }
 
@@ -1647,16 +1915,26 @@ pub fn remove(machine: &Machine, name: &str, yes: bool) -> anyhow::Result<()> {
             ),
         }
     }
+    // Another pack whose mount is one this one installed, or within it,
+    // sees what this one installed: this one goes after it. One whose
+    // mount holds this one's does not stop it (the two would wait for each
+    // other); the mount is left then ([`InstalledPack::removable_mounts`]).
     for path in &record.owned_mounts {
-        if let Some(other) = others
-            .iter()
-            .find(|other| other.manifest.mounts.iter().any(|m| m.path == *path))
-        {
-            bail!(
-                "{} has {path} too, which {name} installed: remove {} first",
-                other.manifest.name,
-                other.manifest.name
-            );
+        for other in &others {
+            if let Some(theirs) = other
+                .manifest
+                .mounts
+                .iter()
+                .find(|m| Path::new(&m.path).starts_with(path))
+            {
+                let other = &other.manifest.name;
+                let how = if theirs.path == *path {
+                    format!("{path} too")
+                } else {
+                    format!("{}, within {path}", theirs.path)
+                };
+                bail!("{other} has {how}, which {name} installed: remove {other} first");
+            }
         }
     }
     let mounts = record.removable_mounts(&others);
@@ -1726,6 +2004,7 @@ mod tests {
             root: dir.to_path_buf(),
             as_root: false,
             env: vec![("PACK_TEST_ROOT".into(), dir.display().to_string())],
+            script_timeout: SCRIPT_TIMEOUT,
             keys: vec![signature::TEST_KEY.to_string()],
             official: vec![("demo".into(), "amplimit/lanting-pack-demo".into())],
             lanting: "0.4.3".into(),
@@ -1932,9 +2211,71 @@ mod tests {
         let err = install_file(&machine, &signed, false).await.unwrap_err();
         assert!(err.to_string().contains("no release key yet"), "{err}");
 
+        // Refused before anything of it is read: not even an archive.
+        let junk = file(files.path(), "junk.tar.gz", b"not a pack");
+        let err = install_file(&machine, &junk, false).await.unwrap_err();
+        assert!(err.to_string().contains("--unsigned-ok"), "{err:#}");
+        let err = install_file(&machine, &junk, true).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("reading the archive"),
+            "{err:#}"
+        );
+
         install_file(&machine, &path, true).await.unwrap();
         let record = machine.record("demo").unwrap().unwrap();
         assert_eq!(record.signature, Signature::Unsigned);
+    }
+
+    #[tokio::test]
+    async fn a_pack_verified_is_not_replaced_by_one_that_is_not() {
+        let host = tempfile::tempdir().unwrap();
+        let machine = machine_in(host.path());
+        let files = tempfile::tempdir().unwrap();
+        let signed = file(files.path(), "demo-0.1.0.tar.gz", SIGNED);
+        file(
+            files.path(),
+            "demo-0.1.0.tar.gz.minisig",
+            SIGNATURE.as_bytes(),
+        );
+        install_file(&machine, &signed, false).await.unwrap();
+        let newer = file(files.path(), "demo-0.2.0.tar.gz", &demo("0.2.0", ""));
+        let err = install_file(&machine, &newer, true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("its signature verified (key")
+                && err.to_string().contains("--unsigned-ok or not"),
+            "{err}"
+        );
+        let record = machine.record("demo").unwrap().unwrap();
+        assert_eq!(record.manifest.version, "0.1.0");
+        assert_eq!(
+            log(host.path()),
+            "installed 0.1.0\n",
+            "no installer of 0.2.0 ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_checksum_or_signature_beside_a_file_is_read_as_a_regular_file_only() {
+        let host = tempfile::tempdir().unwrap();
+        let machine = machine_in(host.path());
+        let files = tempfile::tempdir().unwrap();
+        let path = file(files.path(), "demo.tar.gz", SIGNED);
+        let real = file(files.path(), "real.minisig", SIGNATURE.as_bytes());
+        std::os::unix::fs::symlink(&real, files.path().join("demo.tar.gz.minisig")).unwrap();
+        let err = install_file(&machine, &path, true).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("demo.tar.gz.minisig"),
+            "{err:#}"
+        );
+        std::fs::remove_file(files.path().join("demo.tar.gz.minisig")).unwrap();
+        file(
+            files.path(),
+            "demo.tar.gz.sha256",
+            "0".repeat(MAX_SIDE_BYTES as usize + 1).as_bytes(),
+        );
+        let err = install_file(&machine, &path, true).await.unwrap_err();
+        assert!(format!("{err:#}").contains("larger than"), "{err:#}");
+        assert!(machine.record("demo").unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2180,6 +2521,31 @@ mod tests {
             host.path().join("opt/lanting/demo").is_dir(),
             "not the other's"
         );
+
+        // One with a mount within the demo's: the demo is not removed first;
+        // that one is, its mount left, as it is within the demo's.
+        let inner_manifest = "name = \"inner\"\nversion = \"1.0.0\"\nlanting = \"0.4.0\"\n\
+                              description = { en = \"Within.\" }\n\
+                              [[mounts]]\npath = \"/opt/lanting/demo/inner\"\n";
+        let inner = file(
+            files.path(),
+            "inner.tar.gz",
+            &archive(&[("pack.toml", inner_manifest.as_bytes(), 0o644)]),
+        );
+        install_file(&machine, &inner, true).await.unwrap();
+        let err = remove(&machine, "demo", true).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "inner has /opt/lanting/demo/inner, within /opt/lanting/demo, which demo installed"
+            ),
+            "{err}"
+        );
+        std::fs::create_dir(host.path().join("opt/lanting/demo/inner")).unwrap();
+        remove(&machine, "inner", true).unwrap();
+        assert!(
+            host.path().join("opt/lanting/demo/inner").is_dir(),
+            "within the demo's: not deleted with the inner pack"
+        );
         remove(&machine, "lanting-pack-demo", true).unwrap();
         assert_eq!(log(host.path()), "installed 0.1.0\nremoved\n");
         assert!(machine.record("demo").unwrap().is_none());
@@ -2187,6 +2553,160 @@ mod tests {
         assert!(!host.path().join("opt/lanting/demo").exists());
         let err = remove(&machine, "demo", true).unwrap_err();
         assert!(err.to_string().contains("not installed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_written_leaves_the_pack_as_it_was() {
+        let host = tempfile::tempdir().unwrap();
+        let machine = machine_in(host.path());
+        let files = tempfile::tempdir().unwrap();
+        let first = file(files.path(), "demo-0.1.0.tar.gz", &demo("0.1.0", ""));
+
+        // First installed: its files and the directory its installer made
+        // removed, as no record says they are there.
+        let in_the_way = machine.registry().join(".demo.toml.part");
+        std::fs::create_dir_all(&in_the_way).unwrap();
+        let err = install_file(&machine, &first, true).await.unwrap_err();
+        let said = format!("{err:#}");
+        assert!(
+            said.contains("record could not be written") && said.contains("not installed"),
+            "{said}"
+        );
+        assert!(!machine.files_of("demo").exists());
+        assert!(!host.path().join("opt/lanting/demo").exists());
+        std::fs::remove_dir(&in_the_way).unwrap();
+
+        install_file(&machine, &first, true).await.unwrap();
+        let settings = host.path().join("opt/lanting/demo/settings.conf");
+        std::fs::write(&settings, "level=6\n").unwrap();
+
+        // Updated: the files of 0.1.0 back, as its record says.
+        std::fs::create_dir(&in_the_way).unwrap();
+        let second = file(files.path(), "demo-0.2.0.tar.gz", &demo("0.2.0", ""));
+        let err = install_file(&machine, &second, true).await.unwrap_err();
+        let said = format!("{err:#}");
+        assert!(
+            said.contains("record could not be written") && said.contains("not updated"),
+            "{said}"
+        );
+        let record = machine.record("demo").unwrap().unwrap();
+        assert_eq!(record.manifest.version, "0.1.0");
+        let unpacked = std::fs::read_to_string(machine.files_of("demo").join("pack.toml")).unwrap();
+        assert!(unpacked.contains("version = \"0.1.0\""));
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "level=6\n");
+        let leftovers: Vec<_> = std::fs::read_dir(machine.files())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != LOCK_FILE)
+            .collect();
+        assert_eq!(leftovers, ["demo"], "no stage left behind");
+    }
+
+    #[tokio::test]
+    async fn the_packs_files_are_kept_only_where_root_alone_writes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let host = tempfile::tempdir().unwrap();
+        let machine = machine_in(host.path());
+        let files = tempfile::tempdir().unwrap();
+        let path = file(files.path(), "demo.tar.gz", &demo("0.1.0", ""));
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        let within = machine.files().parent().unwrap().to_path_buf();
+
+        drop(machine.lock().unwrap());
+        assert_eq!(mode(&within), 0o755);
+        assert_eq!(mode(&machine.files()), 0o755);
+
+        let refused = async |says: &str| {
+            let err = install_file(&machine, &path, true).await.unwrap_err();
+            assert!(format!("{err:#}").contains(says), "{err:#}, not {says}");
+            assert!(machine.record("demo").unwrap().is_none());
+            assert_eq!(log(host.path()), "", "nothing ran");
+        };
+        set_mode(&machine.files(), 0o775).unwrap();
+        refused("writable by others than root").await;
+        set_mode(&machine.files(), 0o755).unwrap();
+        set_mode(&within, 0o757).unwrap();
+        refused("writable by others than root").await;
+        set_mode(&within, 0o755).unwrap();
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::remove_dir_all(machine.files()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), machine.files()).unwrap();
+        refused("is a link").await;
+        std::fs::remove_file(machine.files()).unwrap();
+        std::fs::write(machine.files(), "x").unwrap();
+        refused("not a directory").await;
+        std::fs::remove_file(machine.files()).unwrap();
+
+        install_file(&machine, &path, true).await.unwrap();
+    }
+
+    /// A pack `probe`, whose installer is `setup`.
+    fn probe(setup: &str) -> Vec<u8> {
+        let manifest = "name = \"probe\"\nversion = \"0.1.0\"\nlanting = \"0.4.0\"\n\
+                        installer = \"setup.sh\"\ndescription = { en = \"A probe.\" }\n";
+        archive(&[
+            ("pack.toml", manifest.as_bytes(), 0o644),
+            ("setup.sh", setup.as_bytes(), 0o755),
+        ])
+    }
+
+    #[tokio::test]
+    async fn an_installer_runs_with_an_environment_and_umask_of_its_own() {
+        let host = tempfile::tempdir().unwrap();
+        let machine = machine_in(host.path());
+        let files = tempfile::tempdir().unwrap();
+        let path = file(
+            files.path(),
+            "probe.tar.gz",
+            &probe("#!/bin/sh\n{ umask; env; } > \"$PACK_TEST_ROOT/probe.txt\"\n"),
+        );
+        install_file(&machine, &path, true).await.unwrap();
+        let seen = std::fs::read_to_string(host.path().join("probe.txt")).unwrap();
+        let lines: Vec<&str> = seen.lines().collect();
+        assert_eq!(lines[0], "0022", "{seen}");
+        for line in [
+            format!("PATH={SCRIPT_PATH}"),
+            "HOME=/root".to_string(),
+            "LANG=C".to_string(),
+        ] {
+            assert!(lines.contains(&line.as_str()), "{line} not in:\n{seen}");
+        }
+        assert!(
+            !lines.iter().any(|line| line.starts_with("CARGO")),
+            "the environment of lanting pack is not passed on:\n{seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_installer_that_runs_too_long_is_stopped_and_undone() {
+        let host = tempfile::tempdir().unwrap();
+        let mut machine = machine_in(host.path());
+        machine.script_timeout = Duration::from_secs(1);
+        let files = tempfile::tempdir().unwrap();
+        let path = file(
+            files.path(),
+            "probe.tar.gz",
+            &probe("#!/bin/sh\nsleep 60 &\nsleep 60\n"),
+        );
+        let started = std::time::Instant::now();
+        let err = install_file(&machine, &path, true).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let said = format!("{err:#}");
+        assert!(
+            said.contains("did not finish in a second") && said.contains("probe is not installed"),
+            "{said}"
+        );
+        assert!(machine.record("probe").unwrap().is_none());
+        assert!(!machine.files_of("probe").exists());
+        assert_eq!(shown_duration(SCRIPT_TIMEOUT), "30 minutes");
     }
 
     #[test]
@@ -2351,7 +2871,8 @@ mod tests {
         let looked = installed(&machine, &http, &github).await.unwrap();
         assert_eq!(looked[0].latest, Latest::Current("v0.1.0".into()));
 
-        // A newer release, not signed: only with the flag.
+        // A newer release, not signed: refused, the flag or not, while
+        // Lanting has a key to verify releases with.
         let base = download::serve(routes("v0.2.0")).await;
         let github = Github {
             api: base.clone(),
@@ -2367,15 +2888,43 @@ mod tests {
                 latest: Latest::Newer("v0.2.0".into()),
             }]
         );
-        let err = update(&machine, &http, &github, None, false, true)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("not updated: demo"), "{err}");
+        for unsigned_ok in [false, true] {
+            let err = update(&machine, &http, &github, None, unsigned_ok, true)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("not updated: demo"), "{err}");
+            let err = install(&machine, &http, &github, "demo@0.2.0", unsigned_ok, true)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("installed only when its signature verifies"),
+                "{err}"
+            );
+        }
         assert_eq!(
             machine.record("demo").unwrap().unwrap().manifest.version,
             "0.1.0"
         );
-        update(&machine, &http, &github, Some("demo"), true, true)
+        assert_eq!(log(host.path()), "installed 0.1.0\n");
+
+        // With no release key, as Lanting is until one ships: only with
+        // the flag, and the message says it ends then.
+        let host = tempfile::tempdir().unwrap();
+        let mut machine = machine_in(host.path());
+        machine.keys.clear();
+        let err = install(&machine, &http, &github, "demo", false, true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("--unsigned-ok")
+                && err
+                    .to_string()
+                    .contains("until a release of Lanting ships its release key"),
+            "{err}"
+        );
+        assert!(machine.record("demo").unwrap().is_none());
+        install(&machine, &http, &github, "demo", true, true)
             .await
             .unwrap();
         let record = machine.record("demo").unwrap().unwrap();
@@ -2402,7 +2951,8 @@ mod tests {
 
         // A release whose pack.toml is not of its version is refused.
         let host = tempfile::tempdir().unwrap();
-        let machine = machine_in(host.path());
+        let mut machine = machine_in(host.path());
+        machine.keys.clear();
         let mislabeled = at("v0.4.0", "lanting-pack-demo-0.4.0.tar.gz");
         let bytes = demo("0.2.0", "");
         let base = download::serve(vec![

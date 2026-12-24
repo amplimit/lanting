@@ -221,8 +221,10 @@ enum PackAction {
         /// browser, video or semantic, with @VERSION for a release other
         /// than the latest; or the path of a pack's .tar.gz.
         pack: String,
-        /// Install it though its signature is not verified with a key this
-        /// Lanting ships, or it has none.
+        /// Install a pack's file though its signature is not verified with
+        /// a key this Lanting ships, or it has none. An official release
+        /// takes it only while Lanting ships no release key; never over a
+        /// version that verified.
         #[arg(long)]
         unsigned_ok: bool,
         /// Agree without being asked.
@@ -234,7 +236,9 @@ enum PackAction {
     Update {
         /// The pack; every installed one when left out.
         name: Option<String>,
-        /// Install a release though its signature is not verified.
+        /// Install a release though its signature is not verified: only
+        /// while Lanting ships no release key, and never over a version
+        /// that verified.
         #[arg(long)]
         unsigned_ok: bool,
         /// Agree without being asked.

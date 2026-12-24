@@ -5,7 +5,7 @@
 //! gateway's, which know no pack by name.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -847,6 +847,14 @@ pub fn record_path(name: &str) -> Option<PathBuf> {
     pack_name(name).then(|| PathBuf::from(REGISTRY_DIR).join(format!("{name}.toml")))
 }
 
+/// Whether the mounts at the absolute paths `a` and `b` share files: one is
+/// the other, or within it, by whole names (`/opt/lanting/node` is within
+/// `/opt/lanting`, not `/opt/lanting/nodejs` within `/opt/lanting/node`).
+#[must_use]
+pub fn shared(a: &str, b: &str) -> bool {
+    Path::new(a).starts_with(b) || Path::new(b).starts_with(a)
+}
+
 /// Where the files of the pack `name` are kept (see [`FILES_DIR`]); `None`
 /// for a name no pack has.
 #[must_use]
@@ -880,8 +888,9 @@ impl InstalledPack {
         toml::to_string(self).map_err(|e| invalid(e.to_string()))
     }
 
-    /// The mounts removing this pack may delete: those it owns that none
-    /// of `others`, the other installed packs, declares too.
+    /// The mounts removing this pack may delete: those it owns that no
+    /// mount of `others`, the other installed packs, shares ([`shared`]):
+    /// the same, one within it, or one it is within.
     #[must_use]
     pub fn removable_mounts<'a>(&'a self, others: &[InstalledPack]) -> Vec<&'a str> {
         self.owned_mounts
@@ -889,7 +898,7 @@ impl InstalledPack {
             .filter(|path| {
                 !others.iter().any(|other| {
                     other.manifest.name != self.manifest.name
-                        && other.manifest.mounts.iter().any(|m| m.path == **path)
+                        && other.manifest.mounts.iter().any(|m| shared(&m.path, path))
                 })
             })
             .map(String::as_str)
@@ -1729,6 +1738,34 @@ mod tests {
             browser.removable_mounts(&[browser.clone(), other]),
             ["/opt/lanting/playwright-cli"]
         );
+
+        // A mount within one it owns, or one it is within, shares its files.
+        for (theirs, left) in [
+            (
+                "/opt/lanting/node/lib",
+                &["/opt/lanting/playwright-cli"][..],
+            ),
+            (
+                "/opt/lanting/nodejs",
+                &["/opt/lanting/node", "/opt/lanting/playwright-cli"][..],
+            ),
+        ] {
+            let mut other = record();
+            other.manifest = with(&format!("[[mounts]]\npath = \"{theirs}\"\n")).expect("other");
+            other.owned_mounts = Vec::new();
+            assert_eq!(browser.removable_mounts(&[other]), left, "{theirs}");
+        }
+        let mut inner = record();
+        inner.manifest = with("[[mounts]]\npath = \"/opt/lanting/node/lib\"\n").expect("inner");
+        inner.owned_mounts = vec!["/opt/lanting/node/lib".into()];
+        assert_ne!(inner.manifest.name, browser.manifest.name);
+        assert!(inner.removable_mounts(&[browser.clone()]).is_empty());
+        assert!(shared("/opt/lanting/node", "/opt/lanting/node"));
+        assert!(shared("/opt/lanting/node/bin", "/opt/lanting/node"));
+        assert!(shared("/opt/lanting", "/opt/lanting/node/bin"));
+        assert!(!shared("/opt/lanting/nodejs", "/opt/lanting/node"));
+        assert!(!shared("/opt/lanting/node", "/usr/share/lanting/node"));
+
         let mut by_hand = record();
         by_hand.owned_mounts = Vec::new();
         assert!(by_hand.removable_mounts(&[]).is_empty());

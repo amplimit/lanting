@@ -13,16 +13,23 @@
 #   - refuses the signed fixture, whose key this Lanting does not trust,
 #     without --unsigned-ok, and asks before installing (no --yes, no
 #     terminal: refused);
+#   - refuses /var/lib/lanting/packs, or /var/lib/lanting, when it is
+#     writable by others than root or a link;
+#   - refuses an archive with a path out of it, a symbolic link or a hard
+#     link, writing nothing;
+#   - leaves nothing when the installer fails on a first install;
 #   - installs it with --unsigned-ok --yes: the files root's in
 #     /var/lib/lanting/packs/demo, the installer run, the record 0644 root's,
 #     with installed_by, the signature unsigned and /opt/lanting/demo owned;
 #   - lists it;
 #   - refuses another run while one holds the lock;
 #   - updates it from a newer file, keeping the settings file the operator
-#     changed, and refuses the same version again;
+#     changed, its installer run with umask 0022 and an environment of its
+#     own, and refuses the same version again;
+#   - puts the version before back, in one exchange, when the installer of
+#     an update fails;
 #   - removes it: the uninstaller run, the record, its files and
-#     /opt/lanting/demo gone;
-#   - leaves nothing when the installer fails on a first install.
+#     /opt/lanting/demo gone.
 #
 # Exit codes: 0 ok; 2 a step or an assertion failed.
 
@@ -31,9 +38,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 FIXTURE="$ROOT_DIR/crates/lanting-cli/tests/fixtures/packs"
 RECORD=/etc/lanting/packs/demo.toml
-FILES=/var/lib/lanting/packs/demo
+PACKS=/var/lib/lanting/packs
+FILES="$PACKS/demo"
 MOUNT=/opt/lanting/demo
 LOG=/var/tmp/lanting-pack-demo.log
+SEEN=/var/tmp/lanting-pack-demo.env
 
 log() { printf '>> %s\n' "$*" >&2; }
 ok()  { printf 'ok %s\n' "$*" >&2; }
@@ -54,12 +63,30 @@ says() {
     grep -qF -- "$2" "$1" || { cat "$1" >&2; die "no \"$2\" in the output"; }
 }
 
+# `nothing_installed`: no record, no files of the demo, no mount.
+nothing_installed() {
+    [ ! -e "$RECORD" ] && [ ! -e "$FILES" ] && [ ! -e "$MOUNT" ] || die "something was installed"
+}
+
+# `demo_at <version> <setup edit>`: the demo pack at <version>, as an
+# archive in $work; <setup edit> is a sed script run on its setup.sh.
+demo_at() {
+    local dir="$work/build/lanting-pack-demo-$1"
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    cp "$FIXTURE/demo/"* "$dir/"
+    sed -i "s/^version = \"0.1.0\"$/version = \"$1\"/" "$dir/pack.toml"
+    sed -i "$2" "$dir/setup.sh"
+    tar -C "$work/build" -czf "$work/lanting-pack-demo-$1.tar.gz" "lanting-pack-demo-$1"
+    printf '%s' "$work/lanting-pack-demo-$1.tar.gz"
+}
+
 [ $# -eq 1 ] || die "usage: $0 <lanting>"
 [ "$(id -u)" = 0 ] || die "run it as root"
 if [ "${CI:-}" != true ] && [ "${LANTING_E2E_THROWAWAY:-}" != 1 ]; then
     die "only on a machine to throw away, with CI=true or LANTING_E2E_THROWAWAY=1"
 fi
-[ ! -e /etc/lanting/packs ] && [ ! -e /var/lib/lanting/packs ] && [ ! -e "$MOUNT" ] \
+[ ! -e /etc/lanting/packs ] && [ ! -e "$PACKS" ] && [ ! -e "$MOUNT" ] \
     || die "packs are installed here already"
 
 work="$(mktemp -d)"
@@ -71,7 +98,7 @@ cp "$FIXTURE/lanting-pack-demo-0.1.0.tar.gz" "$FIXTURE/lanting-pack-demo-0.1.0.t
     "$work/"
 signed="$work/lanting-pack-demo-0.1.0.tar.gz"
 out="$work/out"
-rm -f "$LOG"
+rm -f "$LOG" "$SEEN"
 
 log "not root: refused"
 fails "$out" setpriv --reuid=65534 --regid=65534 --clear-groups "$lanting" pack install \
@@ -83,19 +110,76 @@ log "signed with a key this Lanting does not trust: refused without --unsigned-o
 fails "$out" "$lanting" pack install "$signed" --yes
 says "$out" "no release key yet"
 says "$out" "--unsigned-ok"
-[ ! -e "$RECORD" ] && [ ! -e "$FILES" ] || die "something was installed"
+nothing_installed
 ok "refused without --unsigned-ok"
 
 log "nobody to ask and no --yes: refused"
 fails "$out" "$lanting" pack install "$signed" --unsigned-ok
 says "$out" "pass --yes to agree"
-[ ! -e "$RECORD" ] && [ ! -e "$LOG" ] || die "something was installed"
+nothing_installed
+[ ! -e "$LOG" ] || die "an installer ran"
 ok "asks before installing"
 
+log "where the packs' files are kept, writable by others or a link: refused"
+[ "$(stat -c '%a %U' "$PACKS")" = "755 root" ] || die "$PACKS is $(stat -c '%a %U' "$PACKS")"
+for dir in "$PACKS" /var/lib/lanting; do
+    for mode in 775 757; do
+        chmod "$mode" "$dir"
+        fails "$out" "$lanting" pack install "$signed" --unsigned-ok --yes
+        says "$out" "$dir is writable by others than root"
+        chmod 755 "$dir"
+    done
+done
+mkdir "$work/elsewhere"
+mv "$PACKS" "$work/packs"
+ln -s "$work/elsewhere" "$PACKS"
+fails "$out" "$lanting" pack install "$signed" --unsigned-ok --yes
+says "$out" "$PACKS is a link"
+[ -z "$(ls -A "$work/elsewhere")" ] || die "something was written through the link"
+rm "$PACKS"
+mv "$work/packs" "$PACKS"
+nothing_installed
+[ ! -e "$LOG" ] || die "an installer ran"
+ok "refused unless only root writes them"
+
+log "an archive with a path out of it, a symbolic link or a hard link: refused"
+python3 - "$work" "$FIXTURE/demo/pack.toml" <<'EOF'
+import io, sys, tarfile
+work, manifest = sys.argv[1], open(sys.argv[2], 'rb').read()
+def make(name, extra):
+    with tarfile.open(f"{work}/{name}.tar.gz", "w:gz") as tar:
+        info = tarfile.TarInfo("pack.toml")
+        info.size = len(manifest)
+        tar.addfile(info, io.BytesIO(manifest))
+        tar.addfile(extra, io.BytesIO(b"x") if extra.type == tarfile.REGTYPE else None)
+out = tarfile.TarInfo("../../../../etc/lanting-e2e-evil")
+out.size = 1
+make("out", out)
+link = tarfile.TarInfo("SKILL.md")
+link.type, link.linkname = tarfile.SYMTYPE, "/etc/shadow"
+make("symlink", link)
+hard = tarfile.TarInfo("SKILL.md")
+hard.type, hard.linkname = tarfile.LNKTYPE, "pack.toml"
+make("hardlink", hard)
+EOF
+for bad in out symlink hardlink; do
+    fails "$out" "$lanting" pack install "$work/$bad.tar.gz" --unsigned-ok --yes
+    case "$bad" in
+        out) says "$out" "leads out of it" ;;
+        *) says "$out" "no links or devices" ;;
+    esac
+done
+[ ! -e /etc/lanting-e2e-evil ] || die "a path out of the archive was written"
+[ -z "$(find "$PACKS" -mindepth 1 -maxdepth 1 ! -name .lanting-pack.flock)" ] \
+    || { ls -la "$PACKS" >&2; die "something was left in $PACKS"; }
+nothing_installed
+ok "an archive with a way out is refused"
+
 log "installer fails on a first install: nothing left"
-fails "$out" env DEMO_FAIL=1 "$lanting" pack install "$signed" --unsigned-ok --yes
+failing="$(demo_at 0.1.0 's/^set -eu$/set -eu\nDEMO_FAIL=1/')"
+fails "$out" "$lanting" pack install "$failing" --unsigned-ok --yes
 says "$out" "demo is not installed"
-[ ! -e "$RECORD" ] && [ ! -e "$FILES" ] && [ ! -e "$MOUNT" ] || die "something was left"
+nothing_installed
 ok "a failed installer leaves nothing"
 
 log "install"
@@ -124,7 +208,7 @@ says "$out" "unsigned"
 ok "listed"
 
 log "one lanting pack at a time"
-flock /var/lib/lanting/packs/.lanting-pack.flock sleep 6 &
+flock "$PACKS/.lanting-pack.flock" sleep 6 &
 holder=$!
 sleep 1
 fails "$out" "$lanting" pack remove demo --yes
@@ -133,29 +217,45 @@ wait "$holder"
 [ -e "$RECORD" ] || die "removed while another held the lock"
 ok "turned away while the lock is held"
 
-log "update from a newer file, keeping the settings"
+log "update from a newer file, keeping the settings, the installer's environment its own"
 printf 'level=4\n' >"$MOUNT/settings.conf"
-mkdir "$work/lanting-pack-demo-0.2.0"
-cp "$FIXTURE/demo/"* "$work/lanting-pack-demo-0.2.0/"
-sed -i 's/^version = "0.1.0"$/version = "0.2.0"/' "$work/lanting-pack-demo-0.2.0/pack.toml"
-tar -C "$work" -czf "$work/lanting-pack-demo-0.2.0.tar.gz" lanting-pack-demo-0.2.0
-"$lanting" pack install "$work/lanting-pack-demo-0.2.0.tar.gz" --unsigned-ok --yes >"$out" 2>&1 \
+newer="$(demo_at 0.2.0 "s|^set -eu\$|set -eu\n{ umask; env; } >$SEEN|")"
+umask 0077
+env LANTING_E2E_LEAK=1 "$lanting" pack install "$newer" --unsigned-ok --yes >"$out" 2>&1 \
     || { cat "$out" >&2; die "update failed"; }
+umask 0022
 says "$out" "Kept as they are: /opt/lanting/demo/settings.conf"
 grep -qx 'version = "0.2.0"' "$RECORD" || { cat "$RECORD" >&2; die "not updated"; }
 [ "$(cat "$MOUNT/VERSION")" = "0.2.0" ] || die "the installer of 0.2.0 did not run"
 [ "$(cat "$MOUNT/settings.conf")" = "level=4" ] || die "the settings were not kept"
 grep -q 'version = "0.2.0"' "$FILES/pack.toml" || die "the files are not 0.2.0's"
-fails "$out" "$lanting" pack install "$work/lanting-pack-demo-0.2.0.tar.gz" --unsigned-ok --yes
+[ "$(head -n 1 "$SEEN")" = 0022 ] || { cat "$SEEN" >&2; die "the installer's umask"; }
+grep -qx 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' "$SEEN" \
+    || { cat "$SEEN" >&2; die "the installer's PATH"; }
+grep -qx 'HOME=/root' "$SEEN" || { cat "$SEEN" >&2; die "the installer's HOME"; }
+! grep -q 'LANTING_E2E_LEAK\|SUDO_\|CI=' "$SEEN" \
+    || { cat "$SEEN" >&2; die "the environment of lanting pack reached the installer"; }
+fails "$out" "$lanting" pack install "$newer" --unsigned-ok --yes
 says "$out" "installed already"
-ok "updated, the settings kept"
+ok "updated, the settings kept, the installer's environment its own"
+
+log "an update whose installer fails: the version before back"
+failing="$(demo_at 0.3.0 's/^set -eu$/set -eu\nDEMO_FAIL=1/')"
+fails "$out" "$lanting" pack install "$failing" --unsigned-ok --yes
+says "$out" "demo is not updated: the files of the version before are back"
+grep -qx 'version = "0.2.0"' "$RECORD" || { cat "$RECORD" >&2; die "the record is not 0.2.0's"; }
+grep -q 'version = "0.2.0"' "$FILES/pack.toml" || die "the files of 0.2.0 are not back"
+[ "$(cat "$MOUNT/settings.conf")" = "level=4" ] || die "the settings were not kept"
+[ -z "$(find "$PACKS" -mindepth 1 -maxdepth 1 ! -name demo ! -name .lanting-pack.flock)" ] \
+    || { ls -la "$PACKS" >&2; die "something was left in $PACKS"; }
+ok "the version before is back"
 
 log "remove"
 "$lanting" pack remove demo --yes >"$out" 2>&1 || { cat "$out" >&2; die "remove failed"; }
 says "$out" "system packages its installer added stay"
 grep -qx 'removed' "$LOG" || die "the uninstaller did not run"
-[ ! -e "$RECORD" ] && [ ! -e "$FILES" ] && [ ! -e "$MOUNT" ] || die "something was left"
+nothing_installed
 ok "removed"
 
-rm -f "$LOG"
+rm -f "$LOG" "$SEEN"
 log "all passed"
