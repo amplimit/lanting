@@ -18,6 +18,9 @@
 #   - refuses an archive with a path out of it, a symbolic link or a hard
 #     link, writing nothing;
 #   - leaves nothing when the installer fails on a first install;
+#   - refuses to go on while a cgroup left by a lanting pack that is gone
+#     has a process in it, naming it and how to kill it, and removes such a
+#     cgroup once it is empty;
 #   - stopped by SIGTERM while the installer runs, puts the pack back
 #     (nothing installed, no stage left), kills every process the installer
 #     started (one in the background and one that left by setsid -f too)
@@ -209,6 +212,30 @@ says "$out" "demo is not installed"
 nothing_installed
 no_cgroup_left
 ok "a failed installer leaves nothing"
+
+log "a cgroup left by a lanting pack that is gone: refused while a process is in it, removed once empty"
+# By pid and start time, of a run that is not there.
+left=/sys/fs/cgroup/lanting-pack-4194303-1-0
+mkdir "$left"
+sleep 300 &
+sleeper=$!
+echo "$sleeper" >"$left/cgroup.procs"
+fails "$out" "$lanting" pack remove demo --yes
+says "$out" "$left still has pid $sleeper in it"
+says "$out" "echo 1 | sudo tee $left/cgroup.kill"
+kill -0 "$sleeper" || die "the process in the cgroup was killed"
+echo 1 >"$left/cgroup.kill"
+wait "$sleeper" || true
+for _ in $(seq 50); do
+    [ -z "$(cat "$left/cgroup.procs")" ] && break
+    sleep 0.1
+done
+fails "$out" "$lanting" pack remove demo --yes
+says "$out" "removed the empty cgroup $left"
+says "$out" "demo is not installed"
+[ ! -e "$left" ] || die "the empty cgroup was left"
+no_cgroup_left
+ok "a cgroup left with a process in it refused, an empty one removed"
 
 log "SIGTERM while the installer runs: put back, nothing of the installer left running"
 rm -f "$STARTED" "$LATE".*

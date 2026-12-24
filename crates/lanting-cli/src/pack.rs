@@ -88,8 +88,9 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// uninstaller gets a cgroup of its own.
 const CGROUPS: &str = "/sys/fs/cgroup";
 
-/// The start of the name of a script's cgroup: `lanting-pack-<pid>-<n>`,
-/// `<pid>` the `lanting pack` that made it.
+/// The start of the name of a script's cgroup,
+/// `lanting-pack-<pid>-<start>-<n>`: `<pid>` and `<start>` those of the
+/// `lanting pack` that made it ([`Machine::make_cgroup`]).
 const CGROUP_PREFIX: &str = "lanting-pack-";
 
 /// How long the processes of a script, once killed, are waited for.
@@ -360,6 +361,28 @@ impl Tree {
     }
 }
 
+/// The pid and start time ([`process_start`]) of the `lanting pack` that
+/// made the cgroup `name`, `lanting-pack-<pid>-<start>-<n>`; `None` for
+/// any other name.
+fn cgroup_maker(name: &str) -> Option<(u32, u64)> {
+    let mut parts = name.strip_prefix(CGROUP_PREFIX)?.split('-');
+    let pid = parts.next()?.parse().ok()?;
+    let start = parts.next()?.parse().ok()?;
+    parts.next()?.parse::<u64>().ok()?;
+    parts.next().is_none().then_some((pid, start))
+}
+
+/// When the process `pid` started, in clock ticks after boot (field 22 of
+/// `/proc/<pid>/stat`): with its pid, what tells it from a process that
+/// got the same pid later. `None` when it is not there.
+fn process_start(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name, field 2, is in parentheses and may hold spaces and ')':
+    // the fields after the last ')' are 3 on.
+    let (_, after) = stat.rsplit_once(')')?;
+    after.split_whitespace().nth(22 - 3)?.parse().ok()
+}
+
 /// The pids in the cgroup at `path`; none when it cannot be read.
 fn cgroup_processes(path: &Path) -> Vec<libc::pid_t> {
     std::fs::read_to_string(path.join("cgroup.procs"))
@@ -400,8 +423,11 @@ extern "C" fn catch(signal: libc::c_int) {
 /// While it is held, a signal of [`STOPPING`] does not end `lanting pack`
 /// but is noted ([`Interrupt::caught`]), for it to stop the script it runs,
 /// put the pack back as it was and then exit: from when a pack's files are
-/// put in place until its record is written, or while an uninstaller runs.
-/// A signal ignored when it is taken (as under `nohup`) stays ignored.
+/// put in place until the stage of the version before is removed, or while
+/// an uninstaller runs and its pack's files are deleted. A signal ignored
+/// when it is taken (as under `nohup`) stays ignored. A signal caught stays
+/// noted for the rest of the run, so that what comes after it (the next
+/// pack of `lanting pack update`) is not done.
 #[derive(Debug)]
 struct Interrupt(());
 
@@ -411,7 +437,6 @@ impl Interrupt {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if held.0 == 0 {
-            CAUGHT.store(0, Ordering::SeqCst);
             for signal in STOPPING {
                 // SAFETY: a sigaction of zeros is a valid value; sigaction
                 // reads `caught` and writes `old`, both living through the
@@ -591,14 +616,15 @@ impl Machine {
 
     /// See to what a `lanting pack` stopped before it finished (killed, or
     /// the machine stopped) left, once the lock is held, so that no other
-    /// run is changing it: what is left running of its script is killed,
-    /// its stages and its records not yet in place removed, each said. A
-    /// stage that holds the version of a pack its record names, while the
-    /// pack's files are of another, is an update stopped before it was put
-    /// back: that is said, with how to put it back, and nothing is done
-    /// until it is. A pack's files with no record are said.
+    /// run is changing it: the cgroups of its scripts ([`Self::left_cgroups`]:
+    /// one with processes in it refused), its stages and its records not yet
+    /// in place removed, each said. A stage that holds the version of a pack
+    /// its record names, while the pack's files are of another, is an update
+    /// stopped before it was put back: that is said, with how to put it
+    /// back, and nothing is done until it is; so is a stage of a pack whose
+    /// record cannot be read. A pack's files with no record are said.
     fn tidy(&self) -> anyhow::Result<()> {
-        self.stop_left_cgroups();
+        self.left_cgroups()?;
         let stopped = "left by a lanting pack stopped before it finished";
         let files = self.files();
         let mut names: Vec<String> = std::fs::read_dir(&files)
@@ -670,10 +696,26 @@ impl Machine {
     /// How to put back the update the stage at `stage` is left of, when it
     /// holds the version of a pack its record names while the pack's files
     /// are of another (or missing): what an update stopped between putting
-    /// the new files in place and putting the old ones back leaves.
+    /// the new files in place and putting the old ones back leaves. Kept
+    /// too, and said, when the pack's record cannot be read: the stage may
+    /// hold its only good version.
     fn stopped_update(&self, stage: &Path) -> Option<String> {
         let staged = manifest_in(stage)?;
-        let record = self.record(&staged.name).ok()??;
+        let record = match self.record(&staged.name) {
+            Ok(record) => record?,
+            Err(e) => {
+                return Some(format!(
+                    "{stage} holds {name} {version}, and the record of {name} cannot be read \
+                     ({e:#}): it may hold the only good version of {name}, so it is kept. See \
+                     to the record, then run lanting pack again; remove {stage} yourself once \
+                     you know it is not needed (sudo rm -rf {stage}). Refusing to go on until \
+                     then",
+                    stage = stage.display(),
+                    name = staged.name,
+                    version = staged.version,
+                ));
+            }
+        };
         if record.manifest.version != staged.version {
             return None;
         }
@@ -710,39 +752,59 @@ impl Machine {
         ))
     }
 
-    /// Kill what is left in the cgroups of scripts of a `lanting pack`
-    /// that is gone (killed, so it could not), and remove them, each said.
-    fn stop_left_cgroups(&self) {
+    /// The cgroups of scripts a `lanting pack` that is gone (killed before
+    /// it finished) made: an empty one is removed, said; one with processes
+    /// still in it is refused, as its script may still be installing (apt,
+    /// dpkg), with how to go on: wait for it, or kill it.
+    fn left_cgroups(&self) -> anyhow::Result<()> {
         let Ok(listed) = std::fs::read_dir(&self.cgroups) else {
-            return;
+            return Ok(());
         };
+        let mut running = Vec::new();
         for entry in listed.flatten() {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            let Some(pid) = name
-                .strip_prefix(CGROUP_PREFIX)
-                .and_then(|rest| rest.split('-').next())
-                .and_then(|pid| pid.parse::<u32>().ok())
-            else {
+            let Some(maker) = cgroup_maker(&name) else {
                 continue;
             };
-            if pid == std::process::id() || crate::lock::is_lanting(pid) {
+            if process_start(maker.0) == Some(maker.1) {
                 continue;
             }
-            let tree = Tree::Cgroup(entry.path());
-            let left = tree.processes();
-            tree.kill();
+            let path = entry.path();
+            let left = cgroup_processes(&path);
             if !left.is_empty() {
-                warn(&format!(
-                    "killed {}, left running in {} by the script of a lanting pack stopped \
-                     before it finished",
+                running.push(format!(
+                    "{} still has {} in it, the script of a lanting pack that was stopped before \
+                     it finished, which may still be installing (apt, dpkg): wait for it to end, \
+                     or kill it (echo 1 | sudo tee {}/cgroup.kill)",
+                    path.display(),
                     shown_pids(&left),
-                    entry.path().display()
+                    path.display()
                 ));
+                continue;
             }
-            tree.close();
+            match std::fs::remove_dir(&path) {
+                Ok(()) => warn(&format!(
+                    "removed the empty cgroup {}, left by a lanting pack stopped before it \
+                     finished",
+                    path.display()
+                )),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => warn(&format!(
+                    "{path}, an empty cgroup left by a lanting pack stopped before it finished, \
+                     cannot be removed ({e}): remove it (sudo rmdir {path})",
+                    path = path.display()
+                )),
+            }
         }
+        if !running.is_empty() {
+            bail!(
+                "{}; then run lanting pack again. Refusing to go on until then",
+                running.join("; ")
+            );
+        }
+        Ok(())
     }
 
     /// Make `dir` if it is missing, mode 0755, root's; then refuse it unless
@@ -1085,15 +1147,25 @@ impl Machine {
         };
         confirm(&format!("{verb} {name} {version}?"), yes)?;
         self.apply(candidate, previous)?;
+        let done = if previous.is_some() {
+            "Updated"
+        } else {
+            "Installed"
+        };
         println!(
-            "{} {name} {version}; its record is {}.",
-            if previous.is_some() {
-                "Updated"
-            } else {
-                "Installed"
-            },
+            "{done} {name} {version}; its record is {}.",
             self.record_path(&name).display()
         );
+        // A signal once the record was written: nothing is undone, but the
+        // run ends here, and not well.
+        if let Some(signal) = Interrupt::caught() {
+            bail!(
+                "{name} {version} is {}; a signal arrived ({}) once its record was written, so \
+                 nothing is undone (sudo lanting pack remove {name} removes it)",
+                done.to_lowercase(),
+                signal_name(signal)
+            );
+        }
         Ok(())
     }
 
@@ -1407,7 +1479,11 @@ impl Machine {
     }
 
     /// A cgroup of its own for a script, in `Machine::cgroups` when that is
-    /// a cgroup v2 hierarchy, and its `cgroup.procs` open for writing.
+    /// a cgroup v2 hierarchy, and its `cgroup.procs` open for writing. Its
+    /// name, `lanting-pack-<pid>-<start>-<n>`, has this process's pid and
+    /// start time ([`process_start`]), so that a later run tells a cgroup of
+    /// a run that is gone from one of a run that has its pid now
+    /// ([`Machine::left_cgroups`]); one already there is passed over.
     fn make_cgroup(&self) -> anyhow::Result<(PathBuf, std::fs::File)> {
         use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -1415,12 +1491,25 @@ impl Machine {
         if !self.cgroups.join("cgroup.controllers").is_file() {
             bail!("{} is not a cgroup v2 hierarchy", self.cgroups.display());
         }
-        let path = self.cgroups.join(format!(
-            "{CGROUP_PREFIX}{}-{}",
-            std::process::id(),
-            MADE.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir(&path).with_context(|| format!("making {}", path.display()))?;
+        let pid = std::process::id();
+        let start = process_start(pid)
+            .ok_or_else(|| anyhow!("the start time of this process cannot be read"))?;
+        let mut tries = 0;
+        let path = loop {
+            let path = self.cgroups.join(format!(
+                "{CGROUP_PREFIX}{pid}-{start}-{}",
+                MADE.fetch_add(1, Ordering::SeqCst)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => {
+                    tries += 1;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("making {}", path.display()));
+                }
+            }
+        };
         match std::fs::OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_CLOEXEC)
@@ -2379,18 +2468,23 @@ pub async fn update(
     }
     let mut failed = Vec::new();
     for entry in chosen {
-        if let Err(e) = machine
+        let done = machine
             .update_one(http, github, entry, unsigned_ok, yes)
-            .await
-        {
-            // Stopped by a signal: the packs after it are left as they are.
-            if let Some(signal) = Interrupt::caught() {
-                return Err(e.context(format!(
-                    "lanting pack got {}: the packs after {} are not looked at",
-                    signal_name(signal),
-                    entry.name
-                )));
-            }
+            .await;
+        // Stopped by a signal, whether the pack was updated, put back or
+        // left: the packs after it are left as they are.
+        if let Some(signal) = Interrupt::caught() {
+            let stop = format!(
+                "lanting pack got {}: the packs after {} are not looked at",
+                signal_name(signal),
+                entry.name
+            );
+            return Err(match done {
+                Ok(()) => anyhow!(stop),
+                Err(e) => e.context(stop),
+            });
+        }
+        if let Err(e) = done {
             eprintln!("{}: {e:#}", entry.name);
             failed.push(entry.name.clone());
         }
@@ -2602,6 +2696,15 @@ pub fn remove(machine: &Machine, name: &str, yes: bool) -> anyhow::Result<()> {
         "Removed {name}. The system packages its installer added stay: remove them yourself if \
          nothing needs them."
     );
+    // A signal once its uninstaller had run: the removal is finished, as
+    // its record would name what the uninstaller took away.
+    if let Some(signal) = Interrupt::caught() {
+        bail!(
+            "{name} is removed; a signal arrived ({}) once its uninstaller had run, so the \
+             removal was finished",
+            signal_name(signal)
+        );
+    }
     Ok(())
 }
 
@@ -3457,7 +3560,74 @@ mod tests {
         std::fs::remove_dir_all(machine.files_of("demo")).unwrap();
         std::fs::rename(&stage, machine.files_of("demo")).unwrap();
         drop(machine.lock().unwrap());
+
+        // A stage of a pack whose record cannot be read: kept, said and
+        // refused, as it may hold the only good version.
+        let stage = machine.files().join(".stage-unread");
+        std::fs::create_dir(&stage).unwrap();
+        for entry in std::fs::read_dir(machine.files_of("demo")).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), stage.join(entry.file_name())).unwrap();
+        }
+        let record = std::fs::read(machine.record_path("demo")).unwrap();
+        std::fs::write(machine.record_path("demo"), "format = 1\n").unwrap();
+        let said = format!("{:#}", machine.lock().unwrap_err());
+        assert!(
+            said.contains("the record of demo cannot be read")
+                && said.contains("it may hold the only good version of demo, so it is kept"),
+            "{said}"
+        );
+        assert!(stage.is_dir(), "kept");
+        std::fs::write(machine.record_path("demo"), record).unwrap();
+        drop(machine.lock().unwrap());
+        assert!(!stage.exists(), "removed once the record reads");
         remove(&machine, "demo", true).unwrap();
+    }
+
+    #[test]
+    fn a_cgroup_of_a_run_that_is_gone_is_refused_while_processes_are_in_it() {
+        let host = tempfile::tempdir().unwrap();
+        let mut machine = machine_in(host.path());
+        let cgroups = tempfile::tempdir().unwrap();
+        machine.cgroups = cgroups.path().to_path_buf();
+
+        let me = std::process::id();
+        let start = process_start(me).expect("this process's start time");
+        assert_eq!(
+            cgroup_maker(&format!("lanting-pack-{me}-{start}-3")),
+            Some((me, start))
+        );
+        assert_eq!(cgroup_maker("lanting-pack-12-34"), None);
+        assert_eq!(cgroup_maker("lanting-pack-12-34-5-6"), None);
+        assert_eq!(cgroup_maker("system.slice"), None);
+
+        // This run's own, with a process in it: left alone.
+        let own = cgroups.path().join(format!("lanting-pack-{me}-{start}-0"));
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(own.join("cgroup.procs"), "4242\n").unwrap();
+        drop(machine.lock().unwrap());
+        assert!(own.is_dir());
+
+        // Of a run with this pid that started at another time, so is gone:
+        // refused while a process is in it, named with the ways on.
+        let gone = cgroups
+            .path()
+            .join(format!("lanting-pack-{me}-{}-0", start + 1));
+        std::fs::create_dir(&gone).unwrap();
+        std::fs::write(gone.join("cgroup.procs"), "4242\n").unwrap();
+        let said = format!("{:#}", machine.lock().unwrap_err());
+        assert!(
+            said.contains("still has pid 4242 in it")
+                && said.contains("wait for it to end")
+                && said.contains("/cgroup.kill)")
+                && said.contains("Refusing to go on"),
+            "{said}"
+        );
+        assert!(gone.is_dir(), "not removed while a process is in it");
+        // Empty: let through (the kernel's cgroup.procs goes with the
+        // directory; here it is a file, so the directory stays).
+        std::fs::write(gone.join("cgroup.procs"), "").unwrap();
+        drop(machine.lock().unwrap());
     }
 
     #[test]
