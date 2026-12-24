@@ -1289,6 +1289,27 @@ pub(crate) mod tests {
             ),
             Ok(Transport::Tls)
         );
+        // Forwarded is not read, X-Forwarded-Proto beside it is.
+        assert_eq!(
+            private_transport(
+                this_host,
+                Some(ip("127.0.0.1")),
+                &forwarded(&[
+                    ("forwarded", "for=203.0.113.5;proto=http"),
+                    ("x-forwarded-proto", "https"),
+                ])
+            ),
+            Ok(Transport::Tls)
+        );
+        // A scheme that is not text is not https.
+        let mut binary = HeaderMap::new();
+        binary.append(
+            "x-forwarded-proto",
+            axum::http::HeaderValue::from_bytes(b"https\xff").expect("bytes"),
+        );
+        let refused =
+            private_transport(this_host, Some(ip("127.0.0.1")), &binary).expect_err("not text");
+        assert!(refused.contains("not text"), "{refused}");
 
         // Behind proxies of trust_header: only theirs.
         let proxies = trusted_proxies(&["10.0.0.0/8".to_string()]).expect("cidr");

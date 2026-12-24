@@ -360,6 +360,37 @@ pub async fn handler(
     }))
 }
 
+/// For tests: a managed session of an account here, once its first settings
+/// are queued and before it is registered, says so with the first and waits
+/// for the second.
+#[cfg(test)]
+pub(crate) static OPENINGS_HELD: std::sync::LazyLock<
+    std::sync::Mutex<
+        HashMap<
+            String,
+            (
+                std::sync::Arc<tokio::sync::Notify>,
+                std::sync::Arc<tokio::sync::Notify>,
+            ),
+        >,
+    >,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+async fn hold_opening(account_id: &str) {
+    let held = OPENINGS_HELD
+        .lock()
+        .ok()
+        .and_then(|held| held.get(account_id).cloned());
+    if let Some((reached, go)) = held {
+        reached.notify_one();
+        go.notified().await;
+    }
+}
+
+#[cfg(not(test))]
+async fn hold_opening(_account_id: &str) {}
+
 /// What an adapter asked for on the upgrade.
 #[derive(Debug)]
 struct Session {
@@ -1028,6 +1059,9 @@ async fn handle_session(
         }
         None => None,
     };
+    if opening.is_some() {
+        hold_opening(&account_id).await;
+    }
     // Resuming from `since`: new replies only wait in the buffer until the
     // replay below has sent what came before them. Refused when a reload
     // dropped the account, or gave it another adapter token, while this
@@ -1236,9 +1270,9 @@ async fn handle_session(
                 let Some(tx) = registered.upgrade() else {
                     break;
                 };
-                let Some(tables) = state.channel_router.holds(&key, &tx).await else {
+                if state.channel_router.holds(&key, &tx).await.is_none() {
                     break;
-                };
+                }
                 if status.account_id != account_id {
                     mismatch_count = mismatch_count.saturating_add(1);
                     warn!(
@@ -1258,7 +1292,7 @@ async fn handle_session(
                     }
                     continue;
                 }
-                crate::api::chat_apps::note_status(&state, &tables, &key, &tx, status).await;
+                crate::api::chat_apps::note_status(&state, &key, &tx, status).await;
             }
             // ChannelFrame is non_exhaustive; what an adapter sends is
             // never a reason to stop the gateway.
