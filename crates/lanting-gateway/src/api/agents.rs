@@ -155,6 +155,11 @@ pub async fn create(
     if let Some(raw) = req.config.as_ref().and_then(|c| c.get("policy")) {
         check_policy_override(raw)?;
     }
+    check_packs(
+        req.config
+            .as_ref()
+            .and_then(|c| c.get(crate::api::packs::CONFIG_KEY)),
+    )?;
     check_model(&state, req.config.as_ref().and_then(|c| c.get("model")))?;
     check_language(req.config.as_ref().and_then(|c| c.get("language")))?;
     check_heartbeat(req.config.as_ref().and_then(|c| c.get("heartbeat")))?;
@@ -333,6 +338,11 @@ pub async fn patch(
     if let Some(raw) = req.config.as_ref().and_then(|c| c.get("policy")) {
         check_policy_override(raw)?;
     }
+    check_packs(
+        req.config
+            .as_ref()
+            .and_then(|c| c.get(crate::api::packs::CONFIG_KEY)),
+    )?;
     check_model(&state, req.config.as_ref().and_then(|c| c.get("model")))?;
     check_language(req.config.as_ref().and_then(|c| c.get("language")))?;
     check_heartbeat(req.config.as_ref().and_then(|c| c.get("heartbeat")))?;
@@ -460,9 +470,22 @@ fn check_shell_env(raw: Option<&serde_json::Value>) -> Result<(), ApiError> {
     }
 }
 
+/// Rejects a `config.packs`, which says which packs are enabled for the
+/// agent: only enabling and disabling them writes it (issue #520).
+fn check_packs(raw: Option<&serde_json::Value>) -> Result<(), ApiError> {
+    match raw {
+        None => Ok(()),
+        Some(_) => Err(ApiError::BadRequest(format!(
+            "config.{} says which packs are enabled for the agent: the operator enables and \
+             disables them (PUT and DELETE /agents/{{id}}/packs/{{name}})",
+            crate::api::packs::CONFIG_KEY
+        ))),
+    }
+}
+
 /// Rejects a `config.policy` override that the policy resolver would
 /// drop as malformed: dropping it would also drop its restrictions.
-fn check_policy_override(raw: &serde_json::Value) -> Result<(), ApiError> {
+pub(crate) fn check_policy_override(raw: &serde_json::Value) -> Result<(), ApiError> {
     if raw.is_null() {
         return Ok(());
     }
@@ -645,8 +668,10 @@ pub(crate) async fn start_agent(
         .await
         .map_err(|e| not_spawned(e.into()))?;
 
-        // Once, for both the spawner and the Welcome: packs installed or
-        // removed meanwhile apply to this agent's next start.
+        // Once, for both the spawner and the Welcome: packs installed,
+        // updated or removed meanwhile apply to this agent's next start. Its
+        // policy is resolved by the same packs, here and for the Welcome,
+        // so the MCP servers of its packs are of the files it has mounted.
         let mounts = state.mounts.for_agent().await;
         let cfg = AgentSpawnConfig {
             agent_id: id,
@@ -663,9 +688,13 @@ pub(crate) async fn start_agent(
             host_id_slot: Some(host_id_slot),
             link_slot: Some(link_slot),
         };
-        let policy =
-            policy_resolver::for_session(&state.db, &agent_row, state.trusted_proxies.is_some())
-                .await;
+        let policy = policy_resolver::resolve(
+            &state.db,
+            &agent_row,
+            state.trusted_proxies.is_some(),
+            Some(&*mounts.packs),
+        )
+        .await;
 
         let handle = state.spawner.spawn(&cfg, &policy).await.map_err(|e| {
             tracing::error!(agent_id = %id, error = %e, "spawner.spawn failed");
@@ -1362,7 +1391,14 @@ pub async fn access_put(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_heartbeat, check_language, check_model, check_policy_override};
+    use super::{check_heartbeat, check_language, check_model, check_packs, check_policy_override};
+
+    #[test]
+    fn only_enabling_packs_says_which_are_enabled() {
+        assert!(check_packs(None).is_ok());
+        assert!(check_packs(Some(&json!({"browser": {}}))).is_err());
+        assert!(check_packs(Some(&json!(null))).is_err());
+    }
 
     #[test]
     fn only_a_language_lanting_writes_in_is_taken() {

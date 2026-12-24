@@ -221,7 +221,14 @@ pub async fn patch(
     // Splice only `policy.permissions.can_use_mcp` + `policy.mcp_servers`
     // into agent.config; leave every other policy key untouched. Build
     // the new config object by surgical mutation.
+    let installed = state.mounts.packs.snapshot();
     let updated = lanting_db::repo::agents::update_config(&state.db, id, None, |current| {
+        // By the packs enabled for the agent as the config is written, so
+        // one enabled meanwhile counts.
+        if let Some(servers) = &req.servers {
+            crate::api::packs::own_shadows(current, &installed, servers)
+                .map_err(ApiError::Conflict)?;
+        }
         let mut config = current.as_object().cloned().unwrap_or_default();
         let mut policy = config
             .get("policy")
