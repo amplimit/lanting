@@ -75,8 +75,11 @@ pub fn decode(channel_id: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// Validate that a config-supplied or platform-supplied string can be
-/// safely embedded in the encoded channel_id. Currently just rejects
-/// the `|` separator. Called by:
+/// safely embedded in the encoded channel_id: no `|` separator, and no
+/// part between slashes that is `.` or `..`. The channel_id is a chat's
+/// address on the dashboard (`/agents/{id}/chats/{chat}`), where a proxy
+/// that decodes `%2F` would merge such a part and act on another
+/// address. A `/` alone stays, as a platform's ids may hold one. Called by:
 /// - Gateway config parser when validating `[[channels.<channel>.accounts]]
 ///   id = ...` (operator could otherwise paste a pipe).
 /// - Channel WS handler when accepting an inbound's `sender_id`
@@ -91,6 +94,11 @@ pub fn validate_channel_id_part(label: &str, value: &str) -> Result<(), String> 
     if value.contains('|') {
         return Err(format!(
             "{label} must not contain `|` (pipe is the channel_id separator); got {value:?}"
+        ));
+    }
+    if value.split('/').any(|part| matches!(part, "." | "..")) {
+        return Err(format!(
+            "{label} must not have a part between slashes that is `.` or `..`; got {value:?}"
         ));
     }
     Ok(())
@@ -156,6 +164,22 @@ mod tests {
     fn validate_rejects_pipe() {
         assert!(validate_channel_id_part("account_id", "alice|bot").is_err());
         assert!(validate_channel_id_part("channel", "tele|gram").is_err());
+    }
+
+    #[test]
+    fn validate_rejects_dot_parts() {
+        for value in ["..", ".", "a/..", "../x", "a/./b", "tg:1/../../agents"] {
+            assert!(
+                validate_channel_id_part("sender_id", value).is_err(),
+                "{value}"
+            );
+        }
+        for value in ["a/b", "a..b", "a/.b", "a/.../b", "tg:1.5", "AbC+/dE="] {
+            assert!(
+                validate_channel_id_part("sender_id", value).is_ok(),
+                "{value}"
+            );
+        }
     }
 
     #[test]

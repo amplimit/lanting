@@ -4,7 +4,7 @@
 
 ## Channel adapters
 
-Lanting ships a stable HTTP + WebSocket protocol at `/api/v1/channel` for external adapter daemons. Adapters run outside Lanting's trust zone and translate between chat platforms and Lanting's wire format.
+Lanting ships a stable HTTP + WebSocket protocol at `/api/v1/channel` for external adapter daemons. Adapters run outside Lanting's trust zone and translate between chat platforms and Lanting's wire format. The ids an adapter sends (of senders, groups and threads) hold no `|` and no part between slashes that is `.` or `..`, which would be merged in a chat's address by a proxy that decodes `%2F`: the gateway drops a message with one.
 
 | Adapter | Repository | Status |
 |---------|-----------|--------|

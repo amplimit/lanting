@@ -1712,6 +1712,7 @@ dependencies = [
  "image",
  "jiff",
  "libc",
+ "memchr",
  "notify",
  "oauth2",
  "pdf-extract",
