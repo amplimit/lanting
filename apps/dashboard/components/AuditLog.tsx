@@ -176,6 +176,7 @@ export function AuditLog({
                 if (e.target.value === "") search("");
               }}
               placeholder={t("addressPlaceholder")}
+              title={t("addressHint")}
               spellCheck={false}
               autoComplete="off"
               className="bg-transparent font-mono text-sm"

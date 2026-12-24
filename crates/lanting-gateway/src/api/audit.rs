@@ -211,7 +211,7 @@ fn build_filter(team_id: Option<TeamId>, q: &AuditQuery) -> Result<ListFilter, A
 }
 
 /// What `ip` of a query asks for: that address as the gateway writes it, or
-/// the addresses that begin so.
+/// the addresses whose text begins so (`1` is the beginning of `10.0.0.1`).
 fn address_match(ip: &str) -> Result<AddressMatch, ApiError> {
     if let Ok(address) = IpAddr::from_str(ip) {
         return Ok(AddressMatch::Is(address.to_canonical().to_string()));
@@ -221,7 +221,15 @@ fn address_match(ip: &str) -> Result<AddressMatch, ApiError> {
             .bytes()
             .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b':')
     {
-        return Ok(AddressMatch::Begins(ip.to_ascii_lowercase()));
+        let ip = ip.to_ascii_lowercase();
+        // An IPv4 address in IPv6 form is written as IPv4.
+        let ip = match ip.strip_prefix("::ffff:") {
+            Some(v4) if !v4.is_empty() && v4.bytes().all(|b| b.is_ascii_digit() || b == b'.') => {
+                v4.to_string()
+            }
+            _ => ip,
+        };
+        return Ok(AddressMatch::Begins(ip));
     }
     Err(ApiError::BadRequest(
         "ip: an IP address, or the beginning of one".into(),
@@ -360,6 +368,8 @@ mod tests {
             ("203.0.113.5", 1),
             (" ::ffff:203.0.113.5 ", 1),
             ("203.0.113.", 2),
+            ("::FFFF:203.0.113.", 2),
+            ("2", 3),
             ("2001:DB8:", 1),
             ("", 3),
             ("192.0.2.1", 0),
