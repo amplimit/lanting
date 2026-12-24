@@ -1261,9 +1261,10 @@ mod tests {
     async fn disabling_takes_out_the_skill_and_the_servers_and_keeps_the_limits() {
         let s = setup(false).await;
         let agent = agent_of_user(&s.state, s.operator.id, None).await;
-        enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
             .expect("enabled");
+        assert!(done.changed);
         let Json(undone) = disable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
             .expect("disabled");
@@ -1290,9 +1291,10 @@ mod tests {
     async fn a_pack_removed_while_enabled_is_missing_and_still_disabled() {
         let s = setup(false).await;
         let agent = agent_of_user(&s.state, s.operator.id, None).await;
-        enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
             .expect("enabled");
+        assert!(done.changed);
         std::fs::remove_file(s.host.dir().join("demo.toml")).expect("rm");
         assert!(s.state.mounts.packs.reload());
         let Json(page) = list(State(s.state.clone()), s.operator.clone())
