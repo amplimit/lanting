@@ -28,6 +28,12 @@ pub const REGISTRY_DIR: &str = "/etc/lanting/packs";
 /// deletes the directory; `update` replaces it.
 pub const FILES_DIR: &str = "/var/lib/lanting/packs";
 
+/// The file in [`FILES_DIR`] the lock of `lanting pack` is taken on: held
+/// by a run of it while it changes packs, and, shared, by the gateway while
+/// it reads a pack's record and files, so that it never reads the files of
+/// one version with the record of another.
+pub const LOCK_FILE: &str = ".lanting-pack.flock";
+
 /// Where packs install what agents run.
 pub const OPT_ROOT: &str = "/opt/lanting";
 
@@ -174,17 +180,18 @@ pub struct PackManifest {
     /// The operator's settings of the pack, for all agents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<PackSetting>,
-    /// MCP servers put in the policy of an agent the pack is enabled for,
-    /// as a policy's `mcp_servers` are written. Each runs a binary the pack
-    /// installs under `/usr/share/lanting/mcp-servers`, with no `secret:`
-    /// value in its `env` and none of the variables of
-    /// [`REFUSED_ENV_PREFIXES`] and [`REFUSED_ENV_KEYS`].
+    /// MCP servers an agent the pack is enabled for gets while it is, as a
+    /// policy's `mcp_servers` are written: added to the agent's policy each
+    /// time it is resolved, from the manifest installed then, never written
+    /// in the agent's own settings. Each runs a binary the pack installs
+    /// under `/usr/share/lanting/mcp-servers`, with no `secret:` value in
+    /// its `env` and none of the variables of [`REFUSED_ENV_PREFIXES`] and
+    /// [`REFUSED_ENV_KEYS`].
     ///
     /// `chats = true` is allowed but grants nothing: the owner's chats
-    /// remain the agent owner's own switch, on the agent's settings page,
-    /// in the agent's own settings and never a role's. Enabling the pack
-    /// adds such a server to the agent's own settings with `chats` off
-    /// unless the owner has turned it on, and never turns it on for them;
+    /// remain the agent owner's own switch, in the agent's own settings and
+    /// never a role's. Such a server runs with `chats` off unless the
+    /// agent's own settings have an entry of its name with them on;
     /// [`Self::wants_chats`] says which servers would like it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -238,6 +245,12 @@ pub struct PackTmpfs {
 /// is checked as a string only: whoever writes it resolves no symbolic
 /// link on the way (opening each directory and the file with
 /// `O_NOFOLLOW`), and writes a new file beside it and renames it over.
+///
+/// The file is one `name=value` per line, the name and the value trimmed;
+/// blank lines and lines starting with `#` are kept as they are, and a
+/// line whose name has a space in it (`export name=value`) sets nothing.
+/// It is not a shell file: a pack's tools read it line by line and must
+/// never `source` it, as a value is taken as it is, quotes and `$` too.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackSetting {
@@ -264,7 +277,7 @@ pub enum SettingKind {
     Int,
     /// `true` or `false`.
     Bool,
-    /// One line of printable text.
+    /// One line of printable text, with no space at its start or end.
     #[serde(rename = "string")]
     Text,
 }
@@ -328,7 +341,9 @@ impl PackLimits {
 impl PackSetting {
     /// Whether the setting may hold `value`: of its type, within `min` and
     /// `max` for an `int`, one printable line of at most
-    /// [`MAX_SETTING_TEXT_BYTES`] for a `string`.
+    /// [`MAX_SETTING_TEXT_BYTES`] for a `string` (no line break, NUL or
+    /// other control character), with no space at its start or end, which
+    /// the file's reader trims.
     pub fn accepts(&self, value: &SettingValue) -> Result<(), String> {
         let name = &self.name;
         match (self.kind, value) {
@@ -351,6 +366,11 @@ impl PackSetting {
                 if text.len() > MAX_SETTING_TEXT_BYTES || text.chars().any(char::is_control) {
                     return Err(format!(
                         "{name} is one line of at most {MAX_SETTING_TEXT_BYTES} bytes"
+                    ));
+                }
+                if text.trim() != text {
+                    return Err(format!(
+                        "{name} has no space at its start or end: the file's reader trims them"
                     ));
                 }
                 Ok(())
@@ -550,9 +570,9 @@ impl PackManifest {
     }
 
     /// Whether one of the pack's MCP servers asks for the owner's chats
-    /// (`chats = true`). It grants nothing: such a server is added to an
-    /// agent's own settings with `chats` off unless the agent's owner has
-    /// turned it on there, and is never turned on for them.
+    /// (`chats = true`). It grants nothing: such a server runs for an agent
+    /// with `chats` off unless the agent's own settings have an entry of its
+    /// name with them on, which only its owner writes.
     #[must_use]
     pub fn wants_chats(&self) -> bool {
         self.mcp_servers.values().any(|server| server.chats)
@@ -1739,6 +1759,31 @@ mod tests {
         assert_eq!(e, "idle_minutes is from 0 to 35791, not 35792");
         assert!(idle.accepts(&SettingValue::Bool(true)).is_err());
         assert!(idle.accepts(&SettingValue::Text("10".into())).is_err());
+    }
+
+    #[test]
+    fn a_text_setting_is_one_line_with_no_space_at_its_ends() {
+        let pack = with(&setting(
+            "name = \"label\"\ntype = \"string\"\ndefault = \"x\"",
+        ))
+        .expect("settings");
+        let label = &pack.settings[0];
+        let text = |s: &str| SettingValue::Text(s.into());
+        assert!(label.accepts(&text("a b = \"$c\"")).is_ok());
+        assert!(
+            label.accepts(&text("")).is_ok(),
+            "an empty value is a value"
+        );
+        for value in ["a\nb", "a\r\nb", "a\0b", " a", "a ", "\ta"] {
+            let e = label.accepts(&text(value)).expect_err(value);
+            assert!(e.starts_with("label "), "{value:?}: {e}");
+        }
+        let e = label.accepts(&text(" a")).expect_err("a space");
+        assert!(e.contains("no space at its start or end"), "{e}");
+        refused(
+            &setting("name = \"a\"\ntype = \"string\"\ndefault = \" x\""),
+            "no space at its start or end",
+        );
     }
 
     fn server(body: &str) -> String {

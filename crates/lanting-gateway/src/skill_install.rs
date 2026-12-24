@@ -41,12 +41,13 @@ const MAX_STAGED_BYTES: usize = 120 * 1024 * 1024;
 const MAX_INSTALLED: usize = 2000;
 const LOOKING: Duration = Duration::from_secs(10);
 /// Free space an install leaves on the filesystem at least.
-const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// A file of a skill to be written.
 #[derive(Debug, Clone)]
-struct File {
-    bytes: Arc<[u8]>,
-    executable: bool,
+pub(crate) struct File {
+    pub(crate) bytes: Arc<[u8]>,
+    pub(crate) executable: bool,
 }
 
 /// The files of a package by path, and how many entries were left out: links
@@ -830,7 +831,12 @@ fn put(
     Ok((skill.name, folder, replaced))
 }
 
-fn write_all(ws: &WorkspaceDir, part: &str, files: &BTreeMap<String, File>) -> std::io::Result<()> {
+/// Write `files`, by their paths, in the new folder `part` of `ws`.
+pub(crate) fn write_all(
+    ws: &WorkspaceDir,
+    part: &str,
+    files: &BTreeMap<String, File>,
+) -> std::io::Result<()> {
     let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
     // Those for every agent are read by other users than the gateway's.
     let made = |of: &WorkspaceDir, name: &str| {

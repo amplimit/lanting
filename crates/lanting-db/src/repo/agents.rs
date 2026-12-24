@@ -206,6 +206,18 @@ pub async fn list_for_owner(pool: &SqlitePool, owner_id: UserId) -> Result<Vec<A
     rows.into_iter().map(Agent::try_from).collect()
 }
 
+/// Every agent, of any owner.
+pub async fn list_all(pool: &SqlitePool) -> Result<Vec<Agent>> {
+    let rows: Vec<AgentRow> = sqlx::query_as::<_, AgentRow>(
+        "SELECT id, owner_id, team_id, name, status, host, pid, config, created_at, updated_at \
+         FROM agents ORDER BY created_at",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    rows.into_iter().map(Agent::try_from).collect()
+}
+
 /// Every agent, of any owner, currently in `status`.
 pub async fn list_with_status(pool: &SqlitePool, status: AgentStatus) -> Result<Vec<Agent>> {
     let rows: Vec<AgentRow> = sqlx::query_as::<_, AgentRow>(

@@ -17,7 +17,7 @@
 use std::sync::OnceLock;
 
 use lanting_core::policy::union;
-use lanting_core::{Policy, TeamId, UserId};
+use lanting_core::{McpServerConfig, Policy, TeamId, UserId};
 use lanting_db::repo::agents::Agent;
 use sqlx::SqlitePool;
 use tracing::{info, warn};
@@ -81,6 +81,16 @@ fn with_egress_mode(mut config: serde_json::Value, mode: &str) -> serde_json::Va
 #[must_use]
 pub fn operator_blocked_domains() -> &'static [String] {
     OPERATOR_BLOCKED_DOMAINS.get().map_or(&[], Vec::as_slice)
+}
+
+/// The installed packs, whose MCP servers the agents they are enabled for
+/// get (issue #520).
+static INSTALLED_PACKS: OnceLock<crate::packs::Packs> = OnceLock::new();
+
+/// Set once, at startup: the registry the gateway reads again as packs are
+/// installed, updated and removed.
+pub fn set_installed_packs(packs: crate::packs::Packs) {
+    let _ = INSTALLED_PACKS.set(packs);
 }
 
 /// The operator's `[mcp]`.
@@ -396,7 +406,23 @@ pub async fn clamps(db: &SqlitePool, owner: UserId, multi_user: bool) -> bool {
 /// granting `memory_mb: 1024` saw the override in their tool
 /// registry but their cgroup was still capped at the system default
 /// 512 MiB. Drift fix.
+///
+/// The MCP servers of the packs enabled for the agent are added as
+/// [`add_pack_servers`] says, by the packs installed now. An agent's start
+/// resolves its policy by the packs whose mounts it gets instead
+/// ([`crate::packs::AgentMounts::packs`]), for the spawner and the Welcome.
 pub async fn for_session(db: &SqlitePool, agent: &Agent, multi_user: bool) -> Policy {
+    let packs = INSTALLED_PACKS.get().map(crate::packs::Packs::snapshot);
+    resolve(db, agent, multi_user, packs.as_deref()).await
+}
+
+/// [`for_session`], by the installed packs `packs` (none without them).
+pub async fn resolve(
+    db: &SqlitePool,
+    agent: &Agent,
+    multi_user: bool,
+    packs: Option<&crate::packs::Installed>,
+) -> Policy {
     let multi_user = clamps(db, agent.owner_id, multi_user).await;
     let (mut owner, lists_read) = owner_policy(db, agent).await;
     // On a single-user gateway the agents may hand tasks to subagents
@@ -418,11 +444,14 @@ pub async fn for_session(db: &SqlitePool, agent: &Agent, multi_user: bool) -> Po
             net.blocked_domains = union(&net.blocked_domains, &own.blocked_domains);
             p
         }
-        None => owner,
+        None => owner.clone(),
     };
     // An unclamped override must not turn them back on.
     if !lists_read {
         unguarded(&mut policy);
+    }
+    if let Some(packs) = packs {
+        add_pack_servers(&mut policy, &owner, multi_user, &agent.config, packs);
     }
     // Remote MCP servers the operator does not allow are not the agent's,
     // whoever set them.
@@ -435,6 +464,74 @@ pub async fn for_session(db: &SqlitePool, agent: &Agent, multi_user: bool) -> Po
         policy.network_policy.egress_proxy = true;
     }
     policy
+}
+
+/// Whether `server` runs as `other` does, the owner's chats aside: the same
+/// binary, arguments, environment and paths (or URL and the rest), whatever
+/// each says of the owner's chats, which are the agent owner's switch.
+#[must_use]
+pub fn runs_alike(server: &McpServerConfig, other: &McpServerConfig) -> bool {
+    let mut alike = server.clone();
+    alike.chats = other.chats;
+    alike.runs_as(other)
+}
+
+/// `policy`, the agent's as resolved, with the MCP servers of the packs
+/// enabled for it (`config.packs`, issue #520) that are installed
+/// (`packs`), by their manifests there: a pack not installed gives none,
+/// and one updated its new servers. Nothing of them is in the agent's own
+/// policy, so disabling a pack takes them away at the next resolution, and
+/// a server the owner's policy stops giving is gone too.
+///
+/// A pack's server is added where `policy` has no server of its name: one
+/// it has, the agent's own or its owner's, is the one that runs, and runs
+/// as it is, but for the owner's chats where it runs as the pack's does,
+/// the owner's chats aside ([`runs_alike`]): they are off unless the
+/// agent's own policy gives them, with an entry of its own that runs as
+/// this one (a server with them that is not the agent's own does not
+/// start). It is added with the owner's chats off, whatever the pack says.
+/// Where the agent is held to its owner's policy `owner` (`clamped`), a
+/// server is added only if `owner` lists one of its name, on, that runs as
+/// the pack's does, as with the agent's own servers: then it is that entry,
+/// with the owner's chats off. Whether MCP is on for the agent is left as
+/// `policy` has it.
+pub fn add_pack_servers(
+    policy: &mut Policy,
+    owner: &Policy,
+    clamped: bool,
+    config: &serde_json::Value,
+    packs: &crate::packs::Installed,
+) {
+    let own: std::collections::HashMap<String, McpServerConfig> = config
+        .pointer("/policy/mcp_servers")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    for name in crate::api::packs::enabled_of(config).into_keys() {
+        let Some(record) = packs.get(&name) else {
+            continue;
+        };
+        for (server, wanted) in &record.manifest.mcp_servers {
+            if let Some(there) = policy.mcp_servers.get_mut(server) {
+                let mine = own.get(server).is_some_and(|mine| mine.runs_as(there));
+                if there.chats && !mine && runs_alike(there, wanted) {
+                    there.chats = false;
+                }
+                continue;
+            }
+            let mut put = if clamped {
+                match owner.mcp_servers.get(server) {
+                    Some(granted) if granted.enabled && runs_alike(granted, wanted) => {
+                        granted.clone()
+                    }
+                    _ => continue,
+                }
+            } else {
+                wanted.clone()
+            };
+            put.chats = false;
+            policy.mcp_servers.insert(server.clone(), put);
+        }
+    }
 }
 
 #[cfg(test)]

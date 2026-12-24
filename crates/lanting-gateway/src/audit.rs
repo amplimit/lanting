@@ -50,6 +50,7 @@ pub const GATEWAY_ACTIONS: &[&str] = &[
     "dreaming.defaults.changed",
     "workspace.browse.changed",
     "tasks.switched",
+    "pack.",
 ];
 
 /// Record one event. Returns `()` regardless of outcome — failures

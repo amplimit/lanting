@@ -40,8 +40,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
 use lanting_core::pack::{
-    FILES_DIR, InstalledPack, MANIFEST_FILE, MAX_MANIFEST_BYTES, PackManifest, PackSource,
-    RECORD_FORMAT, REGISTRY_DIR, SettingValue, Signature,
+    FILES_DIR, InstalledPack, LOCK_FILE, MANIFEST_FILE, MAX_MANIFEST_BYTES, PackManifest,
+    PackSource, RECORD_FORMAT, REGISTRY_DIR, SettingValue, Signature,
 };
 use lanting_core::release;
 
@@ -72,9 +72,6 @@ const MAX_ENTRIES: usize = 10_000;
 
 /// Bytes of a record or a settings file, at most.
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
-
-/// The file in [`FILES_DIR`] the lock of `lanting pack` is taken on.
-const LOCK_FILE: &str = ".lanting-pack.flock";
 
 /// How long `lanting pack` waits for the lock.
 const LOCK_WAIT: Duration = Duration::from_secs(2);

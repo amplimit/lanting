@@ -346,6 +346,9 @@ async fn serve() -> anyhow::Result<()> {
         .map(|p| format!("{} {}", p.name, p.version))
         .collect();
     info!(packs = ?installed, "installed packs");
+    // The agents a pack is enabled for get its MCP servers as their
+    // policies are resolved, by the packs installed then.
+    policy_resolver::set_installed_packs(packs.clone());
     let mounts = packs::Mounts::new(extra_mounts, cfg.tmpfs_mounts.clone(), packs);
 
     // Taken before anything touches the database, the agent socket, agent
@@ -1092,6 +1095,11 @@ fn management() -> Router<AppState> {
         )
         .route("/settings/update/run", get(api::update::run))
         .route("/settings/audit-log", get(api::audit::list_for_gateway))
+        .route("/settings/packs", get(api::packs::list))
+        .route(
+            "/settings/packs/{name}/settings",
+            put(api::packs::settings_put),
+        )
         .route(
             "/settings/backups",
             get(api::update::backups).merge(post(api::update::back_up).layer(few_bytes())),
@@ -1201,6 +1209,10 @@ fn management() -> Router<AppState> {
         .route("/agents/{id}/start", post(api::agents::start))
         .route("/agents/{id}/stop", post(api::agents::stop))
         .route("/agents/{id}/main", put(api::agents::make_main))
+        .route(
+            "/agents/{id}/packs/{name}",
+            put(api::packs::enable).delete(api::packs::disable),
+        )
         .route(
             "/agents/{id}/cron",
             get(api::cron::list).post(api::cron::create),
