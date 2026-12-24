@@ -12,3 +12,60 @@ Shell 命令会得到 `LANTING_CHAT`，即它们所服务的聊天的 id，在�
 | Browser | [lanting-pack-browser](https://github.com/amplimit/lanting-pack-browser) | Playwright CLI + Chromium，用于网页浏览 |
 | Video | [lanting-pack-video](https://github.com/amplimit/lanting-pack-video) | `/watch` 技能（claude-video）+ ffmpeg：视频的帧、缩略图拼图和字幕，提取声音供 `transcribe` 转写，以及截取片段 |
 | Semantic | [lanting-pack-semantic](https://github.com/amplimit/lanting-pack-semantic) | `search_files` 和 `search_chats`：按含义和词语搜索工作区的文本文件和所有者过去的聊天，支持任何语言（multilingual-e5-small，在 CPU 上运行；需要兰亭 0.4.0 或更高版本） |
+
+## 能力包清单
+<a id="pack-manifest"></a>
+
+尚未使用：`lanting pack` 从包含它的版本起读取它（[#520](https://github.com/amplimit/lanting/issues/520)）。在此之前，请按能力包的 README 安装。
+
+每个能力包在顶层带有 `pack.toml`：它需要什么，由兰亭在不认识该能力包的情况下应用。兰亭不认识的键会被拒绝，`seccomp` 也会被拒绝：能力包永远不会放宽系统调用黑名单。
+
+| 键 | 含义 |
+|-----|------|
+| `name` | 小写字母、数字和 `-`，以字母开头 |
+| `version`、`lanting` | 能力包的版本，以及它至少需要的兰亭版本，`major.minor.patch` |
+| `description` | `{ en = "...", zh = "..." }`，`zh` 可省略 |
+| `installer`、`uninstaller` | 能力包中的脚本，以 root 身份运行，用于安装（及更新）和移除 |
+| `skills` | 能力包中的路径，每个是一个 `SKILL.md` 或包含它的目录，放入启用了该能力包的 Agent 的工作区 |
+| `[limits]` | `memory_mb`、`pids_max`：启用了该能力包的 Agent 至少需要的限额 |
+| `[[mounts]]` | `/opt/lanting` 或 `/usr/share/lanting` 下的 `path`，只读，与 `[[extra_mounts]]` 一样对每个 Agent 可见 |
+| `[[tmpfs]]` | `path = "/dev/shm"`，`size_mb` 最多 2048 |
+| `[[settings]]` | `name`、`file`（在能力包的某个挂载中，每行 `name=value`）、`type`（`int`、`bool` 或 `string`）、`default`、`int` 的 `min` 和 `max`、`description` |
+| `[mcp_servers.<name>]` | 与策略的 `mcp_servers` 相同：能力包安装在 `/usr/share/lanting/mcp-servers` 中的 `binary`，不能是远程 `url`，也不能有 `extra_paths_rw` |
+
+例如浏览器能力包的清单：
+
+```toml
+name = "browser"
+version = "0.1.0"
+lanting = "0.4.0"
+installer = "setup.sh"
+uninstaller = "uninstall.sh"
+skills = ["SKILL.md"]
+description = { en = "Playwright CLI and Chromium, for pages web_fetch cannot read." }
+
+[limits]
+memory_mb = 1536
+pids_max = 256
+
+[[mounts]]
+path = "/opt/lanting/node"
+
+[[mounts]]
+path = "/opt/lanting/playwright-cli"
+
+[[tmpfs]]
+path = "/dev/shm"
+size_mb = 1024
+
+[[settings]]
+name = "max_browsers"
+file = "/opt/lanting/playwright-cli/settings.conf"
+type = "int"
+default = 2
+min = 0
+max = 100
+description = { en = "Browsers one agent may run at once; 0: no limit." }
+```
+
+`lanting pack install` 为它安装的每个能力包在 `/etc/lanting/packs/<name>.toml` 中保留一条记录：清单、能力包的来源、它的 SHA-256、签名是否经过验证，以及安装的时间和安装者。

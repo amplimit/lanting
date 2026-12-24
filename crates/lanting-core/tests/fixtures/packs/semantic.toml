@@ -1,0 +1,27 @@
+# The pack.toml of amplimit/lanting-pack-semantic (issue #520), kept here
+# for lanting-core's tests until the pack's next release ships it. It
+# installs under /usr/share/lanting, which agents see already: no mounts.
+name = "semantic"
+version = "0.3.0"
+lanting = "0.4.0"
+installer = "setup.sh"
+uninstaller = "uninstall.sh"
+
+[description]
+en = "search_files and search_chats: the workspace's text files and the owner's past chats, searched by meaning and by words, in any language."
+zh = "search_files 与 search_chats：按含义和词语搜索工作区的文本文件和所有者过去的聊天，支持任何语言。"
+
+[limits]
+# A server holds about 750 MB with its model loaded, 1.2 GB for a moment
+# while it loads, and runs its threads among the agent's processes.
+memory_mb = 2048
+pids_max = 128
+
+[mcp_servers.semantic-files]
+binary = "lanting-semantic"
+args = ["workspace"]
+
+[mcp_servers.semantic-chats]
+binary = "lanting-semantic"
+args = ["chats"]
+chats = true

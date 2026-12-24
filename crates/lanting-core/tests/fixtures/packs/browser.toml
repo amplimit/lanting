@@ -1,0 +1,49 @@
+# The pack.toml of amplimit/lanting-pack-browser (issue #520), kept here
+# for lanting-core's tests until the pack's first release ships it.
+name = "browser"
+version = "0.1.0"
+lanting = "0.4.0"
+installer = "setup.sh"
+uninstaller = "uninstall.sh"
+skills = ["SKILL.md"]
+
+[description]
+en = "Playwright CLI and Chromium, for pages web_fetch cannot read: single-page apps, logins, pages that need clicks."
+zh = "Playwright CLI 与 Chromium，用于 web_fetch 读不到的页面：单页应用、需要登录或点击的页面。"
+
+[limits]
+# Chromium with one tab takes 250-300 MB, 700-900 MB on a heavy page;
+# 1536 suits the default max_browsers = 2.
+memory_mb = 1536
+# Chromium's processes and threads, and the CLI's node, count with the
+# runtime's (about 53 when idle).
+pids_max = 256
+
+[[mounts]]
+path = "/opt/lanting/node"
+
+[[mounts]]
+path = "/opt/lanting/playwright-cli"
+
+# Chromium's renderers talk over POSIX shared memory.
+[[tmpfs]]
+path = "/dev/shm"
+size_mb = 1024
+
+[[settings]]
+name = "max_browsers"
+file = "/opt/lanting/playwright-cli/settings.conf"
+type = "int"
+default = 2
+min = 0
+max = 100
+description = { en = "Browsers one agent may run at once; 0: no limit.", zh = "一个 Agent 同时可运行的浏览器数；0 表示不限。" }
+
+[[settings]]
+name = "idle_minutes"
+file = "/opt/lanting/playwright-cli/settings.conf"
+type = "int"
+default = 10
+min = 0
+max = 35791
+description = { en = "Minutes a browser may stay idle before it closes; 0: never.", zh = "浏览器空闲多少分钟后关闭；0 表示从不。" }

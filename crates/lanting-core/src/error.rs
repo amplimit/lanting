@@ -15,4 +15,7 @@ pub enum Error {
 
     #[error("invalid message content: {0}")]
     InvalidMessage(String),
+
+    #[error("invalid pack: {0}")]
+    InvalidPack(String),
 }
