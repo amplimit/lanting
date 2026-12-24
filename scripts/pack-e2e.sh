@@ -18,14 +18,20 @@
 #   - refuses an archive with a path out of it, a symbolic link or a hard
 #     link, writing nothing;
 #   - leaves nothing when the installer fails on a first install;
+#   - stopped by SIGTERM while the installer runs, puts the pack back
+#     (nothing installed, no stage left), kills every process the installer
+#     started (one in the background and one that left by setsid -f too)
+#     and removes its cgroup; the next run finds nothing to see to;
 #   - installs it with --unsigned-ok --yes: the files root's in
-#     /var/lib/lanting/packs/demo, the installer run, the record 0644 root's,
-#     with installed_by, the signature unsigned and /opt/lanting/demo owned;
+#     /var/lib/lanting/packs/demo, the installer run in a cgroup, the record
+#     0644 root's, with installed_by, the signature unsigned and
+#     /opt/lanting/demo owned;
 #   - lists it;
 #   - refuses another run while one holds the lock;
 #   - updates it from a newer file, keeping the settings file the operator
 #     changed, its installer run with umask 0022 and an environment of its
-#     own, and refuses the same version again;
+#     own, a process it left running by setsid -f killed with a warning, and
+#     refuses the same version again;
 #   - puts the version before back, in one exchange, when the installer of
 #     an update fails;
 #   - removes it: the uninstaller run, the record, its files and
@@ -43,6 +49,10 @@ FILES="$PACKS/demo"
 MOUNT=/opt/lanting/demo
 LOG=/var/tmp/lanting-pack-demo.log
 SEEN=/var/tmp/lanting-pack-demo.env
+# Touched by an installer once it runs, and by what it starts if that
+# outlives it.
+STARTED=/var/tmp/lanting-pack-demo.started
+LATE=/var/tmp/lanting-pack-demo.late
 
 log() { printf '>> %s\n' "$*" >&2; }
 ok()  { printf 'ok %s\n' "$*" >&2; }
@@ -81,6 +91,21 @@ demo_at() {
     sed -i "$2" "$dir/setup.sh"
     tar -C "$work/build" -czf "$work/made/lanting-pack-demo-$1.tar.gz" "lanting-pack-demo-$1"
     printf '%s' "$work/made/lanting-pack-demo-$1.tar.gz"
+}
+
+# `no_cgroup_left`: no cgroup of a pack's script is left.
+no_cgroup_left() {
+    if ls -d /sys/fs/cgroup/lanting-pack-* >/dev/null 2>&1; then
+        ls -d /sys/fs/cgroup/lanting-pack-* >&2
+        die "a cgroup of a pack's script was left"
+    fi
+}
+
+# `clean <file>`: <file>, the output of a run, says of nothing left by a run
+# before it, and that the installer ran in a cgroup.
+clean() {
+    ! grep -q 'stopped before it finished\|has no record\|cgroup cannot be made' "$1" \
+        || { cat "$1" >&2; die "not a clean run"; }
 }
 
 [ $# -eq 1 ] || die "usage: $0 <lanting>"
@@ -182,11 +207,45 @@ failing="$(demo_at 0.1.0 's/^set -eu$/set -eu\nDEMO_FAIL=1/')"
 fails "$out" "$lanting" pack install "$failing" --unsigned-ok --yes
 says "$out" "demo is not installed"
 nothing_installed
+no_cgroup_left
 ok "a failed installer leaves nothing"
+
+log "SIGTERM while the installer runs: put back, nothing of the installer left running"
+rm -f "$STARTED" "$LATE".*
+slow="$(demo_at 0.1.0 "s|^set -eu\$|set -eu\nmkdir -p $MOUNT\n\
+(sleep 3; touch $LATE.background) \&\n\
+setsid -f sh -c 'sleep 3; touch $LATE.setsid'\n\
+touch $STARTED\nsleep 60|")"
+"$lanting" pack install "$slow" --unsigned-ok --yes >"$out" 2>&1 </dev/null &
+running=$!
+for _ in $(seq 100); do
+    [ -e "$STARTED" ] && break
+    sleep 0.1
+done
+[ -e "$STARTED" ] || { cat "$out" >&2; die "the installer did not start"; }
+ls -d /sys/fs/cgroup/lanting-pack-* >/dev/null 2>&1 || die "the installer runs in no cgroup"
+kill -TERM "$running"
+if wait "$running"; then
+    cat "$out" >&2
+    die "succeeded though stopped"
+fi
+says "$out" "lanting pack got SIGTERM: its installer setup.sh was stopped, with every process it started"
+says "$out" "demo is not installed: its files are removed, no record is written"
+nothing_installed
+[ -z "$(find "$PACKS" -mindepth 1 -maxdepth 1 ! -name .lanting-pack.flock)" ] \
+    || { ls -la "$PACKS" >&2; die "something was left in $PACKS"; }
+no_cgroup_left
+sleep 4
+for late in background setsid; do
+    [ ! -e "$LATE.$late" ] || die "a process the installer started ($late) outlived it"
+done
+ok "stopped by SIGTERM: put back, every process of the installer killed"
 
 log "install"
 SUDO_USER=pack-e2e "$lanting" pack install "$signed" --unsigned-ok --yes >"$out" 2>&1 \
     || { cat "$out" >&2; die "install failed"; }
+clean "$out"
+no_cgroup_left
 says "$out" "Signature: NOT VERIFIED"
 says "$out" "Runs as root now: setup.sh"
 says "$out" "Seen read-only in every agent's sandbox: /opt/lanting/demo"
@@ -221,12 +280,19 @@ ok "turned away while the lock is held"
 
 log "update from a newer file, keeping the settings, the installer's environment its own"
 printf 'level=4\n' >"$MOUNT/settings.conf"
-newer="$(demo_at 0.2.0 "s|^set -eu\$|set -eu\n{ umask; env; } >$SEEN|")"
+rm -f "$LATE".*
+newer="$(demo_at 0.2.0 "s|^set -eu\$|set -eu\n{ umask; env; } >$SEEN\n\
+setsid -f sh -c 'sleep 3; touch $LATE.daemon'|")"
 umask 0077
 env LANTING_E2E_LEAK=1 "$lanting" pack install "$newer" --unsigned-ok --yes >"$out" 2>&1 \
     || { cat "$out" >&2; die "update failed"; }
 umask 0022
+clean "$out"
 says "$out" "Kept as they are: /opt/lanting/demo/settings.conf"
+says "$out" "its installer setup.sh left processes running"
+no_cgroup_left
+sleep 4
+[ ! -e "$LATE.daemon" ] || die "a process the installer left running outlived it"
 grep -qx 'version = "0.2.0"' "$RECORD" || { cat "$RECORD" >&2; die "not updated"; }
 [ "$(cat "$MOUNT/VERSION")" = "0.2.0" ] || die "the installer of 0.2.0 did not run"
 [ "$(cat "$MOUNT/settings.conf")" = "level=4" ] || die "the settings were not kept"
@@ -257,7 +323,8 @@ log "remove"
 says "$out" "system packages its installer added stay"
 grep -qx 'removed' "$LOG" || die "the uninstaller did not run"
 nothing_installed
+no_cgroup_left
 ok "removed"
 
-rm -f "$LOG" "$SEEN"
+rm -f "$LOG" "$SEEN" "$STARTED" "$LATE".*
 log "all passed"

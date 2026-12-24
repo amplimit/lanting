@@ -14,16 +14,20 @@
 //! to. Then its files are put in [`FILES_DIR`]`/<name>` in one rename (in
 //! place of the files of the version before, in one exchange), its
 //! installer runs as root from there (umask 0022, an environment of its
-//! own, at most [`SCRIPT_TIMEOUT`]), and its record is written
-//! ([`InstalledPack`], in [`REGISTRY_DIR`]). An installer that fails, or a
-//! record that cannot be written, leaves the pack as it was: the files of
-//! the version before put back, the directories made in the pack's mounts
-//! removed, the record the one before, or none.
+//! own, in a cgroup of its own, at most [`SCRIPT_TIMEOUT`]), and its record
+//! is written ([`InstalledPack`], in [`REGISTRY_DIR`]). An installer that
+//! fails, or is stopped (by the timeout, or SIGINT, SIGTERM or SIGHUP to
+//! `lanting pack`), or a record that cannot be written, leaves the pack as
+//! it was: the files of the version before put back, the directories made
+//! in the pack's mounts removed, the record the one before, or none. No
+//! process the installer started outlives it: its cgroup is killed once it
+//! ends, however it ends.
 //!
 //! One `lanting pack` changes packs at a time: it holds a lock on
 //! [`LOCK_FILE`] in [`FILES_DIR`], as `lanting update` holds one beside the
 //! binaries, once it has checked that [`FILES_DIR`] and the directory it is
-//! in are root's and written by root only.
+//! in are root's and written by root only. With the lock it first sees to
+//! what a run stopped before it finished left ([`Machine::tidy`]).
 
 use std::collections::BTreeSet;
 use std::ffi::CString;
@@ -31,7 +35,8 @@ use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
 use lanting_core::pack::{
@@ -75,8 +80,28 @@ const LOCK_FILE: &str = ".lanting-pack.flock";
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// How long a pack's installer or uninstaller may run: then it is stopped,
-/// with all it started, and an installer's pack put back as it was.
+/// with every process in its [`Tree`], and an installer's pack put back as
+/// it was.
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Where the cgroup v2 hierarchy is, in which each installer and
+/// uninstaller gets a cgroup of its own.
+const CGROUPS: &str = "/sys/fs/cgroup";
+
+/// The start of the name of a script's cgroup: `lanting-pack-<pid>-<n>`,
+/// `<pid>` the `lanting pack` that made it.
+const CGROUP_PREFIX: &str = "lanting-pack-";
+
+/// How long the processes of a script, once killed, are waited for.
+const KILL_WAIT: Duration = Duration::from_secs(10);
+
+/// The start of the name of a stage, the directory beside the installed
+/// packs a pack is unpacked into.
+const STAGE_PREFIX: &str = ".stage-";
+
+/// The signals that stop a `lanting pack` while it changes a pack: its
+/// script is stopped and the pack put back as it was, then it exits.
+const STOPPING: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
 /// The `PATH` of a pack's installer and uninstaller.
 const SCRIPT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -104,6 +129,9 @@ pub struct Machine {
     env: Vec<(String, String)>,
     /// How long an installer or uninstaller may run ([`SCRIPT_TIMEOUT`]).
     script_timeout: Duration,
+    /// The cgroup v2 hierarchy scripts get cgroups of their own in
+    /// ([`CGROUPS`]).
+    cgroups: PathBuf,
     /// The minisign keys signatures are verified with.
     keys: Vec<String>,
     /// The packs taken by name: names and repositories, as [`OFFICIAL`].
@@ -176,7 +204,7 @@ struct Fetched {
 /// checked: what is installed if it is agreed to.
 #[derive(Debug)]
 struct Candidate {
-    stage: tempfile::TempDir,
+    stage: Stage,
     manifest: PackManifest,
     fetched: Fetched,
 }
@@ -188,13 +216,299 @@ struct Placed<'a> {
     name: &'a str,
     /// Where the files were unpacked: those of the version before, once
     /// `exchanged`.
-    stage: tempfile::TempDir,
+    stage: Stage,
     target: &'a Path,
     exchanged: bool,
     /// The pack's mounts that were not there before.
     made: &'a [String],
     /// The settings files, as they were.
     kept: &'a [(String, Vec<u8>)],
+}
+
+/// A directory beside the installed packs ([`STAGE_PREFIX`]), removed with
+/// all it holds when dropped, unless kept: a removal that fails is said,
+/// with how to finish it. One no longer there (renamed into place) is
+/// left as it is.
+#[derive(Debug)]
+struct Stage(Option<tempfile::TempDir>);
+
+impl Stage {
+    fn path(&self) -> &Path {
+        self.0.as_ref().expect("a stage not kept").path()
+    }
+
+    /// Keep it where it is: its path.
+    fn keep(mut self) -> PathBuf {
+        self.0.take().expect("a stage not kept").keep()
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let path = dir.path().to_path_buf();
+            if let Err(e) = dir.close()
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                warn(&format!(
+                    "removing {path} failed ({e}): remove it (sudo rm -rf {path})",
+                    path = path.display()
+                ));
+            }
+        }
+    }
+}
+
+/// The processes of a pack's installer or uninstaller, killed together:
+/// when it ends, fails, runs too long or `lanting pack` is stopped.
+#[derive(Debug)]
+enum Tree {
+    /// A cgroup of its own, under [`CGROUPS`], which the script joined
+    /// before it began: no process it starts leaves it.
+    Cgroup(PathBuf),
+    /// Its process group, by the script's pid, where cgroup v2 cannot be
+    /// used: a process that leaves the group (by `setsid`, or a double
+    /// fork) is not killed with it.
+    Group(libc::pid_t),
+}
+
+impl Tree {
+    /// Which of the processes the script started a kill reaches.
+    fn reach(&self) -> &'static str {
+        match self {
+            Self::Cgroup(_) => "every process it started",
+            Self::Group(_) => {
+                "the processes of its process group (one that left the group is not stopped)"
+            }
+        }
+    }
+
+    /// The processes in it: known of a cgroup only.
+    fn processes(&self) -> Vec<libc::pid_t> {
+        match self {
+            Self::Cgroup(path) => cgroup_processes(path),
+            Self::Group(_) => Vec::new(),
+        }
+    }
+
+    /// Kill every process in it with SIGKILL: by `cgroup.kill` (Linux 5.14
+    /// and later), else each process of the cgroup frozen; or the group.
+    fn kill(&self) {
+        match self {
+            Self::Cgroup(path) => {
+                if write_cgroup(path, "cgroup.kill", "1").is_err() {
+                    let _ = write_cgroup(path, "cgroup.freeze", "1");
+                    for pid in cgroup_processes(path) {
+                        // SAFETY: kill has no preconditions.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                }
+            }
+            // SAFETY: killpg has no preconditions; the group is the
+            // script's own, made for it (process_group(0)).
+            Self::Group(group) => unsafe {
+                libc::killpg(*group, libc::SIGKILL);
+            },
+        }
+    }
+
+    /// Once killed: wait up to [`KILL_WAIT`] for its processes to end, and
+    /// remove its cgroup; what is left is said.
+    fn close(self) {
+        let until = Instant::now() + KILL_WAIT;
+        loop {
+            match &self {
+                Self::Cgroup(path) => {
+                    let left = cgroup_processes(path);
+                    if left.is_empty() {
+                        match std::fs::remove_dir(path) {
+                            Ok(()) => return,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                            Err(e) if Instant::now() >= until => {
+                                warn(&format!(
+                                    "removing the cgroup {path} failed ({e}): remove it (sudo \
+                                     rmdir {path})",
+                                    path = path.display()
+                                ));
+                                return;
+                            }
+                            Err(_) => {}
+                        }
+                    } else if Instant::now() >= until {
+                        warn(&format!(
+                            "processes of a pack's script ({}) are still in {} once killed: see \
+                             to them, then remove it (sudo rmdir {})",
+                            shown_pids(&left),
+                            path.display(),
+                            path.display()
+                        ));
+                        return;
+                    } else {
+                        self.kill();
+                    }
+                }
+                Self::Group(group) => {
+                    // SAFETY: as in kill; signal 0 only looks.
+                    if unsafe { libc::killpg(*group, 0) } != 0 || Instant::now() >= until {
+                        return;
+                    }
+                    self.kill();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// The pids in the cgroup at `path`; none when it cannot be read.
+fn cgroup_processes(path: &Path) -> Vec<libc::pid_t> {
+    std::fs::read_to_string(path.join("cgroup.procs"))
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Write `value` to the file `file` of the cgroup at `path`.
+fn write_cgroup(path: &Path, file: &str, value: &str) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path.join(file))?
+        .write_all(value.as_bytes())
+}
+
+fn shown_pids(pids: &[libc::pid_t]) -> String {
+    let shown: Vec<String> = pids.iter().map(ToString::to_string).collect();
+    format!("pid {}", shown.join(", "))
+}
+
+/// The signal of [`STOPPING`] caught while an [`Interrupt`] is held; 0
+/// when none.
+static CAUGHT: AtomicI32 = AtomicI32::new(0);
+
+/// How many [`Interrupt`]s are held, and the actions of the signals of
+/// [`STOPPING`] before the first was taken, put back when the last goes.
+static HELD: std::sync::Mutex<(usize, Vec<(libc::c_int, libc::sigaction)>)> =
+    std::sync::Mutex::new((0, Vec::new()));
+
+extern "C" fn catch(signal: libc::c_int) {
+    CAUGHT.store(signal, Ordering::SeqCst);
+}
+
+/// While it is held, a signal of [`STOPPING`] does not end `lanting pack`
+/// but is noted ([`Interrupt::caught`]), for it to stop the script it runs,
+/// put the pack back as it was and then exit: from when a pack's files are
+/// put in place until its record is written, or while an uninstaller runs.
+/// A signal ignored when it is taken (as under `nohup`) stays ignored.
+#[derive(Debug)]
+struct Interrupt(());
+
+impl Interrupt {
+    fn hold() -> Self {
+        let mut held = HELD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.0 == 0 {
+            CAUGHT.store(0, Ordering::SeqCst);
+            for signal in STOPPING {
+                // SAFETY: a sigaction of zeros is a valid value; sigaction
+                // reads `caught` and writes `old`, both living through the
+                // call; `catch` only stores to an atomic, which is
+                // async-signal-safe.
+                unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
+                        || old.sa_sigaction == libc::SIG_IGN
+                    {
+                        continue;
+                    }
+                    let mut caught: libc::sigaction = std::mem::zeroed();
+                    caught.sa_sigaction = catch as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                    libc::sigemptyset(&mut caught.sa_mask);
+                    caught.sa_flags = libc::SA_RESTART;
+                    if libc::sigaction(signal, &caught, &mut old) == 0 {
+                        held.1.push((signal, old));
+                    }
+                }
+            }
+        }
+        held.0 += 1;
+        Self(())
+    }
+
+    /// The signal caught, if one was.
+    fn caught() -> Option<libc::c_int> {
+        match CAUGHT.load(Ordering::SeqCst) {
+            0 => None,
+            signal => Some(signal),
+        }
+    }
+}
+
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        let mut held = HELD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.0 = held.0.saturating_sub(1);
+        if held.0 == 0 {
+            for (signal, old) in held.1.drain(..) {
+                // SAFETY: `old` is the action sigaction gave for `signal`.
+                unsafe { libc::sigaction(signal, &old, std::ptr::null_mut()) };
+            }
+        }
+    }
+}
+
+/// The name of the signal `signal`, as messages say it.
+fn signal_name(signal: libc::c_int) -> &'static str {
+    match signal {
+        libc::SIGINT => "SIGINT (Ctrl-C)",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGHUP => "SIGHUP (a hangup)",
+        _ => "a signal",
+    }
+}
+
+/// Say `text` as a warning on stderr: never a panic where stderr is gone
+/// (a hangup), as it may be said while a pack is put back.
+fn warn(text: &str) {
+    let _ = writeln!(std::io::stderr(), "warning: {text}");
+}
+
+/// Whether the script `child` has ended, without reaping it: its pid (and
+/// its process group) stays its own until it is waited for.
+#[cfg(target_os = "linux")]
+fn ended(child: &mut std::process::Child) -> std::io::Result<bool> {
+    let pid: libc::id_t = child.id();
+    // SAFETY: a siginfo_t of zeros is a valid value, and its si_pid is 0
+    // unless waitid finds the child ended; `info` lives through the call.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let done = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if done != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+    // SAFETY: waitid filled `info` (or left it zeros).
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ended(child: &mut std::process::Child) -> std::io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
 }
 
 impl Machine {
@@ -205,6 +519,7 @@ impl Machine {
             as_root: true,
             env: Vec::new(),
             script_timeout: SCRIPT_TIMEOUT,
+            cgroups: PathBuf::from(CGROUPS),
             keys: signature::TRUSTED_KEYS
                 .iter()
                 .map(|key| (*key).to_string())
@@ -269,7 +584,165 @@ impl Machine {
         }
         self.own_dir(within)?;
         self.own_dir(&files)?;
-        Lock::take(&files.join(LOCK_FILE), "lanting pack", LOCK_WAIT)
+        let lock = Lock::take(&files.join(LOCK_FILE), "lanting pack", LOCK_WAIT)?;
+        self.tidy()?;
+        Ok(lock)
+    }
+
+    /// See to what a `lanting pack` stopped before it finished (killed, or
+    /// the machine stopped) left, once the lock is held, so that no other
+    /// run is changing it: what is left running of its script is killed,
+    /// its stages and its records not yet in place removed, each said. A
+    /// stage that holds the version of a pack its record names, while the
+    /// pack's files are of another, is an update stopped before it was put
+    /// back: that is said, with how to put it back, and nothing is done
+    /// until it is. A pack's files with no record are said.
+    fn tidy(&self) -> anyhow::Result<()> {
+        self.stop_left_cgroups();
+        let stopped = "left by a lanting pack stopped before it finished";
+        let files = self.files();
+        let mut names: Vec<String> = std::fs::read_dir(&files)
+            .with_context(|| format!("reading {}", files.display()))?
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        let mut blocked = Vec::new();
+        for name in &names {
+            let path = files.join(name);
+            if name.starts_with(STAGE_PREFIX) {
+                if let Some(how) = self.stopped_update(&path) {
+                    blocked.push(how);
+                    continue;
+                }
+                match std::fs::remove_dir_all(&path) {
+                    Ok(()) => warn(&format!("removed {}, {stopped}", path.display())),
+                    Err(e) => warn(&format!(
+                        "{path} was {stopped}, and removing it failed ({e}): remove it (sudo rm \
+                         -rf {path})",
+                        path = path.display()
+                    )),
+                }
+            } else if !name.starts_with('.')
+                && lanting_core::pack::record_path(name).is_some()
+                && std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+                && matches!(self.record(name), Ok(None))
+            {
+                warn(&format!(
+                    "{} holds the files of {name}, but {name} has no record: an install or a \
+                     removal of {name} was stopped before it finished, and what its installer \
+                     made is not undone. Install {name} again, or remove its files (sudo rm -rf \
+                     {})",
+                    path.display(),
+                    path.display()
+                ));
+            }
+        }
+        let registry = self.registry();
+        if let Ok(listed) = std::fs::read_dir(&registry) {
+            let mut parts: Vec<PathBuf> = listed
+                .filter_map(|entry| {
+                    let path = entry.ok()?.path();
+                    let name = path.file_name()?.to_str()?;
+                    (name.starts_with('.') && name.ends_with(".toml.part")).then_some(path)
+                })
+                .collect();
+            parts.sort();
+            for path in parts {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => warn(&format!(
+                        "removed {}, a record not yet in place, {stopped}",
+                        path.display()
+                    )),
+                    Err(e) => warn(&format!(
+                        "{path}, a record not yet in place, was {stopped}, and removing it \
+                         failed ({e}): remove it (sudo rm -f {path})",
+                        path = path.display()
+                    )),
+                }
+            }
+        }
+        if !blocked.is_empty() {
+            bail!("{}", blocked.join("\n"));
+        }
+        Ok(())
+    }
+
+    /// How to put back the update the stage at `stage` is left of, when it
+    /// holds the version of a pack its record names while the pack's files
+    /// are of another (or missing): what an update stopped between putting
+    /// the new files in place and putting the old ones back leaves.
+    fn stopped_update(&self, stage: &Path) -> Option<String> {
+        let staged = manifest_in(stage)?;
+        let record = self.record(&staged.name).ok()??;
+        if record.manifest.version != staged.version {
+            return None;
+        }
+        let target = self.files_of(&staged.name);
+        let there = manifest_in(&target);
+        if there.as_ref().is_some_and(|m| m.version == staged.version) {
+            return None;
+        }
+        let (stage, target_shown) = (stage.display(), target.display());
+        let (holds, how) = if std::fs::symlink_metadata(&target).is_ok() {
+            (
+                match &there {
+                    Some(manifest) => format!("holds {}", manifest.version),
+                    None => "holds no pack".to_string(),
+                },
+                format!(
+                    "sudo mv -T {target_shown} {stage}.new && sudo mv -T {stage} {target_shown} \
+                     && sudo rm -rf {stage}.new"
+                ),
+            )
+        } else {
+            (
+                "is missing".to_string(),
+                format!("sudo mv -T {stage} {target_shown}"),
+            )
+        };
+        Some(format!(
+            "{stage} holds {name} {version}, the version its record names, and {target_shown} \
+             {holds}: an update of {name} was stopped before the files of {version} were put \
+             back. Put them back ({how}), then run lanting pack again; what the installer of \
+             the update changed is not undone. Refusing to go on until then",
+            name = staged.name,
+            version = staged.version,
+        ))
+    }
+
+    /// Kill what is left in the cgroups of scripts of a `lanting pack`
+    /// that is gone (killed, so it could not), and remove them, each said.
+    fn stop_left_cgroups(&self) {
+        let Ok(listed) = std::fs::read_dir(&self.cgroups) else {
+            return;
+        };
+        for entry in listed.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(pid) = name
+                .strip_prefix(CGROUP_PREFIX)
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|pid| pid.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == std::process::id() || crate::lock::is_lanting(pid) {
+                continue;
+            }
+            let tree = Tree::Cgroup(entry.path());
+            let left = tree.processes();
+            tree.kill();
+            if !left.is_empty() {
+                warn(&format!(
+                    "killed {}, left running in {} by the script of a lanting pack stopped \
+                     before it finished",
+                    shown_pids(&left),
+                    entry.path().display()
+                ));
+            }
+            tree.close();
+        }
     }
 
     /// Make `dir` if it is missing, mode 0755, root's; then refuse it unless
@@ -516,10 +989,12 @@ impl Machine {
 
     /// Unpack `fetched` beside the installed packs and check its manifest.
     fn prepare(&self, fetched: Fetched) -> anyhow::Result<Candidate> {
-        let stage = tempfile::Builder::new()
-            .prefix(".stage-")
-            .tempdir_in(self.files())
-            .context("making a directory to unpack the pack into")?;
+        let stage = Stage(Some(
+            tempfile::Builder::new()
+                .prefix(STAGE_PREFIX)
+                .tempdir_in(self.files())
+                .context("making a directory to unpack the pack into")?,
+        ));
         unpack(&fetched.archive, stage.path())?;
         let text = read_regular(
             &stage.path().join(MANIFEST_FILE),
@@ -561,7 +1036,7 @@ impl Machine {
     /// Refuse `fetched` unless its signature verified or `unsigned_ok` lets
     /// it in, which it does for a pack's file, and for an official release
     /// only while this Lanting has no release key ([`signature::TRUSTED_KEYS`]
-    /// empty). Checked before anything of it is unpacked or read.
+    /// empty). Checked before anything of it is unpacked or parsed.
     fn may_install(&self, fetched: &Fetched, unsigned_ok: bool) -> anyhow::Result<()> {
         let Checked::Unverified(why) = &fetched.checked else {
             return Ok(());
@@ -650,8 +1125,9 @@ impl Machine {
 
     /// Install `candidate` over `previous`: its files in place, its
     /// installer run, the settings files kept, its record written. An
-    /// installer that fails, or a record that cannot be written, leaves the
-    /// pack as it was ([`Self::put_back`]).
+    /// installer that fails or is stopped, a signal of [`STOPPING`] before
+    /// the record is written, or a record that cannot be written, leaves
+    /// the pack as it was ([`Self::put_back`]).
     fn apply(
         &self,
         candidate: Candidate,
@@ -676,6 +1152,7 @@ impl Machine {
         };
         let target = self.files_of(&name);
         set_mode(stage.path(), 0o755)?;
+        let _interrupt = Interrupt::hold();
         let exchanged = place(stage.path(), &target)?;
         let placed = Placed {
             name: &name,
@@ -693,6 +1170,9 @@ impl Machine {
         let mut warning = None;
         if let Err(e) = self.write_settings(&kept) {
             warning = Some(format!("its settings files were not all kept: {e:#}"));
+        }
+        if let Some(signal) = Interrupt::caught() {
+            return Err(self.put_back(anyhow!("lanting pack got {}", signal_name(signal)), placed));
         }
         let record = InstalledPack {
             format: RECORD_FORMAT,
@@ -789,49 +1269,169 @@ impl Machine {
     }
 
     /// Run the pack's `script` (its `what`, `installer`) from its files at
-    /// `dir`, with no input, in a process group of its own, its environment
-    /// only [`script_env`] and `Machine::env`. Stopped, with all its group,
-    /// after `Machine::script_timeout`.
+    /// `dir`, with no input, its environment only [`script_env`] and
+    /// `Machine::env`, in a cgroup of its own ([`Self::spawn_script`]).
+    /// Once it ends, fails, runs longer than `Machine::script_timeout`, or
+    /// a signal of [`STOPPING`] is caught ([`Interrupt`]), every process in
+    /// its [`Tree`] is killed and waited for: none outlives it. Not run at
+    /// all once such a signal is caught.
     fn run_script(&self, dir: &Path, script: &str, what: &str) -> anyhow::Result<()> {
-        use std::os::unix::process::CommandExt as _;
-
+        if let Some(signal) = Interrupt::caught() {
+            bail!(
+                "lanting pack got {}, so its {what} {script} was not run",
+                signal_name(signal)
+            );
+        }
         println!("Running its {what}, {script}…");
-        let mut child = std::process::Command::new(dir.join(script))
-            .current_dir(dir)
-            .env_clear()
-            .envs(script_env())
-            .envs(self.env.iter().map(|(key, value)| (key, value)))
-            .stdin(std::process::Stdio::null())
-            .process_group(0)
-            .spawn()
-            .with_context(|| format!("running its {what} {script}"))?;
-        let until = std::time::Instant::now() + self.script_timeout;
-        let status = loop {
-            if let Some(status) = child
-                .try_wait()
-                .with_context(|| format!("waiting for its {what} {script}"))?
-            {
-                break status;
+        let (mut child, tree) = self.spawn_script(dir, script, what)?;
+        let until = Instant::now() + self.script_timeout;
+        let stopped = loop {
+            if let Some(signal) = Interrupt::caught() {
+                break Some(anyhow!(
+                    "lanting pack got {}: its {what} {script} was stopped, with {}",
+                    signal_name(signal),
+                    tree.reach()
+                ));
             }
-            if std::time::Instant::now() >= until {
-                if let Ok(group) = libc::pid_t::try_from(child.id()) {
-                    // SAFETY: killpg has no preconditions; the group is the
-                    // child's own, made for it (process_group(0)).
-                    unsafe { libc::killpg(group, libc::SIGKILL) };
+            match ended(&mut child) {
+                Ok(true) => break None,
+                Ok(false) => {}
+                Err(e) => {
+                    break Some(anyhow!(
+                        "waiting for its {what} {script} failed ({e}): it was stopped, with {}",
+                        tree.reach()
+                    ));
                 }
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!(
-                    "its {what} {script} did not finish in {}: it was stopped, with all it started",
-                    shown_duration(self.script_timeout)
-                );
+            }
+            if Instant::now() >= until {
+                break Some(anyhow!(
+                    "its {what} {script} did not finish in {}: it was stopped, with {}",
+                    shown_duration(self.script_timeout),
+                    tree.reach()
+                ));
             }
             std::thread::sleep(Duration::from_millis(100));
         };
+        // What it left running once it ended, as nothing it starts may
+        // outlive it: a pack that needs a service installs a systemd unit.
+        let pid = child.id() as libc::pid_t;
+        let left: Vec<libc::pid_t> = tree.processes().into_iter().filter(|p| *p != pid).collect();
+        if stopped.is_some() {
+            let _ = child.kill();
+        }
+        tree.kill();
+        let status = child.wait();
+        tree.close();
+        if let Some(stopped) = stopped {
+            return Err(stopped);
+        }
+        let status = status.with_context(|| format!("waiting for its {what} {script}"))?;
+        if !left.is_empty() {
+            warn(&format!(
+                "its {what} {script} left processes running ({}): they were killed, as no process \
+                 a pack's {what} starts may outlive it. A pack that needs a service installs a \
+                 systemd unit",
+                shown_pids(&left)
+            ));
+        }
         if !status.success() {
             bail!("its {what} {script} failed ({status})");
         }
         Ok(())
+    }
+
+    /// Start the pack's `script` from `dir`, as [`Self::run_script`] runs
+    /// it, in a process group of its own and, where cgroup v2 can be used,
+    /// in a cgroup of its own it joins before it begins
+    /// ([`Self::make_cgroup`]); else, with a warning, in its process group
+    /// alone.
+    fn spawn_script(
+        &self,
+        dir: &Path,
+        script: &str,
+        what: &str,
+    ) -> anyhow::Result<(std::process::Child, Tree)> {
+        use std::os::unix::process::CommandExt as _;
+
+        let command = || {
+            let mut command = std::process::Command::new(dir.join(script));
+            command
+                .current_dir(dir)
+                .env_clear()
+                .envs(script_env())
+                .envs(self.env.iter().map(|(key, value)| (key, value)))
+                .stdin(std::process::Stdio::null())
+                .process_group(0);
+            command
+        };
+        let why = match self.make_cgroup() {
+            Ok((cgroup, procs)) => {
+                let fd = procs.as_raw_fd();
+                let mut joining = command();
+                // SAFETY: between fork and exec the closure calls only
+                // write(2), which is async-signal-safe, on a descriptor that
+                // stays open until spawn returns.
+                unsafe {
+                    joining.pre_exec(move || {
+                        if libc::write(fd, b"0".as_ptr().cast(), 1) == 1 {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::last_os_error())
+                        }
+                    });
+                }
+                let spawned = joining.spawn();
+                drop(procs);
+                match spawned {
+                    Ok(child) => return Ok((child, Tree::Cgroup(cgroup))),
+                    // The script did not start: it starts once, below. Its
+                    // error is said if it fails there too, not this one.
+                    Err(e) => {
+                        let _ = std::fs::remove_dir(&cgroup);
+                        format!("joining {} failed: {e}", cgroup.display())
+                    }
+                }
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        let child = command()
+            .spawn()
+            .with_context(|| format!("running its {what} {script}"))?;
+        warn(&format!(
+            "a cgroup cannot be made for its {what} ({why}): it runs in a process group of its \
+             own instead, and a process it starts that leaves that group (by setsid, or a double \
+             fork) is not stopped with it"
+        ));
+        let group = child.id() as libc::pid_t;
+        Ok((child, Tree::Group(group)))
+    }
+
+    /// A cgroup of its own for a script, in `Machine::cgroups` when that is
+    /// a cgroup v2 hierarchy, and its `cgroup.procs` open for writing.
+    fn make_cgroup(&self) -> anyhow::Result<(PathBuf, std::fs::File)> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        if !self.cgroups.join("cgroup.controllers").is_file() {
+            bail!("{} is not a cgroup v2 hierarchy", self.cgroups.display());
+        }
+        let path = self.cgroups.join(format!(
+            "{CGROUP_PREFIX}{}-{}",
+            std::process::id(),
+            MADE.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir(&path).with_context(|| format!("making {}", path.display()))?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(path.join("cgroup.procs"))
+        {
+            Ok(procs) => Ok((path, procs)),
+            Err(e) => {
+                let _ = std::fs::remove_dir(&path);
+                Err(e).with_context(|| format!("opening {}/cgroup.procs", path.display()))
+            }
+        }
     }
 
     /// The settings files of `old` that `new` has too, with what they hold:
@@ -1041,6 +1641,12 @@ fn read_regular(path: &Path, most: u64) -> anyhow::Result<String> {
         bail!("{} is larger than {most} bytes", path.display());
     }
     Ok(text)
+}
+
+/// The manifest of the pack whose files are in `dir`, when it can be read.
+fn manifest_in(dir: &Path) -> Option<PackManifest> {
+    let text = read_regular(&dir.join(MANIFEST_FILE), MAX_MANIFEST_BYTES as u64 + 1).ok()?;
+    PackManifest::parse(&text).ok()
 }
 
 /// The record at `path` of the pack `name`, or why it cannot be read.
@@ -1777,6 +2383,14 @@ pub async fn update(
             .update_one(http, github, entry, unsigned_ok, yes)
             .await
         {
+            // Stopped by a signal: the packs after it are left as they are.
+            if let Some(signal) = Interrupt::caught() {
+                return Err(e.context(format!(
+                    "lanting pack got {}: the packs after {} are not looked at",
+                    signal_name(signal),
+                    entry.name
+                )));
+            }
             eprintln!("{}: {e:#}", entry.name);
             failed.push(entry.name.clone());
         }
@@ -1956,6 +2570,7 @@ pub fn remove(machine: &Machine, name: &str, yes: bool) -> anyhow::Result<()> {
          programs may use: remove them yourself if nothing needs them"
     );
     confirm(&format!("Remove {name}?"), yes)?;
+    let _interrupt = Interrupt::hold();
     if let Some(uninstaller) = &record.manifest.uninstaller {
         if !files.is_dir() {
             bail!(
@@ -1964,7 +2579,14 @@ pub fn remove(machine: &Machine, name: &str, yes: bool) -> anyhow::Result<()> {
                 files.display()
             );
         }
-        machine.run_script(&files, uninstaller, "uninstaller")?;
+        machine
+            .run_script(&files, uninstaller, "uninstaller")
+            .with_context(|| {
+                format!(
+                    "{name} is not removed: its record and its files are as they were; what its \
+                     uninstaller changed before it ended is not undone"
+                )
+            })?;
     }
     let path = machine.record_path(&name);
     std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
@@ -2005,6 +2627,7 @@ mod tests {
             as_root: false,
             env: vec![("PACK_TEST_ROOT".into(), dir.display().to_string())],
             script_timeout: SCRIPT_TIMEOUT,
+            cgroups: PathBuf::from(CGROUPS),
             keys: vec![signature::TEST_KEY.to_string()],
             official: vec![("demo".into(), "amplimit/lanting-pack-demo".into())],
             lanting: "0.4.3".into(),
@@ -2211,7 +2834,8 @@ mod tests {
         let err = install_file(&machine, &signed, false).await.unwrap_err();
         assert!(err.to_string().contains("no release key yet"), "{err}");
 
-        // Refused before anything of it is read: not even an archive.
+        // Refused before anything of it is unpacked or parsed: not even an
+        // archive.
         let junk = file(files.path(), "junk.tar.gz", b"not a pack");
         let err = install_file(&machine, &junk, false).await.unwrap_err();
         assert!(err.to_string().contains("--unsigned-ok"), "{err:#}");
@@ -2709,6 +3333,133 @@ mod tests {
         assert_eq!(shown_duration(SCRIPT_TIMEOUT), "30 minutes");
     }
 
+    #[tokio::test]
+    async fn no_process_an_installer_starts_outlives_it() {
+        let host = tempfile::tempdir().unwrap();
+        let machine = machine_in(host.path());
+        let files = tempfile::tempdir().unwrap();
+        let failing = file(
+            files.path(),
+            "failing.tar.gz",
+            &probe("#!/bin/sh\nsleep 2 && touch \"$PACK_TEST_ROOT/late-failed\" &\nexit 1\n"),
+        );
+        let err = install_file(&machine, &failing, true).await.unwrap_err();
+        let said = format!("{err:#}");
+        assert!(
+            said.contains("failed (exit status: 1)") && said.contains("probe is not installed"),
+            "{said}"
+        );
+        let working = file(
+            files.path(),
+            "working.tar.gz",
+            &probe("#!/bin/sh\nsleep 2 && touch \"$PACK_TEST_ROOT/late-installed\" &\nexit 0\n"),
+        );
+        install_file(&machine, &working, true).await.unwrap();
+        assert!(machine.record("probe").unwrap().is_some());
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(
+            !host.path().join("late-failed").exists(),
+            "a process of an installer that failed outlived it"
+        );
+        assert!(
+            !host.path().join("late-installed").exists(),
+            "a process of an installer that finished outlived it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_process_that_leaves_the_installer_s_session_is_stopped_with_it() {
+        let host = tempfile::tempdir().unwrap();
+        let machine = machine_in(host.path());
+        match machine.make_cgroup() {
+            Ok((cgroup, procs)) => {
+                drop(procs);
+                std::fs::remove_dir(&cgroup).unwrap();
+            }
+            Err(e) => {
+                // Not root: scripts/pack-e2e.sh checks it, as root.
+                eprintln!("skipped: no cgroup can be made here ({e:#})");
+                return;
+            }
+        }
+        let files = tempfile::tempdir().unwrap();
+        let escaping = |marker: &str, code: u8| {
+            probe(&format!(
+                "#!/bin/sh\nsetsid -f sh -c 'sleep 2; touch \"$PACK_TEST_ROOT/{marker}\"'\nexit \
+                 {code}\n"
+            ))
+        };
+        let failing = file(
+            files.path(),
+            "failing.tar.gz",
+            &escaping("escaped-failed", 1),
+        );
+        let err = install_file(&machine, &failing, true).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("probe is not installed"),
+            "{err:#}"
+        );
+        let working = file(
+            files.path(),
+            "working.tar.gz",
+            &escaping("escaped-installed", 0),
+        );
+        install_file(&machine, &working, true).await.unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!host.path().join("escaped-failed").exists());
+        assert!(!host.path().join("escaped-installed").exists());
+    }
+
+    #[tokio::test]
+    async fn what_a_run_stopped_before_it_finished_left_is_seen_to() {
+        let host = tempfile::tempdir().unwrap();
+        let machine = machine_in(host.path());
+        let files = tempfile::tempdir().unwrap();
+        let path = file(files.path(), "demo.tar.gz", &demo("0.1.0", ""));
+        install_file(&machine, &path, true).await.unwrap();
+
+        // A stage and a record not yet in place: removed.
+        let stage = machine.files().join(".stage-left");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join("x"), "x").unwrap();
+        let part = machine.registry().join(".demo.toml.part");
+        std::fs::write(&part, "x").unwrap();
+        drop(machine.lock().unwrap());
+        assert!(!stage.exists());
+        assert!(!part.exists());
+        assert!(machine.record("demo").unwrap().is_some());
+
+        // An update stopped before the files of the version before were
+        // put back: said, with how to put them back, and refused till then.
+        let stage = machine.files().join(".stage-update");
+        std::fs::create_dir(&stage).unwrap();
+        for entry in std::fs::read_dir(machine.files_of("demo")).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), stage.join(entry.file_name())).unwrap();
+        }
+        let manifest = machine.files_of("demo").join("pack.toml");
+        let newer = std::fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("version = \"0.1.0\"", "version = \"0.2.0\"");
+        std::fs::write(&manifest, newer).unwrap();
+        let said = format!("{:#}", machine.lock().unwrap_err());
+        assert!(
+            said.contains("holds demo 0.1.0, the version its record names")
+                && said.contains("holds 0.2.0: an update of demo was stopped")
+                && said.contains("sudo mv -T"),
+            "{said}"
+        );
+        assert!(stage.is_dir(), "kept");
+        let err = remove(&machine, "demo", true).unwrap_err();
+        assert!(err.to_string().contains("an update of demo"), "{err}");
+        assert!(machine.record("demo").unwrap().is_some());
+
+        std::fs::remove_dir_all(machine.files_of("demo")).unwrap();
+        std::fs::rename(&stage, machine.files_of("demo")).unwrap();
+        drop(machine.lock().unwrap());
+        remove(&machine, "demo", true).unwrap();
+    }
+
     #[test]
     fn a_mount_is_deleted_without_following_a_link() {
         let host = tempfile::tempdir().unwrap();
@@ -2977,7 +3728,7 @@ mod tests {
         ))
         .unwrap();
         let candidate = Candidate {
-            stage: tempfile::tempdir().unwrap(),
+            stage: Stage(Some(tempfile::tempdir().unwrap())),
             manifest,
             fetched: Fetched {
                 archive: Vec::new(),

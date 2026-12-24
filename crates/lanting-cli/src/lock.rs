@@ -135,11 +135,8 @@ fn held_by(file: &mut std::fs::File, path: &Path, command: &str) -> String {
     let _ = file.read_to_string(&mut text);
     // Named only while it is a lanting: a pid left in the file may be
     // another process's by now.
-    let lanting = |pid: u32| {
-        std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| runs_lanting(&comm))
-    };
     match text.trim().parse::<u32>() {
-        Ok(pid) if pid > 0 && lanting(pid) => {
+        Ok(pid) if pid > 0 && is_lanting(pid) => {
             format!("another {command} runs (pid {pid})")
         }
         _ => format!(
@@ -148,6 +145,11 @@ fn held_by(file: &mut std::fs::File, path: &Path, command: &str) -> String {
             path.display()
         ),
     }
+}
+
+/// Whether the process `pid` is there and is a `lanting`.
+pub fn is_lanting(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| runs_lanting(&comm))
 }
 
 /// Whether a process whose `/proc/<pid>/comm` is `comm` is a `lanting`.
