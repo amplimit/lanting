@@ -49,7 +49,7 @@ export default function SettingsPage() {
             {error}
           </p>
         )}
-        <Contents />
+        <Contents reserve />
         <LoginSetting />
         <TasksSwitch />
         {browse && (

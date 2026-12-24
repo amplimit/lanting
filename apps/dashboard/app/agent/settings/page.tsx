@@ -29,7 +29,7 @@ import {
   Zap,
   type LucideIcon,
 } from "lucide-react";
-import { Contents } from "@/components/Contents";
+import { Contents, FEWEST } from "@/components/Contents";
 import { Sheet, Tile } from "@/components/Widgets";
 import Link from "next/link";
 import { useFormatter, useTranslations } from "use-intl";
@@ -976,7 +976,7 @@ function SettingsSheet(props: {
   const t = useTranslations("agentSettings");
   return (
     <Sheet {...props} note={t("sections.note")}>
-      <Contents />
+      <Contents reserve={Object.values(SECTIONS).filter((sheet) => sheet === props.id).length >= FEWEST} />
       {props.children}
     </Sheet>
   );

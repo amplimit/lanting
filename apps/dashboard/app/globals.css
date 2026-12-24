@@ -1332,6 +1332,9 @@
   .toc[hidden] {
     display: none;
   }
+  .toc[data-pending] {
+    visibility: hidden;
+  }
   .toc-title {
     display: none;
   }
