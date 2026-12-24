@@ -1029,10 +1029,12 @@ export type AuditEntryView = {
 export type AuditListResponse = {
   entries: AuditEntryView[];
   next_before: string | null;
+  /** Sent back as `before_id` with `next_before`. */
+  next_before_id?: string | null;
 };
 
-/** What of an audit log to list; `before` is the page's anchor. */
-export type AuditFilter = { actionPrefix?: string; ip?: string; before?: string };
+/** What of an audit log to list; `before` and `beforeId` are the page's anchor. */
+export type AuditFilter = { actionPrefix?: string; ip?: string; before?: string; beforeId?: string };
 
 // The gateway answers errors with `{"error": "<kind>: <message>"}`; the
 // kind repeats the status, so only the message is shown.
@@ -1876,6 +1878,7 @@ export const api = {
         action_prefix: filter.actionPrefix,
         ip: filter.ip,
         before: filter.before,
+        before_id: filter.beforeId,
         limit,
       })}`,
     ),

@@ -4,14 +4,14 @@
  * An audit log, newest first: a team's (`/team/audit?id=`) or the
  * gateway's own (`/settings/audit`).
  *
- * Pagination is `before=<rfc3339>` cursor-style — older pages hang off
- * the oldest visible row. The action filter is a prefix; the gateway's
+ * Pagination is `before=<rfc3339>&before_id=<id>` cursor-style — older
+ * pages hang off the oldest visible row, those of its millisecond included. The action filter is a prefix; the gateway's
  * own log is also searched by the client address of sign-ins (issue #503).
  */
 
 import { useEffect, useRef, useState } from "react";
 import { useFormatter, useTranslations } from "use-intl";
-import { ApiError, api, type AuditEntryView } from "@/lib/api";
+import { ApiError, api, type AuditEntryView, type AuditListResponse } from "@/lib/api";
 import { SkeletonList } from "@/components/SkeletonList";
 
 const ALL = "(all)";
@@ -36,7 +36,8 @@ export function AuditLog({
   const t = useTranslations("audit");
   const format = useFormatter();
   const [entries, setEntries] = useState<AuditEntryView[]>([]);
-  const [nextBefore, setNextBefore] = useState<string | null>(null);
+  // Where the next page begins; null after the last.
+  const [next, setNext] = useState<Cursor | null>(null);
   // True while the first page for the current filter loads.
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -52,18 +53,18 @@ export function AuditLog({
   const generation = useRef(0);
 
   async function loadMore() {
-    if (!nextBefore || loading) return;
+    if (!next || loading) return;
     const started = generation.current;
     setLoading(true);
     try {
       const res = await api.auditLog(team, {
         actionPrefix: prefixOrNone(actionFilter),
         ip: address,
-        before: nextBefore,
+        ...next,
       });
       if (started !== generation.current) return;
       setEntries((prev) => [...prev, ...res.entries]);
-      setNextBefore(res.next_before);
+      setNext(cursorOf(res));
     } catch (e) {
       if (started === generation.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -77,7 +78,7 @@ export function AuditLog({
       (res) => {
         if (cancelled) return;
         setEntries(res.entries);
-        setNextBefore(res.next_before);
+        setNext(cursorOf(res));
         setError(null);
         setRefused(false);
         setLoading(false);
@@ -241,7 +242,7 @@ export function AuditLog({
         </ul>
       )}
 
-      {nextBefore && (
+      {next && (
         <button type="button" onClick={loadMore} disabled={loading} className="btn-ghost mx-auto">
           {loading ? t("loading") : t("loadOlder")}
         </button>
@@ -271,6 +272,13 @@ function Address({ ip, onSearch }: { ip: string | null; onSearch: ((ip: string) 
       )}
     </span>
   );
+}
+
+type Cursor = { before: string; beforeId?: string };
+
+function cursorOf(res: AuditListResponse): Cursor | null {
+  if (res.next_before === null) return null;
+  return { before: res.next_before, beforeId: res.next_before_id ?? undefined };
 }
 
 function addressOf(e: AuditEntryView): string | null {

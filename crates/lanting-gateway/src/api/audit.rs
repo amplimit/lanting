@@ -1,9 +1,10 @@
 //! `/teams/{id}/audit-log`, `/settings/audit-log` and `/me/audit-log` —
 //! audit log read API.
 //!
-//! Read-only. Pagination is `before=<rfc3339>&limit=100`-style: pass
-//! the oldest `created_at` you've seen as `before`, get the next page.
-//! Default limit 100, max 500.
+//! Read-only. Pagination is `before=<rfc3339>&before_id=<id>&limit=100`
+//! -style: pass `next_before` and `next_before_id` of a page back, get the
+//! next one; `before` alone gives what is older than it, skipping the rest
+//! of its millisecond. Default limit 100, max 500.
 //!
 //! Authorisation:
 //! - Team scope: caller must be a team admin AND the team's `policy.
@@ -44,6 +45,8 @@ pub struct AuditQuery {
     /// The client address of a sign-in: an address, or the beginning of one.
     pub ip: Option<String>,
     pub before: Option<DateTime<Utc>>,
+    /// With `before`, the id of the last entry of the page before.
+    pub before_id: Option<String>,
     pub limit: Option<u32>,
 }
 
@@ -101,6 +104,9 @@ pub struct AuditListResponse {
     /// Next-page anchor: pass this back as `?before=<value>` to walk
     /// older entries. `None` when the page is the last one.
     pub next_before: Option<DateTime<Utc>>,
+    /// Passed back as `?before_id=` with `next_before`, the entries of the
+    /// same millisecond as the last one shown come too.
+    pub next_before_id: Option<String>,
 }
 
 /// `GET /teams/{id}/audit-log` — admin-only AND the admin's role
@@ -199,6 +205,7 @@ fn build_filter(team_id: Option<TeamId>, q: &AuditQuery) -> Result<ListFilter, A
             .map(address_match)
             .transpose()?,
         before: q.before,
+        before_id: q.before.and(q.before_id.clone()),
         limit: q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT),
     })
 }
@@ -223,9 +230,11 @@ fn address_match(ip: &str) -> Result<AddressMatch, ApiError> {
 
 fn into_response(entries: Vec<AuditEntry>) -> AuditListResponse {
     let next_before = entries.last().map(|e| e.created_at);
+    let next_before_id = entries.last().map(|e| e.id.clone());
     AuditListResponse {
         entries: entries.into_iter().map(AuditEntryView::from).collect(),
         next_before,
+        next_before_id,
     }
 }
 
@@ -257,6 +266,7 @@ mod tests {
             action_prefix: action_prefix.map(str::to_string),
             ip: None,
             before: None,
+            before_id: None,
             limit: None,
         }
     }
