@@ -31,6 +31,7 @@ mod metrics;
 mod model_catalog;
 mod office;
 mod outbox;
+mod packs;
 mod people;
 mod perm;
 mod policy_resolver;
@@ -112,19 +113,16 @@ struct AppState {
     /// the file is missing; the spawner errors clearly in that case.
     pub init_binary: Option<PathBuf>,
     pub agent_socket_path: PathBuf,
-    /// Operator-declared extra bind-mounts. Cloned
-    /// from `GatewayConfig::extra_mounts` at startup and threaded into
-    /// every `AgentSpawnConfig` plus every Welcome frame. Held by value
-    /// (not ArcSwap) — adding/removing mounts requires a gateway
-    /// restart anyway because already-running agents wouldn't pick up
-    /// new mounts mid-namespace.
-    pub extra_mounts: Vec<lanting_spawner::ExtraMount>,
+    /// The mounts of agents: `GatewayConfig::extra_mounts` and
+    /// `tmpfs_mounts` as at startup (changing them takes a gateway
+    /// restart), the skills for every agent, and the installed packs',
+    /// whose records are watched. Worked out once for each start of an
+    /// agent, for both its `AgentSpawnConfig` and its Welcome frame; a
+    /// running agent keeps what it started with.
+    pub mounts: packs::Mounts,
     /// The directory of the skills for every agent, and the rules on skills
-    /// (issue #447); one of `extra_mounts`.
+    /// (issue #447); one of every agent's mounts.
     pub shared_skills: Arc<PathBuf>,
-    /// Operator-declared in-namespace tmpfs mounts. Same
-    /// lifetime / restart-required semantics as `extra_mounts`.
-    pub tmpfs_mounts: Vec<lanting_spawner::TmpfsMount>,
     /// Operator-declared seccomp syscall allowances. Same
     /// lifetime / restart-required semantics as `extra_mounts`. The
     /// runtime validates names against `libc::SYS_*` at startup and
@@ -134,22 +132,12 @@ struct AppState {
     /// agent has egress allowed. Operator-configurable
     /// via `[network] agent_dns`.
     pub agent_dns: Vec<String>,
-    /// Channel-adapter accounts keyed by channel id. Source
-    /// of truth for "which (channel, account) pairs are allowed to open
-    /// a `/api/v1/channel` WS"; the WS handler rejects connections for
-    /// pairs not declared here. Who may reach each account is reloaded
-    /// live (issue #273); adding, dropping an account or changing its
-    /// `adapter_token_ref` waits for `lanting gateway restart`.
-    pub channels: std::sync::Arc<
-        arc_swap::ArcSwap<std::collections::BTreeMap<String, crate::config::ChannelEntry>>,
-    >,
-    /// Cross-channel agent bindings. The router consults
-    /// this to translate inbound `(channel, account)` → `agent_id`. Startup
-    /// snapshot; `[[bindings]]` edits are restart-class.
-    pub bindings: Arc<Vec<config::ChannelBindingConfig>>,
     /// Per-(channel, account) outbound mpsc map for connected channel
-    /// adapter daemons. Populated when a `/api/v1/channel` WS opens;
-    /// drained when an agent replies — see [`crate::channel_router`].
+    /// adapter daemons, and the channel accounts and `[[bindings]]` they
+    /// are let in and routed by ([`channel_router::ChannelRouter::tables`]),
+    /// swapped together on a reload (issues #273, #519). Populated when a
+    /// `/api/v1/channel` WS opens; drained when an agent replies — see
+    /// [`crate::channel_router`].
     pub channel_router: channel_router::ChannelRouter,
     /// Per-sender cooldown for dm_policy rejection messages
     /// (issue #23). Prevents the bot from becoming a traffic reflector
@@ -321,22 +309,6 @@ async fn serve() -> anyhow::Result<()> {
         None
     };
 
-    // Surface bindings that reference nonexistent channels
-    // or accounts. Warn-not-fail because operators commenting out an
-    // account temporarily shouldn't crash every other binding's
-    // gateway. Agent-id existence is checked at first inbound dispatch
-    // (DB lookup unavailable here without a circular dep on the pool).
-    for d in config::dangling_bindings(&cfg) {
-        warn!(
-            index = d.index,
-            agent_id = %d.agent_id,
-            channel = %d.channel,
-            account_id = %d.account_id,
-            reason = ?d.reason,
-            "dangling binding — config references unknown channel/account"
-        );
-    }
-
     if let Some(parent) = cfg.db_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -361,6 +333,16 @@ async fn serve() -> anyhow::Result<()> {
         path: shared_skills.as_ref().clone(),
         mode: lanting_spawner::MountMode::Ro,
     });
+    // Installed packs (issue #520), read again whenever their records
+    // change: agents started after an install get its mounts.
+    let packs = packs::Packs::system();
+    let installed: Vec<String> = packs
+        .installed()
+        .into_iter()
+        .map(|p| format!("{} {}", p.name, p.version))
+        .collect();
+    info!(packs = ?installed, "installed packs");
+    let mounts = packs::Mounts::new(extra_mounts, cfg.tmpfs_mounts.clone(), packs);
 
     // Taken before anything touches the database, the agent socket, agent
     // cgroups or the egress chain: a second gateway stops here instead of
@@ -375,63 +357,6 @@ async fn serve() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("opening database at {}", cfg.db_path.display()))?;
     info!("database ready");
-
-    // Warn on accounts whose dm_policy will reject everyone (allowlist
-    // with no allow_from and nobody admitted by invite yet). The operator
-    // likely forgot allow_from, an invite, or meant dm_policy = "open".
-    // Better a startup warning than a silent "bot doesn't reply" mystery.
-    for (channel_name, entry) in &cfg.channels {
-        for acct in &entry.accounts {
-            if acct.dm_policy != config::DmPolicy::Allowlist || !acct.allow_from.is_empty() {
-                continue;
-            }
-            let admitted =
-                lanting_db::repo::channel_access::count_allowed(&db, channel_name, &acct.id)
-                    .await
-                    .unwrap_or(0);
-            if admitted == 0 {
-                warn!(
-                    channel = %channel_name,
-                    account = %acct.id,
-                    "dm_policy is 'allowlist' with empty allow_from and no invited senders — \
-                     all inbound messages will be rejected; add entries to allow_from, admit \
-                     senders with `lanting invite create`, or set dm_policy = 'open'"
-                );
-            }
-        }
-    }
-
-    // Invite grants outlive config edits: flag the ones for accounts that
-    // are gone or no longer `allowlist`, since they come back into effect
-    // if the account returns.
-    match lanting_db::repo::channel_access::list_allowed(&db).await {
-        Ok(grants) => {
-            let mut inactive: std::collections::BTreeMap<(&str, &str), (usize, &str)> =
-                std::collections::BTreeMap::new();
-            for g in &grants {
-                if let Some(reason) =
-                    config::inactive_grant_reason(&cfg.channels, &g.channel, &g.account_id)
-                {
-                    inactive
-                        .entry((g.channel.as_str(), g.account_id.as_str()))
-                        .or_insert((0, reason))
-                        .0 += 1;
-                }
-            }
-            for ((channel, account), (senders, reason)) in inactive {
-                warn!(
-                    channel,
-                    account,
-                    senders,
-                    reason,
-                    "invited senders are not in effect but are kept, and apply again if the \
-                     account returns as 'allowlist'; remove them with \
-                     `lanting access revoke --all --channel <channel> --account <account>`"
-                );
-            }
-        }
-        Err(e) => warn!(error = %e, "could not read the invite allowlist"),
-    }
 
     let user = lanting_db::repo::users::ensure_default(&db)
         .await
@@ -513,7 +438,6 @@ async fn serve() -> anyhow::Result<()> {
 
     let registry = AgentRegistry::new();
     let webchat_router = WebChatRouter::new();
-    let channel_router_state = channel_router::ChannelRouter::new();
     let cron_scheduler = cron::CronScheduler::new(
         db.clone(),
         registry.clone(),
@@ -579,7 +503,11 @@ async fn serve() -> anyhow::Result<()> {
             warn!(error = %e, "writing the agents' memory cap failed");
         }
     }
-    let reload_handles = ReloadHandles::from_config(&cfg).with_agents_memory(agents_cap);
+    let reload_handles = ReloadHandles::from_config(&cfg)
+        .with_agents_memory(agents_cap)
+        .with_db(db.clone());
+    let channel_router_state = reload_handles.channel_router.clone();
+    channel_router::check(&channel_router_state.tables(), &db).await;
     let allowed_origins = reload_handles.allowed_origins.clone();
     let models = reload_handles.models.clone();
     let workspace_browse = reload_handles.workspace_browse.clone();
@@ -670,13 +598,10 @@ async fn serve() -> anyhow::Result<()> {
         runtime_binary,
         init_binary,
         agent_socket_path: cfg.agent_socket_path.clone(),
-        extra_mounts: extra_mounts.clone(),
+        mounts: mounts.clone(),
         shared_skills: Arc::clone(&shared_skills),
-        tmpfs_mounts: cfg.tmpfs_mounts.clone(),
         seccomp_allow_extra: cfg.seccomp.allow_extra.clone(),
         agent_dns: cfg.network.agent_dns.clone(),
-        channels: reload_handles.channels.clone(),
-        bindings: Arc::new(cfg.bindings.clone()),
         channel_router: channel_router_state.clone(),
         dm_reject_limiter: crate::api::channel::DmRejectLimiter::new(),
         invite_attempt_limiter: crate::api::channel::InviteAttemptLimiter::new(),
@@ -776,8 +701,6 @@ async fn serve() -> anyhow::Result<()> {
         http,
         webchat_router,
         channel_router: channel_router_state.clone(),
-        bindings: Arc::new(cfg.bindings.clone()),
-        channels: reload_handles.channels.clone(),
         cron_scheduler: cron_scheduler.clone(),
         admin_rpc,
         agent_requests: agent_requests::Requests::default(),
@@ -790,9 +713,7 @@ async fn serve() -> anyhow::Result<()> {
         llm,
         models,
         verify_peer_cgroup: isolated_agent_pool.is_some(),
-        extra_mounts: extra_mounts.clone(),
         shared_skills: Arc::clone(&shared_skills),
-        tmpfs_mounts: cfg.tmpfs_mounts.clone(),
         seccomp_allow_extra: cfg.seccomp.allow_extra.clone(),
         keyring: keyring.clone(),
         secrets: secret_store,
@@ -847,8 +768,7 @@ async fn serve() -> anyhow::Result<()> {
     let heartbeat = heartbeat::HeartbeatScheduler::new(
         registry.clone(),
         db.clone(),
-        state.bindings.clone(),
-        state.channels.clone(),
+        state.channel_router.clone(),
     );
     let heartbeat_task = tokio::spawn(async move {
         heartbeat.run().await;
@@ -882,6 +802,13 @@ async fn serve() -> anyhow::Result<()> {
 
     // Background task: config watcher.
     let reload_task = reload::spawn_watcher(config_path, cfg.clone(), reload_handles);
+    // Background task: the installed packs' records (issue #520).
+    let packs_task = state
+        .mounts
+        .packs
+        .watch(std::time::Duration::from_millis(u64::from(
+            cfg.reload.debounce_ms.max(1),
+        )));
 
     let metrics_state = state.clone();
     let management = management();
@@ -1043,6 +970,8 @@ async fn serve() -> anyhow::Result<()> {
     let _ = socket_task.await;
     reload_task.abort();
     let _ = reload_task.await;
+    packs_task.abort();
+    let _ = packs_task.await;
     Ok(())
 }
 

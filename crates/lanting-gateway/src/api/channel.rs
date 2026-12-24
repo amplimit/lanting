@@ -40,7 +40,7 @@ use crate::AppState;
 use crate::agent_registry::SendError;
 use crate::api::{ApiError, WS_SEND_TIMEOUT};
 use crate::channel_id_codec;
-use crate::channel_router::{self, AccountKey};
+use crate::channel_router::{self, AccountKey, ChannelTables};
 use crate::config::DmPolicy;
 use lanting_core::secret_ref::{self, SecretRef};
 
@@ -310,12 +310,14 @@ pub async fn handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    authenticate(&state, &q, &headers).await?;
+    let token_ref = authenticate(&state, &state.channel_router.tables(), &q, &headers).await?;
     let account_id = q.account.clone();
     let channel_id = q.channel.clone();
     let (since, writing) = (q.since, q.writing);
     Ok(ws.on_upgrade(move |socket| {
-        handle_session(socket, state, channel_id, account_id, since, writing)
+        handle_session(
+            socket, state, channel_id, account_id, token_ref, since, writing,
+        )
     }))
 }
 
@@ -330,7 +332,7 @@ pub async fn file(
     axum::extract::Path((agent, file)): axum::extract::Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    authenticate(&state, &q, &headers).await?;
+    authenticate(&state, &state.channel_router.tables(), &q, &headers).await?;
     let agent = lanting_core::AgentId::from_str(&agent).map_err(|_| ApiError::NotFound)?;
     let outbox = crate::outbox::dir(&state.workspace_root, agent);
     let (channel, account) = (q.channel.clone(), q.account.clone());
@@ -426,13 +428,14 @@ pub async fn upload(
         since: None,
         writing: false,
     };
-    authenticate(&state, &account, &headers).await?;
+    let tables = state.channel_router.tables();
+    authenticate(&state, &tables, &account, &headers).await?;
     channel_id_codec::validate_channel_id_part("sender_id", &q.sender)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     if q.sender.len() > MAX_SENDER_BYTES {
         return Err(ApiError::BadRequest("the sender id is too long".into()));
     }
-    let agent_id = channel_router::agent_for_account(&state.bindings, &q.channel, &q.account)
+    let agent_id = channel_router::agent_for_account(&tables.bindings, &q.channel, &q.account)
         .and_then(|a| lanting_core::AgentId::from_str(a).ok())
         .ok_or(ApiError::NotFound)?;
     // Before the body is read: only a sender the account answers may put
@@ -476,9 +479,12 @@ pub async fn upload(
             for id in &ids {
                 place_id(id).map_err(|e| ApiError::BadRequest(e.to_string()))?;
             }
-            group_may(&state, &q.channel, &q.account, &ids).await
+            group_may(&state, &tables, &q.channel, &q.account, &ids).await
         }
-        None => sender_access(&state, &q.channel, agent_id, &probe).await == SenderAccess::Allowed,
+        None => {
+            sender_access(&state, &tables, &q.channel, agent_id, &probe).await
+                == SenderAccess::Allowed
+        }
     };
     if !allowed {
         return Err(ApiError::Forbidden(
@@ -660,12 +666,14 @@ fn take_received(
 }
 
 /// Check that the request carries the adapter token of the configured
-/// `(channel, account)` it names.
+/// `(channel, account)` it names. The account's `adapter_token_ref` it was
+/// checked against.
 async fn authenticate(
     state: &AppState,
+    tables: &ChannelTables,
     q: &ChannelQuery,
     headers: &HeaderMap,
-) -> Result<(), ApiError> {
+) -> Result<String, ApiError> {
     let presented = headers
         .get(ADAPTER_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -687,18 +695,14 @@ async fn authenticate(
     // credential row (defence against an operator who manually
     // inserted a `channel:*` row without binding it to a config-
     // declared account).
-    let channels = state.channels.load_full();
-    let account = channels
-        .get(&q.channel)
-        .and_then(|entry| entry.accounts.iter().find(|a| a.id == q.account))
-        .ok_or_else(|| {
-            warn!(
-                channel = %q.channel,
-                account = %q.account,
-                "channel WS: no [[channels.<channel>.accounts]] entry matches"
-            );
-            ApiError::Unauthorized
-        })?;
+    let account = tables.account(&q.channel, &q.account).ok_or_else(|| {
+        warn!(
+            channel = %q.channel,
+            account = %q.account,
+            "channel WS: no [[channels.<channel>.accounts]] entry matches"
+        );
+        ApiError::Unauthorized
+    })?;
 
     // Parse the operator-supplied `secret:<provider>:<name>` reference.
     // If the operator wrote `adapter_token_ref =
@@ -789,7 +793,7 @@ async fn authenticate(
         account = %q.account,
         "channel adapter authenticated"
     );
-    Ok(())
+    Ok(account.adapter_token_ref.clone())
 }
 
 /// Best-effort constant-time byte comparison for adapter tokens.
@@ -835,7 +839,10 @@ async fn replay(
 ) {
     // A seq of another gateway (one that ran before with a clock ahead,
     // or another instance) resumes from the start of what is kept.
-    let since = state.channel_router.resume_point(key, since_seq).await;
+    let since = state
+        .channel_router
+        .resume_point(key, since_seq, frame_tx)
+        .await;
     let mut frames = state
         .channel_router
         .replay_since(key, since, frame_tx)
@@ -881,6 +888,7 @@ async fn handle_session(
     state: AppState,
     channel_id: String,
     account_id: String,
+    token_ref: String,
     since: Option<u64>,
     writing: bool,
 ) {
@@ -902,11 +910,21 @@ async fn handle_session(
         warn!(channel = %channel_id, account = %account_id, error = %e, "could not send the command menu");
     }
     // Resuming from `since`: new replies only wait in the buffer until the
-    // replay below has sent what came before them.
-    state
+    // replay below has sent what came before them. Refused when a reload
+    // dropped the account, or gave it another adapter_token_ref, while this
+    // adapter was let in (issue #519): nothing it sends is handled.
+    if !state
         .channel_router
-        .register_as(key.clone(), frame_tx, since.is_some(), writing)
-        .await;
+        .register_as(key.clone(), frame_tx, &token_ref, since.is_some(), writing)
+        .await
+    {
+        warn!(
+            channel = %channel_id,
+            account = %account_id,
+            "closing channel WS: the account was dropped or given another adapter_token_ref as it connected"
+        );
+        return;
+    }
 
     // Separate mpsc for raw WS control frames (Pong replies to
     // protocol-level Pings). Keeps `ChannelRouter` typed on
@@ -1012,6 +1030,16 @@ async fn handle_session(
 
         match parsed {
             ChannelFrame::Inbound(inb) => {
+                // A reload closing this session (issue #519): what it sends
+                // as it closes is not handled.
+                let held = match registered.upgrade() {
+                    Some(tx) => state.channel_router.holds(&key, &tx).await,
+                    None => None,
+                };
+                // Handled by the tables it was let in by.
+                let Some(tables) = held else {
+                    break;
+                };
                 if inb.account_id != account_id {
                     // The gateway rejects frames whose
                     // account_id doesn't match the WS upgrade's account.
@@ -1033,7 +1061,7 @@ async fn handle_session(
                     }
                     continue;
                 }
-                handle_inbound(&state, &channel_id, inb).await;
+                handle_inbound(&state, tables, &channel_id, inb).await;
             }
             ChannelFrame::Outbound(_) => {
                 // Outbound flows gateway → adapter only; an adapter
@@ -1095,10 +1123,19 @@ async fn handle_session(
 /// no binding exists, log + drop — the user gets no reply, which is
 /// the operator-visible signal that they need to add a binding (the
 /// startup `dangling_bindings` warning catches the inverse case).
-async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound) {
+///
+/// The message goes by `tables`, one version of the accounts and bindings
+/// (the one its session was found to hold the account by), whatever a
+/// reload swaps in meanwhile.
+async fn handle_inbound(
+    state: &AppState,
+    tables: Arc<ChannelTables>,
+    channel: &str,
+    mut inb: ChannelInbound,
+) {
     crate::metrics::channel_message(channel, "in");
     let agent_id_str =
-        match channel_router::agent_for_account(&state.bindings, channel, &inb.account_id) {
+        match channel_router::agent_for_account(&tables.bindings, channel, &inb.account_id) {
             Some(s) => s,
             None => {
                 warn!(
@@ -1139,7 +1176,7 @@ async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound
 
     // The ids the sender went by before (issue #262): what is kept under
     // them moves to the one it goes by now.
-    take_aliases(state, channel, &mut inb).await;
+    take_aliases(state, &tables, channel, &mut inb).await;
 
     // A group's message (issue #263): the group is let in, not its sender;
     // it is one conversation, and replies go to it. One not to the bot is
@@ -1177,7 +1214,7 @@ async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound
         if g.addressed {
             note_parents(state, channel, &inb.account_id, g, false).await;
         }
-        if !group_admitted(state, channel, agent_id, &inb, g).await {
+        if !group_admitted(state, &tables, channel, agent_id, &inb, g).await {
             return;
         }
         if !note_parents(state, channel, &inb.account_id, g, true).await {
@@ -1200,7 +1237,7 @@ async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound
     let access = if group.is_some() {
         SenderAccess::Allowed
     } else {
-        sender_access(state, channel, agent_id, &inb).await
+        sender_access(state, &tables, channel, agent_id, &inb).await
     };
     if access == SenderAccess::Disconnect {
         disconnect(state, channel, &inb).await;
@@ -1214,12 +1251,17 @@ async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound
         let welcome = ChannelMessageContent::Text { text };
         if let Err(e) = state
             .channel_router
-            .deliver(
+            .deliver_with(
+                &tables,
                 channel,
                 &inb.account_id,
                 &inb.sender_id,
                 Some(inb.channel_message_id.clone()),
                 welcome,
+                Vec::new(),
+                None,
+                false,
+                None,
             )
             .await
         {
@@ -1241,18 +1283,23 @@ async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound
         if state.dm_reject_limiter.should_send(&limiter_key) {
             // As often as the sender is answered: a flood does not write
             // on every message.
-            refused(state, channel, agent_id, &inb, why).await;
+            refused(state, &tables, channel, agent_id, &inb, why).await;
             let rejection = ChannelMessageContent::Text {
                 text: pairing_text(state, channel, &inb.account_id, why),
             };
             if let Err(e) = state
                 .channel_router
-                .deliver(
+                .deliver_with(
+                    &tables,
                     channel,
                     &inb.account_id,
                     &inb.sender_id,
                     Some(inb.channel_message_id.clone()),
                     rejection,
+                    Vec::new(),
+                    None,
+                    false,
+                    None,
                 )
                 .await
             {
@@ -1415,8 +1462,10 @@ async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound
                         format!("{} on {channel} account {}", inb.sender_id, inb.account_id),
                         format!("{channel} 账号 {} 上的 {}", inb.account_id, inb.sender_id),
                     ),
+                    tables: Arc::clone(&tables),
                     admin: is_admin(
                         state,
+                        &tables,
                         channel,
                         &inb.account_id,
                         (&inb.sender_id, &inb.sender_aliases),
@@ -1458,6 +1507,7 @@ async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound
                         if let Err(e) = state
                             .channel_router
                             .deliver_with(
+                                &tables,
                                 channel,
                                 &inb.account_id,
                                 &peer,
@@ -1720,16 +1770,14 @@ async fn handle_inbound(state: &AppState, channel: &str, mut inb: ChannelInbound
 /// the web to the agent's owner (issue #182).
 async fn is_admin(
     state: &AppState,
+    tables: &ChannelTables,
     channel: &str,
     account_id: &str,
     (sender_id, aliases): (&str, &[String]),
     agent_id: lanting_core::AgentId,
 ) -> bool {
-    let listed = state
-        .channels
-        .load_full()
-        .get(channel)
-        .and_then(|entry| entry.accounts.iter().find(|a| a.id == account_id))
+    let listed = tables
+        .account(channel, account_id)
         .is_some_and(|acct| names_sender(&acct.admins, sender_id, aliases));
     listed || owner_linked(state, channel, agent_id, sender_id).await
 }
@@ -1798,7 +1846,12 @@ fn kept_aliases(sender: &str, mut aliases: Vec<String>) -> Vec<String> {
 /// new id, and only when this account knows the old one. An old id in
 /// `allow_from` or `admins` still matches, and is said once, to be
 /// replaced there.
-async fn take_aliases(state: &AppState, channel: &str, inb: &mut ChannelInbound) {
+async fn take_aliases(
+    state: &AppState,
+    tables: &ChannelTables,
+    channel: &str,
+    inb: &mut ChannelInbound,
+) {
     if inb.sender_aliases.is_empty() {
         return;
     }
@@ -1860,11 +1913,7 @@ async fn take_aliases(state: &AppState, channel: &str, inb: &mut ChannelInbound)
         info!(channel, account = %account_id, from = %alias, to = %sender, %details, "a sender's link moved to its new id");
         crate::audit::record_user_action(&state.db, user, "channel_link.moved", details).await;
     }
-    let channels = state.channels.load_full();
-    let Some(account) = channels
-        .get(channel)
-        .and_then(|entry| entry.accounts.iter().find(|a| a.id == account_id))
-    else {
+    let Some(account) = tables.account(channel, &account_id) else {
         return;
     };
     for (list, entries) in [
@@ -1946,15 +1995,12 @@ enum Refusal {
 /// same: a refused code from someone admitted is not a stranger writing.
 async fn admitted_anyway(
     state: &AppState,
+    tables: &ChannelTables,
     channel: &str,
     agent_id: lanting_core::AgentId,
     inb: &ChannelInbound,
 ) -> bool {
-    let channels = state.channels.load_full();
-    let Some(account) = channels
-        .get(channel)
-        .and_then(|entry| entry.accounts.iter().find(|a| a.id == inb.account_id))
-    else {
+    let Some(account) = tables.account(channel, &inb.account_id) else {
         return true;
     };
     account.dm_policy != DmPolicy::Allowlist
@@ -2530,20 +2576,17 @@ pub(crate) const UNSEEN_MENTIONS: [&str; 2] = [
     "这个机器人在那个群里看不到所有消息。在 Telegram 上，单纯 @ 它的消息它收不到：用 BotFather 的 /setprivacy 关掉它的隐私模式，然后把它移出群再重新拉进来。在 Discord 上，它只收得到 @ 它的消息：在 Developer Portal 里打开它的 Message Content intent（Bot 页面的 Privileged Gateway Intents），再重启它的 adapter。",
 ];
 
-/// Groups kept as used while their account was open, so each is written
-/// once, not on every message.
-static OPEN_GROUPS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-
 /// Whether a group may use `(channel, account_id)`, let in itself or by
 /// the space it is part of (`ids`, the group first), without keeping
 /// anything: for a file one of its members sends.
-async fn group_may(state: &AppState, channel: &str, account_id: &str, ids: &[&str]) -> bool {
-    let channels = state.channels.load_full();
-    let Some(account) = channels
-        .get(channel)
-        .and_then(|entry| entry.accounts.iter().find(|a| a.id == account_id))
-    else {
+async fn group_may(
+    state: &AppState,
+    tables: &ChannelTables,
+    channel: &str,
+    account_id: &str,
+    ids: &[&str],
+) -> bool {
+    let Some(account) = tables.account(channel, account_id) else {
         return false;
     };
     match account.group_policy {
@@ -2560,16 +2603,13 @@ async fn group_may(state: &AppState, channel: &str, account_id: &str, ids: &[&st
 /// owner is told; as often as a sender is.
 async fn group_admitted(
     state: &AppState,
+    tables: &ChannelTables,
     channel: &str,
     agent_id: lanting_core::AgentId,
     inb: &ChannelInbound,
     g: &lanting_proto::channel::ChannelGroup,
 ) -> bool {
-    let channels = state.channels.load_full();
-    let Some(account) = channels
-        .get(channel)
-        .and_then(|entry| entry.accounts.iter().find(|a| a.id == inb.account_id))
-    else {
+    let Some(account) = tables.account(channel, &inb.account_id) else {
         return false;
     };
     let title = &group_title(g);
@@ -2579,18 +2619,14 @@ async fn group_admitted(
             // One that asks for the bot is told, and so is the owner, who
             // can turn groups on (issue #273).
             if g.addressed {
-                group_refused(state, channel, agent_id, inb, g, true).await;
+                group_refused(state, tables, channel, agent_id, inb, g, true).await;
             }
             false
         }
         crate::config::GroupPolicy::Open => {
             // Kept, so the agent may send to it while the account is open.
-            let key = channel_id_codec::encode(channel, &inb.account_id, &g.id);
-            let known = OPEN_GROUPS
-                .lock()
-                .map(|known| known.contains(&key))
-                .unwrap_or(false);
-            if known {
+            let key = AccountKey::new(channel, &inb.account_id);
+            if state.channel_router.kept_open(&key, &g.id).await {
                 return true;
             }
             if let Err(e) = channel_access::admit_group(
@@ -2604,11 +2640,8 @@ async fn group_admitted(
             .await
             {
                 warn!(channel, error = %e, "could not keep a group used while open");
-            } else if let Ok(mut known) = OPEN_GROUPS.lock() {
-                if known.len() >= GROUP_CONTEXT_GROUPS * 50 {
-                    known.clear();
-                }
-                known.insert(key);
+            } else {
+                state.channel_router.note_open(&key, &g.id, true).await;
             }
             true
         }
@@ -2618,7 +2651,7 @@ async fn group_admitted(
                 Ok(false) => {
                     // Talk not to the bot is no one asking for it.
                     if g.addressed {
-                        group_refused(state, channel, agent_id, inb, g, false).await;
+                        group_refused(state, tables, channel, agent_id, inb, g, false).await;
                     }
                     false
                 }
@@ -2636,6 +2669,7 @@ async fn group_admitted(
 /// while groups are `off` for the account, how to turn them on.
 async fn group_refused(
     state: &AppState,
+    tables: &ChannelTables,
     channel: &str,
     agent_id: lanting_core::AgentId,
     inb: &ChannelInbound,
@@ -2717,6 +2751,7 @@ async fn group_refused(
         Ok(true) => {
             tell_owner(
                 state,
+                tables,
                 channel,
                 &inb.account_id,
                 agent_id,
@@ -2740,12 +2775,13 @@ async fn group_refused(
 /// kept.
 async fn refused(
     state: &AppState,
+    tables: &ChannelTables,
     channel: &str,
     agent_id: lanting_core::AgentId,
     inb: &ChannelInbound,
     why: Refusal,
 ) {
-    if admitted_anyway(state, channel, agent_id, inb).await {
+    if admitted_anyway(state, tables, channel, agent_id, inb).await {
         return;
     }
     let said = match (why, &inb.content) {
@@ -2785,6 +2821,7 @@ async fn refused(
     }
     tell_owner(
         state,
+        tables,
         channel,
         &inb.account_id,
         agent_id,
@@ -2806,6 +2843,7 @@ async fn refused(
 #[allow(clippy::too_many_arguments)]
 async fn tell_owner(
     state: &AppState,
+    tables: &ChannelTables,
     channel: &str,
     account_id: &str,
     agent_id: lanting_core::AgentId,
@@ -2951,6 +2989,7 @@ async fn tell_owner(
     if let Err(e) = state
         .channel_router
         .deliver_with(
+            tables,
             channel,
             account_id,
             &owner.sender_id,
@@ -3051,6 +3090,7 @@ pub(crate) async fn place_named(
 /// it was not let in by them yet.
 pub(crate) async fn admit_group_of(
     state: &AppState,
+    tables: &ChannelTables,
     agent: &agent_repo::Agent,
     channel: &str,
     account_id: &str,
@@ -3090,12 +3130,8 @@ pub(crate) async fn admit_group_of(
             told.push(group_id.to_string());
         }
     }
-    let on = state
-        .channels
-        .load_full()
-        .get(channel)
-        .and_then(|entry| entry.accounts.iter().find(|a| a.id == account_id))
-        .is_some_and(|a| a.group_policy != crate::config::GroupPolicy::Off);
+    let account = tables.account(channel, account_id);
+    let on = account.is_some_and(|a| a.group_policy != crate::config::GroupPolicy::Off);
     if new {
         crate::audit::record(
             &state.db,
@@ -3115,11 +3151,7 @@ pub(crate) async fn admit_group_of(
         let language = lanting_core::Language::of_config(&agent.config);
         // A mention is named only where it is known to reach the bot; a
         // reply and a command reach it in any case.
-        let command = state
-            .channels
-            .load_full()
-            .get(channel)
-            .and_then(|entry| entry.accounts.iter().find(|a| a.id == account_id))
+        let command = account
             .and_then(|a| a.bot_username.as_deref())
             .map_or_else(|| "/help".to_string(), |bot| format!("/help@{bot}"));
         // Called what it is (issue #293); what reaches the bot as its
@@ -3171,12 +3203,17 @@ pub(crate) async fn admit_group_of(
                 let kind = place_kind(state, channel, account_id, place).await;
                 if let Err(e) = state
                     .channel_router
-                    .deliver(
+                    .deliver_with(
+                        tables,
                         channel,
                         account_id,
                         place,
                         None,
                         welcome(sees_all, reaches, kind),
+                        Vec::new(),
+                        None,
+                        false,
+                        None,
                     )
                     .await
                 {
@@ -3320,15 +3357,12 @@ async fn tell_sender(
 /// it links them to the Lanting user who made it (issue #182).
 async fn sender_access(
     state: &AppState,
+    tables: &ChannelTables,
     channel: &str,
     agent_id: lanting_core::AgentId,
     inb: &ChannelInbound,
 ) -> SenderAccess {
-    let channels = state.channels.load_full();
-    let Some(acct) = channels
-        .get(channel)
-        .and_then(|entry| entry.accounts.iter().find(|a| a.id == inb.account_id))
-    else {
+    let Some(acct) = tables.account(channel, &inb.account_id) else {
         return SenderAccess::Denied(Refusal::Unpaired);
     };
     let text = match &inb.content {
@@ -3583,16 +3617,14 @@ pub async fn pairing_create(
     let mut codes = Vec::new();
     // An account bound to several agents goes to the first; only the
     // accounts whose messages reach this agent pair to it.
-    for binding in state.bindings.iter().filter(|b| {
+    let tables = state.channel_router.tables();
+    let bindings = &tables.bindings;
+    for binding in bindings.iter().filter(|b| {
         b.agent_id == agent_id
-            && channel_router::agent_for_account(&state.bindings, &b.channel, &b.account_id)
+            && channel_router::agent_for_account(bindings, &b.channel, &b.account_id)
                 == Some(agent_id.as_str())
     }) {
-        let channels = state.channels.load_full();
-        let Some(acct) = channels
-            .get(&binding.channel)
-            .and_then(|entry| entry.accounts.iter().find(|a| a.id == binding.account_id))
-        else {
+        let Some(acct) = tables.account(&binding.channel, &binding.account_id) else {
             continue;
         };
         let made = channel_access::create_link_code(&state.db, &binding.channel, &acct.id, user.id)
@@ -3752,27 +3784,23 @@ pub struct ChannelAccessView {
 
 /// The channel accounts whose messages reach `agent`: those it is bound
 /// to first.
-fn reaching<'a>(
-    state: &'a AppState,
+fn reaching(
+    state: &AppState,
     agent: &lanting_core::AgentId,
-) -> Vec<(&'a str, crate::config::ChannelAccount)> {
+) -> Vec<(String, crate::config::ChannelAccount)> {
     let agent_id = agent.to_string();
-    let channels = state.channels.load_full();
-    state
+    let tables = state.channel_router.tables();
+    tables
         .bindings
         .iter()
         .filter(|b| {
             b.agent_id == agent_id
-                && channel_router::agent_for_account(&state.bindings, &b.channel, &b.account_id)
+                && channel_router::agent_for_account(&tables.bindings, &b.channel, &b.account_id)
                     == Some(agent_id.as_str())
         })
         .filter_map(|b| {
-            let account = channels
-                .get(&b.channel)?
-                .accounts
-                .iter()
-                .find(|a| a.id == b.account_id)?;
-            Some((b.channel.as_str(), account.clone()))
+            let account = tables.account(&b.channel, &b.account_id)?;
+            Some((b.channel.clone(), account.clone()))
         })
         .collect()
 }
@@ -3801,6 +3829,7 @@ async fn channel_access_view(
     let now = chrono::Utc::now();
     let mut accounts = Vec::new();
     for (channel, account) in reaching(state, &agent.id) {
+        let channel = channel.as_str();
         let invites = channel_access::list_invites(&state.db, Some(channel), Some(&account.id))
             .await
             .map_err(internal)?
@@ -4082,6 +4111,7 @@ pub async fn channel_sender_allow(
         }
         admit_group_of(
             &state,
+            &state.channel_router.tables(),
             &agent,
             &req.channel,
             &req.account_id,
@@ -4170,10 +4200,9 @@ async fn set_policy(
 ) -> Result<Option<(crate::config::DmPolicy, crate::config::GroupPolicy)>, crate::api::ApiError> {
     let _writing = state.models_write.lock().await;
     let was = state
-        .channels
-        .load_full()
-        .get(&change.channel)
-        .and_then(|entry| entry.accounts.iter().find(|a| a.id == change.account_id))
+        .channel_router
+        .tables()
+        .account(&change.channel, &change.account_id)
         .map(|a| (a.dm_policy, a.group_policy))
         .ok_or(crate::api::ApiError::NotFound)?;
     if change.dm_policy.is_none_or(|p| p == was.0) && change.group_policy.is_none_or(|p| p == was.1)
@@ -4189,9 +4218,7 @@ async fn set_policy(
     .await
     .map_err(|e| crate::api::ApiError::Internal(e.to_string()))?
     .map_err(|e| crate::api::ApiError::Conflict(format!("{e:#}")))?;
-    state.channels.rcu(|running| {
-        std::sync::Arc::new(crate::config::with_policies_of(running, &loaded.channels).0)
-    });
+    state.channel_router.reload(&loaded, &state.db).await;
     // Groups turned away while groups were off may be told of again.
     if was.1 == crate::config::GroupPolicy::Off
         && group_policy.is_some_and(|p| p != crate::config::GroupPolicy::Off)
@@ -4216,13 +4243,14 @@ pub async fn channel_sender_remove(
     reaching_account(&state, &agent.id, &req.channel, &req.account_id)?;
     let removed = if req.group {
         // Written again when it next writes, while the account is open.
-        if let Ok(mut known) = OPEN_GROUPS.lock() {
-            known.remove(&channel_id_codec::encode(
-                &req.channel,
-                &req.account_id,
+        state
+            .channel_router
+            .note_open(
+                &AccountKey::new(&req.channel, &req.account_id),
                 &req.sender_id,
-            ));
-        }
+                false,
+            )
+            .await;
         channel_access::revoke_group(&state.db, &req.channel, &req.account_id, &req.sender_id)
             .await
             .map_err(|e| crate::api::ApiError::Internal(e.to_string()))?
@@ -4513,7 +4541,7 @@ mod tests {
         }
 
         async fn fixture(dm_policy: DmPolicy, allow_from: &[&str]) -> Fixture {
-            let (mut state, owner) = crate::auth::tests::state_with(false).await;
+            let (state, owner) = crate::auth::tests::state_with(false).await;
             let agent_id = agent_repo::create(
                 &state.db,
                 agent_repo::NewAgent {
@@ -4526,11 +4554,11 @@ mod tests {
             .await
             .expect("agent")
             .id;
-            state.bindings = Arc::new(vec![ChannelBindingConfig {
+            let bindings = vec![ChannelBindingConfig {
                 agent_id: agent_id.to_string(),
                 channel: "telegram".into(),
                 account_id: "bot".into(),
-            }]);
+            }];
             let mut channels = std::collections::BTreeMap::new();
             channels.insert(
                 "telegram".to_string(),
@@ -4550,7 +4578,9 @@ mod tests {
                         .collect(),
                 },
             );
-            state.channels.store(Arc::new(channels));
+            let _ = state
+                .channel_router
+                .swap(ChannelTables { channels, bindings });
             state
                 .registry
                 .register(lanting_spawner::AgentHandle::new(agent_id, 1))
@@ -4681,7 +4711,13 @@ mod tests {
 
         impl Fixture {
             async fn send(&mut self, sender: &str, text: &str) {
-                handle_inbound(&self.state, "telegram", text_from(sender, text)).await;
+                handle_inbound(
+                    &self.state,
+                    self.state.channel_router.tables(),
+                    "telegram",
+                    text_from(sender, text),
+                )
+                .await;
             }
 
             /// `text` from `sender` in group `group`, to the bot or not.
@@ -4697,14 +4733,21 @@ mod tests {
                     space: None,
                     thread: None,
                 });
-                handle_inbound(&self.state, "telegram", inb).await;
+                handle_inbound(
+                    &self.state,
+                    self.state.channel_router.tables(),
+                    "telegram",
+                    inb,
+                )
+                .await;
             }
 
             /// The bot's account takes groups by `policy`, `allow_groups`
             /// listing `listed`.
             fn groups(&mut self, policy: crate::config::GroupPolicy, listed: &[&str]) {
-                let mut channels = (*self.state.channels.load_full()).clone();
-                for account in channels
+                let mut tables = (*self.state.channel_router.tables()).clone();
+                for account in tables
+                    .channels
                     .get_mut("telegram")
                     .expect("telegram")
                     .accounts
@@ -4713,7 +4756,7 @@ mod tests {
                     account.group_policy = policy;
                     account.allow_groups = listed.iter().map(|s| (*s).to_string()).collect();
                 }
-                self.state.channels.store(Arc::new(channels));
+                let _ = self.state.channel_router.swap(tables);
             }
 
             fn messages(&mut self) -> Vec<InboundMessage> {
@@ -4768,12 +4811,13 @@ mod tests {
 
             /// Whether the agent may write to `to` through the account.
             async fn may_send(&self, to: &str) -> bool {
-                let agent_id = lanting_core::AgentId::from_str(&self.state.bindings[0].agent_id)
-                    .expect("agent");
+                let tables = self.state.channel_router.tables();
+                let agent_id =
+                    lanting_core::AgentId::from_str(&tables.bindings[0].agent_id).expect("agent");
                 crate::channel_router::send_permitted(
                     &self.state.db,
-                    &self.state.bindings,
-                    &self.state.channels.load_full(),
+                    &tables.bindings,
+                    &tables.channels,
                     agent_id,
                     "telegram",
                     "bot",
@@ -5020,7 +5064,7 @@ mod tests {
             f.forwarded();
             let mut inb = text_from("tg:new", "hi");
             inb.sender_aliases = vec!["tg:old".into(), "discord:old".into(), "tg:new".into()];
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             assert_eq!(f.forwarded(), vec!["tg:new".to_string()]);
             // The old id's admission stays, and counts for the new one.
             assert!(f.allowed("tg:old").await && !f.allowed("tg:new").await);
@@ -5043,7 +5087,7 @@ mod tests {
             // and admits no one in the database.
             let mut inb = text_from("tg:renamed", "hello");
             inb.sender_aliases = vec!["tg:listed".into()];
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             assert_eq!(f.forwarded(), vec!["tg:renamed".to_string()]);
             assert!(!f.allowed("tg:renamed").await);
             assert!(f.may_send("tg:renamed").await);
@@ -5054,7 +5098,7 @@ mod tests {
                 .expect("admit");
             let mut inb = text_from("tg:stranger", "hello");
             inb.sender_aliases = vec!["slack:x".into()];
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             assert!(f.forwarded().is_empty());
             assert!(!f.may_send("tg:stranger").await);
         }
@@ -5096,7 +5140,7 @@ mod tests {
             // This account's adapter names the victim's id as its sender's.
             let mut inb = text_from("tg:attacker", "hi");
             inb.sender_aliases = vec!["tg:victim".into()];
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             assert!(
                 f.forwarded().is_empty(),
                 "not admitted by another account's row"
@@ -5622,9 +5666,13 @@ mod tests {
             f.replies();
             let dir = tempfile::tempdir().expect("dir");
             let path = dir.path().join("config.toml");
+            // The whole file applies: the account and its binding.
+            let agent = f.state.channel_router.tables().bindings[0].agent_id.clone();
             std::fs::write(
                 &path,
-                "# kept\n[[channels.telegram.accounts]]\nid = \"bot\"\nadapter_token_ref = \"secret:channel:telegram:bot\"\n",
+                format!(
+                    "# kept\n[[channels.telegram.accounts]]\nid = \"bot\"\nadapter_token_ref = \"secret:channel:telegram:bot\"\n\n[[bindings]]\nagent_id = \"{agent}\"\nchannel = \"telegram\"\naccount_id = \"bot\"\n"
+                ),
             )
             .expect("config");
             f.state.config_path = path.clone();
@@ -5682,9 +5730,9 @@ mod tests {
             )
             .await;
             assert!(missing.is_err());
-            let channels = f.state.channels.load_full();
+            let tables = f.state.channel_router.tables();
             assert_eq!(
-                channels["telegram"].accounts[0].dm_policy,
+                tables.channels["telegram"].accounts[0].dm_policy,
                 DmPolicy::Allowlist
             );
         }
@@ -5729,6 +5777,7 @@ mod tests {
             // In privacy mode: told how to reach it, and how to turn it off.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 say("tg:-100", "/help@bot", true, Some(false)),
             )
@@ -5749,6 +5798,7 @@ mod tests {
             // Another group, where the bot sees every message: a mention is named.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 say("tg:-200", "talk among ourselves", false, Some(true)),
             )
@@ -5790,8 +5840,10 @@ mod tests {
                 "{welcome}"
             );
 
-            let agent_id: lanting_core::AgentId =
-                f.state.bindings[0].agent_id.parse().expect("agent id");
+            let agent_id: lanting_core::AgentId = f.state.channel_router.tables().bindings[0]
+                .agent_id
+                .parse()
+                .expect("agent id");
             let agent = agent_repo::find_by_id(&f.state.db, agent_id)
                 .await
                 .expect("agent")
@@ -5815,6 +5867,7 @@ mod tests {
             // An adapter that no longer knows (it restarted, the bot left) clears it.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 say("tg:-100", "/help@bot", true, None),
             )
@@ -5843,7 +5896,7 @@ mod tests {
                 space: None,
                 thread: None,
             });
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             f.replies();
             assert_eq!(
                 f.state.channel_router.reaches(&key, "tg:-400").await,
@@ -6027,7 +6080,7 @@ mod tests {
                 space: None,
                 thread: None,
             });
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             let got = f.messages();
             let MessageContent::Text { text } = &got[0].content else {
                 panic!("{:?}", got[0].content);
@@ -6051,14 +6104,39 @@ mod tests {
                     .expect("refused")
                     .is_empty()
             );
-            assert!(!group_may(&f.state, "telegram", "bot", &["tg:-400"]).await);
+            assert!(
+                !group_may(
+                    &f.state,
+                    &f.state.channel_router.tables(),
+                    "telegram",
+                    "bot",
+                    &["tg:-400"]
+                )
+                .await
+            );
             f.groups(GroupPolicy::Allowlist, &["tg:-400"]);
             assert!(
-                group_may(&f.state, "telegram", "bot", &["tg:-400"]).await,
+                group_may(
+                    &f.state,
+                    &f.state.channel_router.tables(),
+                    "telegram",
+                    "bot",
+                    &["tg:-400"]
+                )
+                .await,
                 "a member's files"
             );
             f.groups(GroupPolicy::Off, &["tg:-400"]);
-            assert!(!group_may(&f.state, "telegram", "bot", &["tg:-400"]).await);
+            assert!(
+                !group_may(
+                    &f.state,
+                    &f.state.channel_router.tables(),
+                    "telegram",
+                    "bot",
+                    &["tg:-400"]
+                )
+                .await
+            );
         }
 
         #[tokio::test]
@@ -6083,7 +6161,7 @@ mod tests {
                 space: Some(place("dc:s287", "Acme")),
                 thread: Some(place("dc:t287", "plans")),
             });
-            handle_inbound(&f.state, "telegram", inb).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", inb).await;
             let agent = agent_repo::list_for_owner(&f.state.db, f.owner)
                 .await
                 .expect("agents")
@@ -6132,7 +6210,7 @@ mod tests {
                 space: None,
                 thread: None,
             });
-            handle_inbound(&f.state, "telegram", lone).await;
+            handle_inbound(&f.state, f.state.channel_router.tables(), "telegram", lone).await;
             let view = channel_access_get(st(), user(), id())
                 .await
                 .expect("view")
@@ -6217,7 +6295,13 @@ mod tests {
                 inb
             };
             for (space, channel) in [("dc:s321", "dc:c321"), ("dc:s322", "dc:c322")] {
-                handle_inbound(&f.state, "telegram", said_in(space, channel, "general")).await;
+                handle_inbound(
+                    &f.state,
+                    f.state.channel_router.tables(),
+                    "telegram",
+                    said_in(space, channel, "general"),
+                )
+                .await;
             }
             let agent = agent_repo::list_for_owner(&f.state.db, f.owner)
                 .await
@@ -6292,7 +6376,13 @@ mod tests {
                 }
             };
             for title in ["chat", "general"] {
-                handle_inbound(&f.state, "telegram", said_in("dc:s322", "dc:c322", title)).await;
+                handle_inbound(
+                    &f.state,
+                    f.state.channel_router.tables(),
+                    "telegram",
+                    said_in("dc:s322", "dc:c322", title),
+                )
+                .await;
                 assert_eq!(
                     named(&view().await, "dc:c322"),
                     (title.to_string(), Some("Acme".to_string()))
@@ -6336,6 +6426,7 @@ mod tests {
             // offered the whole server or the channel.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c1", "general"), ("dc:t1", "plans"), "hi"),
             )
@@ -6399,12 +6490,14 @@ mod tests {
             // answered in its thread, named with the server and channel.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c2", "dev"), ("dc:t2", "bug"), "one"),
             )
             .await;
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c2", "dev"), ("dc:t3", "idea"), "two"),
             )
@@ -6436,10 +6529,11 @@ mod tests {
             let may = |recipient: &'static str| {
                 let state = sending.clone();
                 async move {
+                    let tables = state.channel_router.tables();
                     crate::channel_router::send_permitted(
                         &state.db,
-                        &state.bindings,
-                        &state.channels.load_full(),
+                        &tables.bindings,
+                        &tables.channels,
                         agent,
                         "telegram",
                         "bot",
@@ -6462,12 +6556,14 @@ mod tests {
             f.replies();
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c1", "general"), ("dc:t4", "a"), "yes"),
             )
             .await;
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c2", "dev"), ("dc:t5", "b"), "no"),
             )
@@ -6483,12 +6579,14 @@ mod tests {
             // dropped, and so is an id with a space in it.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c1", "general"), ("dc:t2", "bug"), "moved"),
             )
             .await;
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c 1", "general"), ("dc:t6", "x"), "spaced"),
             )
@@ -6498,18 +6596,21 @@ mod tests {
             // A thread named with a channel's id, or a server's, is dropped.
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c1", "general"), ("dc:c2", "dev"), "a channel"),
             )
             .await;
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c1", "general"), ("dc:s1", "Acme"), "a server"),
             )
             .await;
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_thread(("dc:c1", "general"), ("dc:c1", "general"), "itself"),
             )
@@ -6520,6 +6621,7 @@ mod tests {
             f.groups(GroupPolicy::Allowlist, &["dc:s9"]);
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_place(
                     ("dc:s9", "Nine"),
@@ -6536,6 +6638,7 @@ mod tests {
             f.groups(GroupPolicy::Allowlist, &[]);
             handle_inbound(
                 &f.state,
+                f.state.channel_router.tables(),
                 "telegram",
                 in_place(
                     ("dc:s7", "Seven"),
@@ -6577,10 +6680,11 @@ mod tests {
             let may = |f: &Fixture, group: &'static str| {
                 let state = f.state.clone();
                 async move {
+                    let tables = state.channel_router.tables();
                     crate::channel_router::send_permitted(
                         &state.db,
-                        &state.bindings,
-                        &state.channels.load_full(),
+                        &tables.bindings,
+                        &tables.channels,
                         agent,
                         "telegram",
                         "bot",
@@ -6771,7 +6875,7 @@ mod tests {
         #[tokio::test]
         async fn codes_are_made_only_by_the_owner_for_accounts_that_reach_the_agent() {
             let mut f = fixture(DmPolicy::Allowlist, &[]).await;
-            let agent = f.state.bindings[0].agent_id.clone();
+            let agent = f.state.channel_router.tables().bindings[0].agent_id.clone();
             let made = pairing_create(
                 State(f.state.clone()),
                 as_user(f.owner),
@@ -6812,13 +6916,13 @@ mod tests {
             .await
             .expect("agent")
             .id;
-            let mut bindings = (*f.state.bindings).clone();
-            bindings.push(ChannelBindingConfig {
+            let mut tables = (*f.state.channel_router.tables()).clone();
+            tables.bindings.push(ChannelBindingConfig {
                 agent_id: theirs.to_string(),
                 channel: "telegram".into(),
                 account_id: "bot".into(),
             });
-            f.state.bindings = Arc::new(bindings);
+            let _ = f.state.channel_router.swap(tables);
             let unbound = pairing_create(
                 State(f.state.clone()),
                 as_user(stranger),

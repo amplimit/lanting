@@ -101,15 +101,11 @@ pub struct AgentSocketCtx {
     /// adapter daemons. Drained by [`crate::channel_router::
     /// ChannelRouter::deliver`] when an agent's `OutboundMessage` carries
     /// a channel-adapter `channel_id` (decoded via `channel_id_codec`).
+    /// Its tables ([`crate::channel_router::ChannelRouter::tables`]):
+    /// outbound channel messages are only delivered through accounts bound
+    /// to the sending agent, to recipients its account's `dm_policy` allows
+    /// (TOML `allow_from` or the invite allowlist in `db`).
     pub channel_router: crate::channel_router::ChannelRouter,
-    /// `[[bindings]]` and `[[channels]]` startup snapshots (taken from the
-    /// same config as `AppState`'s). Outbound channel messages are only delivered through
-    /// accounts bound to the sending agent, to recipients its account's
-    /// `dm_policy` allows (TOML `allow_from` or the invite allowlist in `db`).
-    pub bindings: Arc<Vec<crate::config::ChannelBindingConfig>>,
-    pub channels: std::sync::Arc<
-        arc_swap::ArcSwap<std::collections::BTreeMap<String, crate::config::ChannelEntry>>,
-    >,
     pub cron_scheduler: CronScheduler,
     /// Pending admin RPC senders (`MemoryForget`, `SkillPin`, `Data`). The
     /// reader matches `*Response` variants and resolves the matching
@@ -145,20 +141,15 @@ pub struct AgentSocketCtx {
     /// agent only from a process in that cgroup. With the unisolated
     /// subprocess spawner there is nothing to check against.
     pub verify_peer_cgroup: bool,
-    /// Operator-declared extra bind-mounts shipped to each runtime in
-    /// Welcome so it can add Landlock entries. Cloned
-    /// from `GatewayConfig::extra_mounts` at startup. The namespace
-    /// spawner binds these and the host's tool directories
-    /// (`lanting_spawner::agent_mounts`) and has lanting-init apply the Landlock
-    /// rules for both itself.
-    pub extra_mounts: Vec<lanting_spawner::ExtraMount>,
-    /// The directory of the skills for every agent, one of `extra_mounts`.
+    /// The directory of the skills for every agent, one of every agent's
+    /// mounts. The mounts themselves (`[[extra_mounts]]`, this directory
+    /// and the installed packs', and the tmpfs mounts) are the ones the
+    /// instance was spawned with, kept in the registry
+    /// ([`AgentRegistry::mounts_of`]); its Welcome says them, so the runtime
+    /// adds their Landlock entries. The namespace spawner binds these and
+    /// the host's tool directories (`lanting_spawner::agent_mounts`) and has
+    /// lanting-init apply the Landlock rules for both itself.
     pub shared_skills: Arc<std::path::PathBuf>,
-    /// Operator-declared in-namespace tmpfs mounts. The
-    /// runtime needs the paths in the Welcome frame so it can add them
-    /// to its Landlock rw-allowlist; the actual `mount tmpfs` happens
-    /// in lanting-init before the runtime starts.
-    pub tmpfs_mounts: Vec<lanting_spawner::TmpfsMount>,
     /// Operator-declared seccomp allowances. The runtime
     /// validates names against `libc::SYS_*` and removes them from the
     /// blocklist. Empty list = the v0.6 baseline blocklist applies.
@@ -825,6 +816,12 @@ async fn handle_connection(
         }
     };
     let (secrets, own_mcp_servers) = secrets;
+    // What this instance was spawned with, whatever packs were installed
+    // or removed since.
+    let Some(mounts) = ctx.registry.mounts_of(agent_id, &tx).await else {
+        ctx.registry.detach(agent_id, &tx).await;
+        anyhow::bail!("agent {agent_id}: another instance took this one's place");
+    };
 
     let session_token = Uuid::now_v7().to_string();
     let welcome = GatewayToAgent::Welcome {
@@ -833,25 +830,8 @@ async fn handle_connection(
         agent_name,
         model,
         max_tokens,
-        // Wire form is `{path: String, mode: "ro"|"rw"}`; we
-        // translate from the spawner type once at handshake. Empty
-        // when the operator didn't configure any.
-        extra_mounts: ctx
-            .extra_mounts
-            .iter()
-            .map(|m| lanting_proto::ExtraMountWire {
-                path: m.path.display().to_string(),
-                mode: m.mode.as_wire_str().to_string(),
-            })
-            .collect(),
-        tmpfs_mounts: ctx
-            .tmpfs_mounts
-            .iter()
-            .map(|m| lanting_proto::TmpfsMountWire {
-                path: m.path.display().to_string(),
-                size_mb: m.size_mb,
-            })
-            .collect(),
+        extra_mounts: mounts.extra_wire(),
+        tmpfs_mounts: mounts.tmpfs_wire(),
         seccomp_allow_extra: ctx.seccomp_allow_extra.clone(),
         egress_proxy: egress_proxy_for(&ctx, agent_id).await,
         gateway_tools,
@@ -940,6 +920,7 @@ async fn end_chat_reply(
     };
     let ended = router
         .deliver_with(
+            &router.tables(),
             channel,
             account_id,
             to,
@@ -1472,10 +1453,9 @@ async fn ask_for_approval(
     }
     if let Some((channel, account, sender)) = crate::channel_id_codec::decode(&request.channel_id) {
         let admins_of_account = ctx
-            .channels
-            .load_full()
-            .get(channel)
-            .and_then(|entry| entry.accounts.iter().find(|a| a.id == account))
+            .channel_router
+            .tables()
+            .account(channel, account)
             .map(|acct| acct.admins.clone())
             .unwrap_or_default();
         // The agent's owner with a chat account of this channel connected
@@ -1670,7 +1650,9 @@ async fn ask_owner_for_someone_else(
 /// The channels and accounts of the bots bound to agent `agent_id`.
 fn bots_of(ctx: &AgentSocketCtx, agent_id: AgentId) -> Vec<(String, String)> {
     let agent = agent_id.to_string();
-    ctx.bindings
+    ctx.channel_router
+        .tables()
+        .bindings
         .iter()
         .filter(|b| b.agent_id == agent)
         .map(|b| (b.channel.clone(), b.account_id.clone()))
@@ -2005,6 +1987,7 @@ async fn route_outbound(agent_id: AgentId, msg: OutboundMessage, ctx: &AgentSock
 /// account, sender)`: its binding allows it, or the sender was admitted.
 async fn channel_send_permitted(
     ctx: &AgentSocketCtx,
+    tables: &crate::channel_router::ChannelTables,
     agent_id: AgentId,
     channel: &str,
     account_id: &str,
@@ -2012,8 +1995,8 @@ async fn channel_send_permitted(
 ) -> Result<(), crate::channel_router::OutboundRefusal> {
     crate::channel_router::send_permitted(
         &ctx.db,
-        &ctx.bindings,
-        &ctx.channels.load_full(),
+        &tables.bindings,
+        &tables.channels,
         agent_id,
         channel,
         account_id,
@@ -2085,9 +2068,12 @@ pub(crate) async fn deliver_outbound(
                 ctx.chat_replies
                     .of(agent_id, &msg.channel_id, chat, msg.last)
             });
-        let refusal = channel_send_permitted(ctx, agent_id, channel, account_id, sender_id)
-            .await
-            .err();
+        // Checked and sent by one version of the accounts and bindings.
+        let tables = ctx.channel_router.tables();
+        let refusal =
+            channel_send_permitted(ctx, &tables, agent_id, channel, account_id, sender_id)
+                .await
+                .err();
         if let Some(refusal) = refusal {
             warn!(
                 %agent_id,
@@ -2174,6 +2160,7 @@ pub(crate) async fn deliver_outbound(
             Some(content) => match ctx
                 .channel_router
                 .deliver_with(
+                    &tables,
                     channel,
                     account_id,
                     sender_id,
@@ -2836,9 +2823,16 @@ async fn send_out(
     }
     // Somewhere it can go, before anything is kept.
     if let Some((channel, account, sender)) = crate::channel_id_codec::decode(&channel_id) {
-        channel_send_permitted(ctx, agent_id, channel, account, sender)
-            .await
-            .map_err(|r| format!("this conversation cannot be sent files ({})", r.as_str()))?;
+        channel_send_permitted(
+            ctx,
+            &ctx.channel_router.tables(),
+            agent_id,
+            channel,
+            account,
+            sender,
+        )
+        .await
+        .map_err(|r| format!("this conversation cannot be sent files ({})", r.as_str()))?;
     } else {
         let session = channel_id
             .parse::<crate::webchat::SessionId>()
@@ -2931,9 +2925,16 @@ async fn run_ask_choice(
         .clone()
         .ok_or("ask_choice works only while answering someone's message")?;
     if let Some((channel, account, sender)) = crate::channel_id_codec::decode(&channel_id) {
-        channel_send_permitted(ctx, agent_id, channel, account, sender)
-            .await
-            .map_err(|r| format!("this conversation cannot be asked ({})", r.as_str()))?;
+        channel_send_permitted(
+            ctx,
+            &ctx.channel_router.tables(),
+            agent_id,
+            channel,
+            account,
+            sender,
+        )
+        .await
+        .map_err(|r| format!("this conversation cannot be asked ({})", r.as_str()))?;
     } else if channel_id.parse::<crate::webchat::SessionId>().is_err() {
         return Err("ask_choice works only while answering someone's message".into());
     }
@@ -4165,9 +4166,16 @@ impl ChatWriting {
         if !ctx.channel_router.takes_writing(&key).await {
             return None;
         }
-        channel_send_permitted(ctx, agent_id, channel, account_id, to)
-            .await
-            .ok()?;
+        channel_send_permitted(
+            ctx,
+            &ctx.channel_router.tables(),
+            agent_id,
+            channel,
+            account_id,
+            to,
+        )
+        .await
+        .ok()?;
         let language = agents_repo::find_by_id(&ctx.db, agent_id)
             .await
             .ok()
@@ -4475,9 +4483,9 @@ mod tests {
             db,
             http: reqwest::Client::new(),
             webchat_router,
-            channel_router: crate::channel_router::ChannelRouter::new(),
-            bindings: Arc::new(Vec::new()),
-            channels: Default::default(),
+            channel_router: crate::channel_router::ChannelRouter::new(
+                crate::channel_router::ChannelTables::default(),
+            ),
             admin_rpc: crate::admin_rpc::AdminRpc::new(),
             agent_requests: crate::agent_requests::Requests::default(),
             // Nothing is started here: an agent that is connected runs.
@@ -4490,9 +4498,7 @@ mod tests {
                 crate::model_catalog::ModelCatalog::default(),
             )),
             verify_peer_cgroup,
-            extra_mounts: Vec::new(),
             shared_skills: Arc::new(std::path::PathBuf::from("/nowhere/shared-skills")),
-            tmpfs_mounts: Vec::new(),
             seccomp_allow_extra: Vec::new(),
             keyring: None,
             secrets,
@@ -5476,13 +5482,13 @@ mod tests {
     async fn a_task_is_reminded_in_the_linked_chat_with_buttons_until_its_limit() {
         use lanting_db::repo::channel_access;
         use lanting_proto::channel::ChannelFrame;
-        let mut ctx = ctx_with(false, false).await;
+        let ctx = ctx_with(false, false).await;
         let ((ada, _, _hers_rx), (bob, his, _his_rx)) = two_people(&ctx).await;
-        ctx.bindings = Arc::new(vec![crate::config::ChannelBindingConfig {
+        let bindings = vec![crate::config::ChannelBindingConfig {
             agent_id: his.to_string(),
             channel: "telegram".into(),
             account_id: "bot".into(),
-        }]);
+        }];
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -5499,7 +5505,9 @@ mod tests {
                 }],
             },
         );
-        ctx.channels.store(Arc::new(channels));
+        let _ = ctx
+            .channel_router
+            .swap(crate::channel_router::ChannelTables { channels, bindings });
         let (adapter_tx, mut adapter) = mpsc::channel(8);
         ctx.channel_router
             .register(
@@ -5977,13 +5985,13 @@ mod tests {
     #[tokio::test]
     async fn a_reminder_kept_for_an_adapter_not_connected_has_not_reached_them() {
         use lanting_db::repo::channel_access;
-        let mut ctx = ctx_with(false, false).await;
+        let ctx = ctx_with(false, false).await;
         let ((ada, _, _hers_rx), (bob, his, _his_rx)) = two_people(&ctx).await;
-        ctx.bindings = Arc::new(vec![crate::config::ChannelBindingConfig {
+        let bindings = vec![crate::config::ChannelBindingConfig {
             agent_id: his.to_string(),
             channel: "telegram".into(),
             account_id: "bot".into(),
-        }]);
+        }];
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -6000,7 +6008,9 @@ mod tests {
                 }],
             },
         );
-        ctx.channels.store(Arc::new(channels));
+        let _ = ctx
+            .channel_router
+            .swap(crate::channel_router::ChannelTables { channels, bindings });
         let code = channel_access::create_link_code(&ctx.db, "telegram", "bot", bob)
             .await
             .expect("code");
@@ -7404,11 +7414,11 @@ mod tests {
         agent: AgentId,
         writing: bool,
     ) -> mpsc::Receiver<lanting_proto::channel::ChannelFrame> {
-        ctx.bindings = Arc::new(vec![crate::config::ChannelBindingConfig {
+        let bindings = vec![crate::config::ChannelBindingConfig {
             agent_id: agent.to_string(),
             channel: "telegram".into(),
             account_id: "bot".into(),
-        }]);
+        }];
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -7425,12 +7435,15 @@ mod tests {
                 }],
             },
         );
-        ctx.channels.store(Arc::new(channels));
+        let _ = ctx
+            .channel_router
+            .swap(crate::channel_router::ChannelTables { channels, bindings });
         let (adapter_tx, adapter) = mpsc::channel(64);
         ctx.channel_router
             .register_as(
                 crate::channel_router::AccountKey::new("telegram", "bot"),
                 adapter_tx,
+                "secret:channel:telegram:bot",
                 false,
                 writing,
             )
@@ -7670,12 +7683,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_reply_shown_as_it_is_written_is_kept_alive_while_it_is() {
         use lanting_proto::channel::ChannelFrame;
-        let router = crate::channel_router::ChannelRouter::new();
+        let router = crate::channel_router::ChannelRouter::with_accounts(&[("telegram", "bot")]);
         let (tx, mut adapter) = mpsc::channel(8);
         router
             .register_as(
                 crate::channel_router::AccountKey::new("telegram", "bot"),
                 tx,
+                "secret:channel:telegram:bot",
                 false,
                 true,
             )
@@ -7722,7 +7736,7 @@ mod tests {
     async fn a_reply_ending_while_no_adapter_takes_its_frames_stops_being_kept_alive() {
         // No adapter connected for the account, then one that does not show
         // replies as they are written: no frame can go.
-        let router = crate::channel_router::ChannelRouter::new();
+        let router = crate::channel_router::ChannelRouter::with_accounts(&[("telegram", "bot")]);
         let replies = ChatReplies::default();
         let agent = AgentId::new();
         let (reply, _) = replies.open(agent, 1, "ch", "c1", "t1");
@@ -7812,7 +7826,9 @@ mod tests {
         let (agent, _rx) = connected_agent(&ctx, owner, "a", serde_json::json!({})).await;
         let mut adapter = telegram_adapter(&mut ctx, agent, true).await;
         // The agent is bound elsewhere now.
-        ctx.bindings = Arc::new(Vec::new());
+        let mut tables = (*ctx.channel_router.tables()).clone();
+        tables.bindings.clear();
+        let _ = ctx.channel_router.swap(tables);
         let channel_id = crate::channel_id_codec::encode("telegram", "bot", "tg:1");
         let (reply, _) = ctx.chat_replies.open(agent, 0, &channel_id, "c1", "t1");
         dispatch(
@@ -8521,6 +8537,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_welcome_says_the_mounts_the_agent_was_spawned_with() {
+        use crate::packs::tests::{Host, record};
+
+        let ctx = ctx_with(false, false).await;
+        let host = Host::new();
+        host.make("/opt/lanting/node");
+        host.install(
+            "browser",
+            &record("browser", &["/opt/lanting/node"], Some(1024)),
+        );
+        let mounts = crate::packs::Mounts::new(
+            vec![lanting_spawner::ExtraMount {
+                path: "/srv/shared-skills".into(),
+                mode: lanting_spawner::MountMode::Ro,
+            }],
+            Vec::new(),
+            host.packs(),
+        );
+        // As `start_agent` does: worked out once, handed to the spawner
+        // and kept with the instance.
+        let spawned = mounts.for_agent().await;
+        let spawn_config = (
+            spawned
+                .extra_mounts
+                .iter()
+                .map(|m| {
+                    (
+                        m.path.display().to_string(),
+                        m.mode.as_wire_str().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            spawned
+                .tmpfs_mounts
+                .iter()
+                .map(|m| (m.path.display().to_string(), m.size_mb))
+                .collect::<Vec<_>>(),
+        );
+        let agent = AgentId::new();
+        ctx.registry
+            .register_with_mounts(AgentHandle::new(agent, 1), Arc::clone(&spawned))
+            .await;
+        // Removed after the spawn, before the runtime said Hello.
+        std::fs::remove_file(host.dir().join("browser.toml")).expect("rm");
+        assert!(mounts.packs.reload());
+        assert!(mounts.for_agent().await.tmpfs_mounts.is_empty());
+
+        let (_, reply) = hello(&ctx, agent).await;
+
+        let Some(GatewayToAgent::Welcome {
+            extra_mounts,
+            tmpfs_mounts,
+            ..
+        }) = reply
+        else {
+            panic!("no Welcome");
+        };
+        let welcome = (
+            extra_mounts
+                .into_iter()
+                .map(|m| (m.path, m.mode))
+                .collect::<Vec<_>>(),
+            tmpfs_mounts
+                .into_iter()
+                .map(|m| (m.path, m.size_mb))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(welcome, spawn_config);
+        assert_eq!(
+            welcome.0,
+            [
+                ("/srv/shared-skills".to_string(), "ro".to_string()),
+                ("/opt/lanting/node".to_string(), "ro".to_string()),
+            ]
+        );
+        assert_eq!(welcome.1, [("/dev/shm".to_string(), 1024)]);
+    }
+
+    #[tokio::test]
     async fn unverified_mode_still_accepts_a_registered_agent() {
         let ctx = ctx_with(false, false).await;
         let agent = registered_agent(&ctx).await;
@@ -8578,17 +8673,17 @@ mod tests {
         use lanting_db::repo::channel_access;
         use lanting_proto::channel::ChannelFrame;
 
-        let mut ctx = ctx_with(false, false).await;
+        let ctx = ctx_with(false, false).await;
         let owner = create_user(&ctx.db, NewUser { display_name: "o" })
             .await
             .expect("user")
             .id;
         let (agent, _rx) = connected_agent(&ctx, owner, "bot", serde_json::json!({})).await;
-        ctx.bindings = Arc::new(vec![crate::config::ChannelBindingConfig {
+        let bindings = vec![crate::config::ChannelBindingConfig {
             agent_id: agent.to_string(),
             channel: "telegram".into(),
             account_id: "bot".into(),
-        }]);
+        }];
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -8605,7 +8700,9 @@ mod tests {
                 }],
             },
         );
-        ctx.channels.store(Arc::new(channels));
+        let _ = ctx
+            .channel_router
+            .swap(crate::channel_router::ChannelTables { channels, bindings });
         let (adapter_tx, mut adapter) = mpsc::channel(8);
         ctx.channel_router
             .register(
@@ -8728,17 +8825,17 @@ mod tests {
     #[tokio::test]
     async fn a_group_member_s_call_is_asked_of_the_owner_privately_never_in_the_group() {
         use lanting_proto::channel::{ChannelFrame, ChannelMessageContent};
-        let mut ctx = ctx_with(false, false).await;
+        let ctx = ctx_with(false, false).await;
         let owner = create_user(&ctx.db, NewUser { display_name: "o" })
             .await
             .expect("user")
             .id;
         let (agent, _rx) = connected_agent(&ctx, owner, "bot", serde_json::json!({})).await;
-        ctx.bindings = Arc::new(vec![crate::config::ChannelBindingConfig {
+        let bindings = vec![crate::config::ChannelBindingConfig {
             agent_id: agent.to_string(),
             channel: "telegram".into(),
             account_id: "bot".into(),
-        }]);
+        }];
         let mut channels = std::collections::BTreeMap::new();
         channels.insert(
             "telegram".to_string(),
@@ -8755,7 +8852,9 @@ mod tests {
                 }],
             },
         );
-        ctx.channels.store(Arc::new(channels));
+        let _ = ctx
+            .channel_router
+            .swap(crate::channel_router::ChannelTables { channels, bindings });
         sqlx::query("INSERT INTO channel_links (channel, sender_id, user_id) VALUES ('telegram', 'tg:owner', ?1)")
             .bind(owner.to_string())
             .execute(&ctx.db)

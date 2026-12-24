@@ -222,6 +222,7 @@ async fn web_asker(
         ),
         admin: owner,
         owner,
+        tables: state.channel_router.tables(),
         admin_hint: language.pick("the agent's owner", "agent 的所有者"),
         language,
         group: false,

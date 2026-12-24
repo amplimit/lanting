@@ -388,6 +388,9 @@ pub struct Asker {
     /// Written in a group (issue #263), where a step waiting may be
     /// another member's: it is named to be decided.
     pub group: bool,
+    /// The channel accounts and bindings the command goes by: those its
+    /// message was let in by.
+    pub tables: std::sync::Arc<crate::channel_router::ChannelTables>,
 }
 
 /// The language of agent `agent_id` (issue #250); English when it cannot
@@ -948,11 +951,9 @@ async fn allow(state: &AppState, asker: &Asker, args: &str) -> String {
             .into();
     };
     if group {
-        let off = state
-            .channels
-            .load_full()
-            .get(channel)
-            .and_then(|entry| entry.accounts.iter().find(|a| a.id == account_id))
+        let off = asker
+            .tables
+            .account(channel, account_id)
             .is_none_or(|a| a.group_policy == crate::config::GroupPolicy::Off);
         if off {
             return language
@@ -963,7 +964,13 @@ async fn allow(state: &AppState, asker: &Asker, args: &str) -> String {
                 .into();
         }
         let admitted = crate::api::channel::admit_group_of(
-            state, &agent, channel, account_id, sender, &asker.who,
+            state,
+            &asker.tables,
+            &agent,
+            channel,
+            account_id,
+            sender,
+            &asker.who,
         )
         .await;
         // Named as the notice named it (issue #293).
