@@ -3124,7 +3124,7 @@ mod tests {
         assert_eq!(how(), Some(("active".into(), 2)));
 
         // Paused: stopped, and what it was given removed; resumed: started.
-        pause(
+        let _ = pause(
             State(f.state.clone()),
             f.operator.clone(),
             path("telegram", "bot"),
@@ -3140,7 +3140,7 @@ mod tests {
             .unit
             .expect("unit");
         assert!(!shown.runs && shown.cannot_run.is_none(), "{shown:?}");
-        resume(
+        let _ = resume(
             State(f.state.clone()),
             f.operator.clone(),
             path("telegram", "bot"),

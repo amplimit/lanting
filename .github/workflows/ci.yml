@@ -95,6 +95,32 @@ jobs:
       # sudo is told to keep CI.
       - run: sudo --preserve-env=CI ./scripts/pack-e2e.sh target/debug/lanting
 
+  chat-apps-e2e:
+    # The gateway, as root and the systemd unit lanting, runs the adapters of
+    # the chat apps it keeps as systemd units (issue #519), end to end, with a
+    # stand-in adapter: what each is given, the secrets only to its instance,
+    # restart, pause, removal, and units it did not start left alone.
+    name: chat apps' adapters end to end
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: chat-apps-e2e
+      - name: install jq
+        run: sudo apt-get update -qq && sudo apt-get install -y jq
+      - run: cargo build --locked --bins
+        env:
+          # No debug info: smaller binaries and faster links.
+          CARGO_PROFILE_DEV_DEBUG: '0'
+      # The script runs only where CI=true (or LANTING_E2E_THROWAWAY=1):
+      # sudo is told to keep CI.
+      - run: sudo --preserve-env=CI ./scripts/chat-apps-e2e.sh run target/debug
+
   dashboard:
     name: dashboard
     timeout-minutes: 15
