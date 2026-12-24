@@ -1097,7 +1097,7 @@ pub fn resolve_mount(root: &std::path::Path, path: &str) -> std::io::Result<Path
     let on_host = |path: &str| root.join(path.trim_start_matches('/'));
     let resolved = std::fs::canonicalize(on_host(path))?;
     let below_a_root = MOUNT_ROOTS.iter().any(|mount_root| {
-        let host_root = on_host(*mount_root);
+        let host_root = on_host(mount_root);
         let resolved_root = std::fs::canonicalize(&host_root).unwrap_or(host_root);
         resolved != resolved_root && resolved.starts_with(&resolved_root)
     });

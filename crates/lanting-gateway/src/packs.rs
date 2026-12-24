@@ -599,10 +599,12 @@ pub(crate) mod tests {
                 .unwrap_or_else(|_| panic!("the packs became {want:?}"));
             }
         };
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Time for the watcher to watch the directory above, then the
+        // records' directory once it is made.
+        tokio::time::sleep(Duration::from_millis(500)).await;
         std::fs::create_dir(host.dir()).expect("mkdir");
         std::fs::set_permissions(host.dir(), std::fs::Permissions::from_mode(0o755)).expect("mode");
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         host.install("browser", &record("browser", &[], None));
         until(&["browser"]).await;
         host.install("video", &record("video", &[], None));
