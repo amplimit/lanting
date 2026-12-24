@@ -79,15 +79,48 @@ impl AccountKey {
 
 /// The adapters' sessions and what is kept for each account, and the
 /// channel accounts and `[[bindings]]` the gateway runs with. State is kept
-/// only for an account the tables configure, under the `adapter_token_ref`
-/// they give it: a reload that drops the account or gives it another one
-/// lets go of it, and closes its session (issue #519).
+/// only for an account the tables configure, under the adapter token they
+/// give it: a reload that drops the account or gives it another one lets go
+/// of it, and closes its session (issue #519).
 #[derive(Debug, Clone)]
 pub struct ChannelRouter {
     inner: Arc<Mutex<HashMap<AccountKey, AccountState>>>,
     tables: Arc<ArcSwap<ChannelTables>>,
-    /// One swap at a time, each against the tables it replaces.
-    swapping: Arc<std::sync::Mutex<()>>,
+    /// What the tables are joined from, one source changed at a time, each
+    /// change against the tables it replaces.
+    sources: Arc<std::sync::Mutex<Sources>>,
+    /// Held by whoever changes the chat apps the gateway keeps, from
+    /// writing them to applying them, so a change read before another is
+    /// never applied after it.
+    dashboard_changes: Arc<Mutex<()>>,
+}
+
+/// The two sources of the tables: config.toml's accounts and bindings, and
+/// the chat apps kept in the database (issue #519). Each is kept as it was
+/// last read, so reading one again never drops the other's.
+#[derive(Debug, Default)]
+struct Sources {
+    config: ChannelTables,
+    dashboard: Vec<DashboardAccount>,
+}
+
+/// What lets an account's adapter in: the credential its `adapter_token_ref`
+/// names, and, for a chat app kept by the gateway, which of the tokens the
+/// gateway gave it under that name (0 for config.toml's accounts). A token
+/// given anew under the same name ends the session the old one let in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdapterToken<'a> {
+    pub reference: &'a str,
+    pub revision: u64,
+}
+
+impl<'a> From<&'a str> for AdapterToken<'a> {
+    fn from(reference: &'a str) -> Self {
+        Self {
+            reference,
+            revision: 0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -96,6 +129,8 @@ struct AccountState {
     /// kept is for the bot that token lets in, and its session was let in
     /// by it.
     token_ref: String,
+    /// And the revision of that token ([`AdapterToken::revision`]).
+    token_revision: u64,
     /// `Some` while an adapter daemon holds the WS; `None` between
     /// disconnect and reconnect. Replay-buffer state survives the gap.
     tx: Option<mpsc::Sender<ChannelFrame>>,
@@ -163,9 +198,10 @@ fn first_seq() -> u64 {
 }
 
 impl AccountState {
-    fn new(token_ref: &str) -> Self {
+    fn new(token: AdapterToken<'_>) -> Self {
         Self {
-            token_ref: token_ref.to_string(),
+            token_ref: token.reference.to_string(),
+            token_revision: token.revision,
             tx: None,
             next_seq: first_seq(),
             replay: VecDeque::new(),
@@ -176,22 +212,29 @@ impl AccountState {
             open_groups: std::collections::HashSet::new(),
         }
     }
+
+    fn token(&self) -> AdapterToken<'_> {
+        AdapterToken {
+            reference: &self.token_ref,
+            revision: self.token_revision,
+        }
+    }
 }
 
 /// `key`'s state, made for an account `tables` configure, afresh when what
-/// was kept is for another `adapter_token_ref`; `None` for an account they
-/// do not configure, for which nothing is kept.
+/// was kept is for another adapter token; `None` for an account they do not
+/// configure, for which nothing is kept.
 fn state_for<'a>(
     map: &'a mut HashMap<AccountKey, AccountState>,
     tables: &ChannelTables,
     key: &AccountKey,
 ) -> Option<&'a mut AccountState> {
-    let token_ref = tables.token_ref(key)?;
+    let token = tables.token(key)?;
     let state = map
         .entry(key.clone())
-        .or_insert_with(|| AccountState::new(token_ref));
-    if state.token_ref != token_ref {
-        *state = AccountState::new(token_ref);
+        .or_insert_with(|| AccountState::new(token));
+    if state.token() != token {
+        *state = AccountState::new(token);
     }
     Some(state)
 }
@@ -221,13 +264,19 @@ pub enum DeliverError {
 }
 
 impl ChannelRouter {
-    /// A router running with `tables`.
+    /// A router running with `tables` as config.toml's, and no chat apps
+    /// kept by the gateway yet.
     #[must_use]
     pub fn new(tables: ChannelTables) -> Self {
+        let joined = join(&tables, &[]);
         Self {
             inner: Arc::default(),
-            tables: Arc::new(ArcSwap::from_pointee(tables)),
-            swapping: Arc::default(),
+            tables: Arc::new(ArcSwap::from_pointee(joined)),
+            sources: Arc::new(std::sync::Mutex::new(Sources {
+                config: tables,
+                dashboard: Vec::new(),
+            })),
+            dashboard_changes: Arc::default(),
         }
     }
 
@@ -255,15 +304,30 @@ impl ChannelRouter {
         self.tables.load_full()
     }
 
-    /// Run with `tables` from now on: the tables now run with, or `None`
-    /// when they are those already run with. What was kept for accounts
-    /// they no longer let in goes at the next [`Self::close_ended`].
+    /// Run with `config` as config.toml's accounts and bindings from now on,
+    /// joined with the chat apps the gateway keeps: the tables now run with,
+    /// or `None` when they are those already run with. What was kept for
+    /// accounts they no longer let in goes at the next
+    /// [`Self::close_ended`].
     #[must_use]
-    pub fn swap(&self, tables: ChannelTables) -> Option<Arc<ChannelTables>> {
-        let _one = self
-            .swapping
+    pub fn swap(&self, config: ChannelTables) -> Option<Arc<ChannelTables>> {
+        self.change(|sources| sources.config = config)
+    }
+
+    /// [`Self::swap`], with `accounts` as the chat apps the gateway keeps
+    /// and config.toml's as they were.
+    #[must_use]
+    pub fn swap_dashboard(&self, accounts: Vec<DashboardAccount>) -> Option<Arc<ChannelTables>> {
+        self.change(|sources| sources.dashboard = accounts)
+    }
+
+    fn change(&self, update: impl FnOnce(&mut Sources)) -> Option<Arc<ChannelTables>> {
+        let mut sources = self
+            .sources
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        update(&mut sources);
+        let tables = join(&sources.config, &sources.dashboard);
         if **self.tables.load() == tables {
             return None;
         }
@@ -272,24 +336,41 @@ impl ChannelRouter {
         Some(next)
     }
 
+    /// config.toml's accounts and bindings, as the gateway runs with them,
+    /// without the chat apps it keeps.
+    #[must_use]
+    pub fn config(&self) -> ChannelTables {
+        self.sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config
+            .clone()
+    }
+
+    /// Held from writing a change to the chat apps the gateway keeps to
+    /// applying it ([`Self::reload_dashboard`]).
+    pub async fn changing(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.dashboard_changes.lock().await
+    }
+
     /// Let go of what is kept for accounts the tables run with no longer
-    /// configure, or give another `adapter_token_ref`, closing their
-    /// sessions, so each adapter connects again and is let in by the
-    /// accounts now configured, or refused. A session let in by the tables
-    /// now is left alone. The accounts let go of.
+    /// configure, or give another adapter token, closing their sessions, so
+    /// each adapter connects again and is let in by the accounts now
+    /// configured, or refused. A session let in by the tables now is left
+    /// alone. The accounts let go of.
     pub async fn close_ended(&self) -> Vec<AccountKey> {
         let mut map = self.inner.lock().await;
         let tables = self.tables.load();
         let mut ended = Vec::new();
         map.retain(|key, state| {
-            let kept = tables.token_ref(key) == Some(state.token_ref.as_str());
+            let kept = tables.token(key) == Some(state.token());
             if !kept {
                 if state.tx.is_some() {
                     info!(
                         channel = %key.channel,
                         account = %key.account_id,
                         "closed the session of a channel account that was dropped or given another \
-                         adapter_token_ref"
+                         adapter token"
                     );
                 }
                 ended.push(key.clone());
@@ -303,17 +384,41 @@ impl ChannelRouter {
     /// [`check`]. Whether it changed anything: tables already run with are
     /// neither applied nor checked again.
     pub async fn reload(&self, cfg: &GatewayConfig, db: &sqlx::SqlitePool) -> bool {
-        let Some(tables) = self.swap(effective(cfg)) else {
+        let Some(tables) = self.swap(of_config(cfg)) else {
             return false;
         };
+        self.applied(&tables, db).await;
+        true
+    }
+
+    /// Read the chat apps the gateway keeps from `db` again and run with
+    /// them ([`Self::swap_dashboard`]), then [`Self::close_ended`] and
+    /// [`check`], as [`Self::reload`] does for config.toml. Whether it
+    /// changed anything.
+    ///
+    /// # Errors
+    ///
+    /// The database could not be read; nothing changes.
+    pub async fn reload_dashboard(
+        &self,
+        db: &sqlx::SqlitePool,
+    ) -> Result<bool, lanting_db::DbError> {
+        let accounts = dashboard_accounts(db).await?;
+        let Some(tables) = self.swap_dashboard(accounts) else {
+            return Ok(false);
+        };
+        self.applied(&tables, db).await;
+        Ok(true)
+    }
+
+    async fn applied(&self, tables: &ChannelTables, db: &sqlx::SqlitePool) {
         let ended = self.close_ended().await;
         info!(
             bindings = tables.bindings.len(),
             closed = ?ended,
             "applied the channel accounts and bindings"
         );
-        check(&tables, db).await;
-        true
+        check(tables, db).await;
     }
 
     /// The tables `tx` is the session of `key`'s adapter by, let in by the
@@ -443,12 +548,9 @@ impl ChannelRouter {
     /// pull missed frames via [`Self::replay_since`].
     #[cfg(test)]
     pub async fn register(&self, key: AccountKey, tx: mpsc::Sender<ChannelFrame>) -> bool {
-        let token_ref = self
-            .tables()
-            .token_ref(&key)
-            .unwrap_or_default()
-            .to_string();
-        self.register_as(key, tx, &token_ref, false, false).await
+        let tables = self.tables();
+        let token = tables.token(&key).unwrap_or(AdapterToken::from(""));
+        self.register_as(key, tx, token, false, false).await
     }
 
     /// What is kept for `key`'s resume, whoever holds it.
@@ -468,32 +570,30 @@ impl ChannelRouter {
     /// ones it missed.
     #[cfg(test)]
     pub async fn register_resuming(&self, key: AccountKey, tx: mpsc::Sender<ChannelFrame>) {
-        let token_ref = self
-            .tables()
-            .token_ref(&key)
-            .unwrap_or_default()
-            .to_string();
-        self.register_as(key, tx, &token_ref, true, false).await;
+        let tables = self.tables();
+        let token = tables.token(&key).unwrap_or(AdapterToken::from(""));
+        self.register_as(key, tx, token, true, false).await;
     }
 
-    /// Register a connected adapter's outbound mpsc, let in by
-    /// `token_ref`, keeping the seq counter and replay buffer of a
-    /// reconnecting one. When `resuming`, new deliveries are only buffered
-    /// until its replay catches up; when `writing`, the adapter shows
-    /// replies as they are written (issue #325). Refused, and `false`, when
-    /// the account is not configured with `token_ref` now: a reload dropped
-    /// it, or gave it another, while the adapter was let in.
-    pub async fn register_as(
+    /// Register a connected adapter's outbound mpsc, let in by `token`,
+    /// keeping the seq counter and replay buffer of a reconnecting one.
+    /// When `resuming`, new deliveries are only buffered until its replay
+    /// catches up; when `writing`, the adapter shows replies as they are
+    /// written (issue #325). Refused, and `false`, when the account is not
+    /// configured with `token` now: a reload dropped it, or gave it
+    /// another, while the adapter was let in.
+    pub async fn register_as<'a>(
         &self,
         key: AccountKey,
         tx: mpsc::Sender<ChannelFrame>,
-        token_ref: &str,
+        token: impl Into<AdapterToken<'a>>,
         resuming: bool,
         writing: bool,
     ) -> bool {
+        let token = token.into();
         let mut map = self.inner.lock().await;
         let tables = self.tables.load();
-        if tables.token_ref(&key) != Some(token_ref) {
+        if tables.token(&key) != Some(token) {
             return false;
         }
         let Some(state) = state_for(&mut map, &tables, &key) else {
@@ -589,7 +689,7 @@ impl ChannelRouter {
         let (tx, frame, seq) = {
             let mut map = self.inner.lock().await;
             let now = self.tables.load();
-            if tables.token_ref(&key) != now.token_ref(&key) {
+            if tables.token(&key) != now.token(&key) {
                 return Err(DeliverError::NotConfigured(key));
             }
             // Kept before any adapter connected too: after a gateway
@@ -749,7 +849,7 @@ fn held(
     tx: &mpsc::Sender<ChannelFrame>,
 ) -> bool {
     state.tx.as_ref().is_some_and(|t| t.same_channel(tx))
-        && tables.token_ref(key) == Some(state.token_ref.as_str())
+        && tables.token(key) == Some(state.token())
 }
 
 fn frames_after(state: &mut AccountState, seq: u64) -> Vec<ChannelFrame> {
@@ -816,6 +916,10 @@ pub type Channels = std::collections::BTreeMap<String, ChannelEntry>;
 pub struct ChannelTables {
     pub channels: Channels,
     pub bindings: Vec<ChannelBindingConfig>,
+    /// The accounts among `channels` that are chat apps kept by the gateway
+    /// (issue #519), with the revision of their adapter token. Made by
+    /// [`join`]; empty in config.toml's own.
+    pub from_dashboard: HashMap<AccountKey, u64>,
 }
 
 impl ChannelTables {
@@ -828,11 +932,94 @@ impl ChannelTables {
     }
 
     /// The `adapter_token_ref` of `key`'s account, when it is configured.
+    #[cfg(test)]
     #[must_use]
     pub fn token_ref(&self, key: &AccountKey) -> Option<&str> {
-        self.account(&key.channel, &key.account_id)
-            .map(|a| a.adapter_token_ref.as_str())
+        self.token(key).map(|t| t.reference)
     }
+
+    /// What lets `key`'s adapter in, when the account is configured.
+    #[must_use]
+    pub fn token(&self, key: &AccountKey) -> Option<AdapterToken<'_>> {
+        let account = self.account(&key.channel, &key.account_id)?;
+        Some(AdapterToken {
+            reference: &account.adapter_token_ref,
+            revision: self.from_dashboard.get(key).copied().unwrap_or(0),
+        })
+    }
+}
+
+/// A chat app kept by the gateway (issue #519), as the tables take it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardAccount {
+    pub channel: String,
+    pub account: ChannelAccount,
+    /// The agent it is bound to.
+    pub agent_id: Option<String>,
+    pub token_revision: u64,
+    /// Not run while paused: its adapter is refused and its messages are
+    /// not routed.
+    pub paused: bool,
+}
+
+/// The `adapter_token_ref` of the chat app `account_id` of `channel`: the
+/// credential its adapter token is kept as, which the gateway makes.
+#[must_use]
+pub fn dashboard_token_ref(channel: &str, account_id: &str) -> String {
+    format!("secret:channel:{channel}:{account_id}")
+}
+
+/// The chat app of `row`, or `None` for one with a policy the gateway does
+/// not know, which a later gateway may have written.
+#[must_use]
+pub fn dashboard_account(
+    row: &lanting_db::repo::channel_accounts::ChannelAccount,
+) -> Option<DashboardAccount> {
+    fn policy<T: serde::de::DeserializeOwned>(value: &str) -> serde_json::Result<T> {
+        serde_json::from_value(serde_json::Value::String(value.into()))
+    }
+    let (Ok(dm_policy), Ok(group_policy)) = (
+        policy(&row.fields.dm_policy),
+        policy(&row.fields.group_policy),
+    ) else {
+        warn!(
+            channel = %row.channel,
+            account = %row.account_id,
+            "a chat app kept by the gateway has a policy this gateway does not know; it is not run"
+        );
+        return None;
+    };
+    Some(DashboardAccount {
+        channel: row.channel.clone(),
+        account: ChannelAccount {
+            id: row.account_id.clone(),
+            adapter_token_ref: dashboard_token_ref(&row.channel, &row.account_id),
+            dm_policy,
+            allow_from: row.fields.allow_from.clone(),
+            admins: row.fields.admins.clone(),
+            bot_username: row.fields.bot_username.clone(),
+            group_policy,
+            allow_groups: row.fields.allow_groups.clone(),
+        },
+        agent_id: row.fields.agent_id.map(|id| id.to_string()),
+        token_revision: u64::try_from(row.token_revision).unwrap_or(0),
+        paused: row.fields.paused,
+    })
+}
+
+/// The chat apps kept in `db`.
+///
+/// # Errors
+///
+/// The database could not be read.
+pub async fn dashboard_accounts(
+    db: &sqlx::SqlitePool,
+) -> Result<Vec<DashboardAccount>, lanting_db::DbError> {
+    Ok(lanting_db::repo::channel_accounts::list(db)
+        .await?
+        .iter()
+        .filter_map(dashboard_account)
+        .collect())
 }
 
 /// An `allowlist` account `id` let in by `token_ref`, no one listed.
@@ -850,14 +1037,53 @@ fn configured(id: &str, token_ref: &str) -> ChannelAccount {
     }
 }
 
-/// The accounts and bindings to run with, made in this one place: those of
-/// config.toml. Accounts kept elsewhere join them here.
+/// The accounts and bindings of config.toml.
 #[must_use]
-pub fn effective(cfg: &GatewayConfig) -> ChannelTables {
+pub fn of_config(cfg: &GatewayConfig) -> ChannelTables {
     ChannelTables {
         channels: cfg.channels.clone(),
         bindings: cfg.bindings.clone(),
+        from_dashboard: HashMap::new(),
     }
+}
+
+/// The accounts and bindings to run with, made in this one place: those of
+/// config.toml (`config`), and the chat apps the gateway keeps that are not
+/// paused. An account config.toml has is config.toml's, whatever the
+/// gateway keeps under its name; a chat app's agent is bound to it unless a
+/// `[[bindings]]` entry binds the account already.
+#[must_use]
+pub fn join(config: &ChannelTables, dashboard: &[DashboardAccount]) -> ChannelTables {
+    let mut tables = ChannelTables {
+        channels: config.channels.clone(),
+        bindings: config.bindings.clone(),
+        from_dashboard: HashMap::new(),
+    };
+    for app in dashboard {
+        if app.paused || config.account(&app.channel, &app.account.id).is_some() {
+            continue;
+        }
+        tables
+            .channels
+            .entry(app.channel.clone())
+            .or_default()
+            .accounts
+            .push(app.account.clone());
+        tables.from_dashboard.insert(
+            AccountKey::new(&app.channel, &app.account.id),
+            app.token_revision,
+        );
+        if let Some(agent_id) = &app.agent_id
+            && agent_for_account(&config.bindings, &app.channel, &app.account.id).is_none()
+        {
+            tables.bindings.push(ChannelBindingConfig {
+                agent_id: agent_id.clone(),
+                channel: app.channel.clone(),
+                account_id: app.account.id.clone(),
+            });
+        }
+    }
+    tables
 }
 
 /// Warn of what in `tables` the operator likely did not mean, at start-up
@@ -1802,7 +2028,7 @@ mod tests {
         );
         ChannelTables {
             channels,
-            bindings: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -2019,5 +2245,120 @@ mod tests {
         let next = tables_of(&[("alice", "secret:channel:telegram:alice")]);
         assert!(router.swap(next.clone()).is_some());
         assert!(router.swap(next).is_none());
+    }
+
+    /// A chat app kept by the gateway: telegram account `id`, its token at
+    /// `revision`.
+    fn app(id: &str, revision: u64, paused: bool) -> DashboardAccount {
+        DashboardAccount {
+            channel: "telegram".into(),
+            account: configured(id, &dashboard_token_ref("telegram", id)),
+            agent_id: Some(format!("agent-of-{id}")),
+            token_revision: revision,
+            paused,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_given_anew_under_the_same_name_ends_the_session() {
+        let router = ChannelRouter::new(ChannelTables::default());
+        let key = AccountKey::new("telegram", "app");
+        assert!(router.swap_dashboard(vec![app("app", 1, false)]).is_some());
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(router.register(key.clone(), tx.clone()).await);
+        text(&router, "app").await.expect("delivered");
+        let tables = router.tables();
+        assert_eq!(
+            tables.token(&key),
+            Some(AdapterToken {
+                reference: "secret:channel:telegram:app",
+                revision: 1,
+            })
+        );
+
+        assert!(router.swap_dashboard(vec![app("app", 2, false)]).is_some());
+        assert_eq!(router.close_ended().await, std::slice::from_ref(&key));
+        assert!(router.holds(&key, &tx).await.is_none());
+        assert!(
+            router.kept(&key).await.is_empty(),
+            "nothing kept for the old token"
+        );
+        // Let in by the old token before the change, it is refused.
+        let old = AdapterToken {
+            reference: "secret:channel:telegram:app",
+            revision: 1,
+        };
+        let (late, _late_rx) = mpsc::channel(4);
+        assert!(
+            !router
+                .register_as(key.clone(), late, old, false, false)
+                .await
+        );
+        // Paused, it is not run at all.
+        assert!(router.swap_dashboard(vec![app("app", 2, true)]).is_some());
+        assert!(router.tables().account("telegram", "app").is_none());
+        assert!(router.tables().bindings.is_empty());
+    }
+
+    #[test]
+    fn config_toml_s_account_wins_and_each_source_keeps_the_other() {
+        let router = ChannelRouter::new(tables_of(&[("bot", "secret:channel:telegram:mine")]));
+        assert!(
+            router
+                .swap_dashboard(vec![app("bot", 1, false), app("app", 1, false)])
+                .is_some()
+        );
+        let tables = router.tables();
+        let bot = AccountKey::new("telegram", "bot");
+        assert_eq!(
+            tables.token(&bot),
+            Some(AdapterToken::from("secret:channel:telegram:mine"))
+        );
+        assert!(!tables.from_dashboard.contains_key(&bot));
+        assert_eq!(
+            agent_for_account(&tables.bindings, "telegram", "bot"),
+            None,
+            "the chat app under config.toml's name binds nothing"
+        );
+        assert_eq!(
+            agent_for_account(&tables.bindings, "telegram", "app"),
+            Some("agent-of-app")
+        );
+        assert_eq!(tables.channels["telegram"].accounts.len(), 2);
+
+        // config.toml read again keeps the chat apps; they keep config.toml's.
+        assert!(router.swap(ChannelTables::default()).is_some());
+        let tables = router.tables();
+        assert_eq!(
+            tables.token_ref(&bot),
+            Some("secret:channel:telegram:bot"),
+            "without config.toml's, the chat app's runs"
+        );
+        assert!(tables.account("telegram", "app").is_some());
+        assert!(router.swap_dashboard(Vec::new()).is_some());
+        assert!(
+            router
+                .tables()
+                .channels
+                .values()
+                .all(|e| e.accounts.is_empty())
+        );
+        assert!(router.config().channels.is_empty());
+
+        // A `[[bindings]]` entry for a chat app's account wins over its agent.
+        let mut config = ChannelTables::default();
+        config.bindings.push(ChannelBindingConfig {
+            agent_id: "bound-in-config".into(),
+            channel: "telegram".into(),
+            account_id: "app".into(),
+        });
+        let _ = router.swap(config);
+        let _ = router.swap_dashboard(vec![app("app", 1, false)]);
+        let tables = router.tables();
+        assert_eq!(tables.bindings.len(), 1);
+        assert_eq!(
+            agent_for_account(&tables.bindings, "telegram", "app"),
+            Some("bound-in-config")
+        );
     }
 }

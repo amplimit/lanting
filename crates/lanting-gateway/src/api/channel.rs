@@ -310,14 +310,12 @@ pub async fn handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let token_ref = authenticate(&state, &state.channel_router.tables(), &q, &headers).await?;
+    let token = authenticate(&state, &state.channel_router.tables(), &q, &headers).await?;
     let account_id = q.account.clone();
     let channel_id = q.channel.clone();
     let (since, writing) = (q.since, q.writing);
     Ok(ws.on_upgrade(move |socket| {
-        handle_session(
-            socket, state, channel_id, account_id, token_ref, since, writing,
-        )
+        handle_session(socket, state, channel_id, account_id, token, since, writing)
     }))
 }
 
@@ -667,13 +665,14 @@ fn take_received(
 
 /// Check that the request carries the adapter token of the configured
 /// `(channel, account)` it names. The account's `adapter_token_ref` it was
-/// checked against.
+/// checked against, and the revision of the token
+/// ([`channel_router::AdapterToken`]).
 async fn authenticate(
     state: &AppState,
     tables: &ChannelTables,
     q: &ChannelQuery,
     headers: &HeaderMap,
-) -> Result<String, ApiError> {
+) -> Result<(String, u64), ApiError> {
     let presented = headers
         .get(ADAPTER_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -735,6 +734,16 @@ async fn authenticate(
         );
         return Err(ApiError::Unauthorized);
     };
+    // A chat app's platform secret (issue #519) is never an adapter token.
+    if crate::api::chat_apps::is_app_secret(&ref_provider) {
+        warn!(
+            channel = %q.channel,
+            account = %q.account,
+            "channel WS: adapter_token_ref names a chat app's platform secret, which never lets \
+             an adapter in"
+        );
+        return Err(ApiError::Unauthorized);
+    }
 
     // v0.2 single-user channel adapters live under the bootstrap
     // user's scope. Team-scope lookup is intentionally deferred to
@@ -793,7 +802,10 @@ async fn authenticate(
         account = %q.account,
         "channel adapter authenticated"
     );
-    Ok(account.adapter_token_ref.clone())
+    let revision = tables
+        .token(&AccountKey::new(&q.channel, &q.account))
+        .map_or(0, |t| t.revision);
+    Ok((account.adapter_token_ref.clone(), revision))
 }
 
 /// Best-effort constant-time byte comparison for adapter tokens.
@@ -888,7 +900,7 @@ async fn handle_session(
     state: AppState,
     channel_id: String,
     account_id: String,
-    token_ref: String,
+    (token_ref, token_revision): (String, u64),
     since: Option<u64>,
     writing: bool,
 ) {
@@ -911,17 +923,21 @@ async fn handle_session(
     }
     // Resuming from `since`: new replies only wait in the buffer until the
     // replay below has sent what came before them. Refused when a reload
-    // dropped the account, or gave it another adapter_token_ref, while this
+    // dropped the account, or gave it another adapter token, while this
     // adapter was let in (issue #519): nothing it sends is handled.
+    let token = channel_router::AdapterToken {
+        reference: &token_ref,
+        revision: token_revision,
+    };
     if !state
         .channel_router
-        .register_as(key.clone(), frame_tx, &token_ref, since.is_some(), writing)
+        .register_as(key.clone(), frame_tx, token, since.is_some(), writing)
         .await
     {
         warn!(
             channel = %channel_id,
             account = %account_id,
-            "closing channel WS: the account was dropped or given another adapter_token_ref as it connected"
+            "closing channel WS: the account was dropped or given another adapter token as it connected"
         );
         return;
     }
@@ -4190,35 +4206,57 @@ pub async fn channel_policy_set(
 }
 
 /// Write `change` to config.toml and apply what loads from it, without
-/// waiting for the file to be read again. The policies it had, or `None`
-/// when it changes nothing. A file that does not hold the account as a
+/// waiting for the file to be read again; for a chat app the gateway keeps
+/// (issue #519), to the database. The policies it had, or `None` when it
+/// changes nothing. A file that does not hold the account as a
 /// `[[channels.<channel>.accounts]]` table, or that the gateway could not
 /// load, is a conflict, and nothing changes.
-async fn set_policy(
+pub(crate) async fn set_policy(
     state: &AppState,
     change: &PolicyChange,
 ) -> Result<Option<(crate::config::DmPolicy, crate::config::GroupPolicy)>, crate::api::ApiError> {
-    let _writing = state.models_write.lock().await;
-    let was = state
+    let key = AccountKey::new(&change.channel, &change.account_id);
+    let (dm_policy, group_policy) = (change.dm_policy, change.group_policy);
+    let was = if state
         .channel_router
         .tables()
-        .account(&change.channel, &change.account_id)
-        .map(|a| (a.dm_policy, a.group_policy))
-        .ok_or(crate::api::ApiError::NotFound)?;
-    if change.dm_policy.is_none_or(|p| p == was.0) && change.group_policy.is_none_or(|p| p == was.1)
+        .from_dashboard
+        .contains_key(&key)
     {
-        return Ok(None);
-    }
-    let path = state.config_path.clone();
-    let (channel, account_id) = (change.channel.clone(), change.account_id.clone());
-    let (dm_policy, group_policy) = (change.dm_policy, change.group_policy);
-    let loaded = tokio::task::spawn_blocking(move || {
-        crate::config::write_account_policy(&path, &channel, &account_id, dm_policy, group_policy)
-    })
-    .await
-    .map_err(|e| crate::api::ApiError::Internal(e.to_string()))?
-    .map_err(|e| crate::api::ApiError::Conflict(format!("{e:#}")))?;
-    state.channel_router.reload(&loaded, &state.db).await;
+        let Some(was) =
+            crate::api::chat_apps::set_policy(state, &key, dm_policy, group_policy).await?
+        else {
+            return Ok(None);
+        };
+        was
+    } else {
+        let _writing = state.models_write.lock().await;
+        let was = state
+            .channel_router
+            .tables()
+            .account(&change.channel, &change.account_id)
+            .map(|a| (a.dm_policy, a.group_policy))
+            .ok_or(crate::api::ApiError::NotFound)?;
+        if dm_policy.is_none_or(|p| p == was.0) && group_policy.is_none_or(|p| p == was.1) {
+            return Ok(None);
+        }
+        let path = state.config_path.clone();
+        let (channel, account_id) = (change.channel.clone(), change.account_id.clone());
+        let loaded = tokio::task::spawn_blocking(move || {
+            crate::config::write_account_policy(
+                &path,
+                &channel,
+                &account_id,
+                dm_policy,
+                group_policy,
+            )
+        })
+        .await
+        .map_err(|e| crate::api::ApiError::Internal(e.to_string()))?
+        .map_err(|e| crate::api::ApiError::Conflict(format!("{e:#}")))?;
+        state.channel_router.reload(&loaded, &state.db).await;
+        was
+    };
     // Groups turned away while groups were off may be told of again.
     if was.1 == crate::config::GroupPolicy::Off
         && group_policy.is_some_and(|p| p != crate::config::GroupPolicy::Off)
@@ -4578,9 +4616,11 @@ mod tests {
                         .collect(),
                 },
             );
-            let _ = state
-                .channel_router
-                .swap(ChannelTables { channels, bindings });
+            let _ = state.channel_router.swap(ChannelTables {
+                channels,
+                bindings,
+                ..Default::default()
+            });
             state
                 .registry
                 .register(lanting_spawner::AgentHandle::new(agent_id, 1))

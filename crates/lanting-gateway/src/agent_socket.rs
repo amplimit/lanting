@@ -5507,7 +5507,11 @@ mod tests {
         );
         let _ = ctx
             .channel_router
-            .swap(crate::channel_router::ChannelTables { channels, bindings });
+            .swap(crate::channel_router::ChannelTables {
+                channels,
+                bindings,
+                ..Default::default()
+            });
         let (adapter_tx, mut adapter) = mpsc::channel(8);
         ctx.channel_router
             .register(
@@ -6010,7 +6014,11 @@ mod tests {
         );
         let _ = ctx
             .channel_router
-            .swap(crate::channel_router::ChannelTables { channels, bindings });
+            .swap(crate::channel_router::ChannelTables {
+                channels,
+                bindings,
+                ..Default::default()
+            });
         let code = channel_access::create_link_code(&ctx.db, "telegram", "bot", bob)
             .await
             .expect("code");
@@ -7437,7 +7445,11 @@ mod tests {
         );
         let _ = ctx
             .channel_router
-            .swap(crate::channel_router::ChannelTables { channels, bindings });
+            .swap(crate::channel_router::ChannelTables {
+                channels,
+                bindings,
+                ..Default::default()
+            });
         let (adapter_tx, adapter) = mpsc::channel(64);
         ctx.channel_router
             .register_as(
@@ -8702,7 +8714,11 @@ mod tests {
         );
         let _ = ctx
             .channel_router
-            .swap(crate::channel_router::ChannelTables { channels, bindings });
+            .swap(crate::channel_router::ChannelTables {
+                channels,
+                bindings,
+                ..Default::default()
+            });
         let (adapter_tx, mut adapter) = mpsc::channel(8);
         ctx.channel_router
             .register(
@@ -8854,7 +8870,11 @@ mod tests {
         );
         let _ = ctx
             .channel_router
-            .swap(crate::channel_router::ChannelTables { channels, bindings });
+            .swap(crate::channel_router::ChannelTables {
+                channels,
+                bindings,
+                ..Default::default()
+            });
         sqlx::query("INSERT INTO channel_links (channel, sender_id, user_id) VALUES ('telegram', 'tg:owner', ?1)")
             .bind(owner.to_string())
             .execute(&ctx.db)

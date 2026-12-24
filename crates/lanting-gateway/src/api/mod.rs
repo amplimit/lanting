@@ -20,6 +20,7 @@ pub mod approvals;
 pub mod audit;
 pub mod bootstrap;
 pub mod channel;
+pub mod chat_apps;
 pub mod conversation;
 pub mod credentials;
 pub mod cron;

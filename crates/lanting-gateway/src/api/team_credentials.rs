@@ -76,6 +76,11 @@ pub async fn create(
     if req.provider.is_empty() {
         return Err(ApiError::BadRequest("provider must be non-empty".into()));
     }
+    if crate::api::chat_apps::is_app_secret(&req.provider) {
+        return Err(ApiError::BadRequest(
+            "a chat app's platform secrets are the gateway's, not a team's".into(),
+        ));
+    }
 
     // Encrypt before crossing the DB boundary — same boot guard as
     // user-scoped /credentials. See `api::credentials::create`.

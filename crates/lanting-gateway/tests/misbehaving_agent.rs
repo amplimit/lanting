@@ -237,7 +237,7 @@ impl Gateway {
     }
 
     /// Connect as the adapter of the telegram account `bot`, with `token`.
-    async fn adapter(&self, token: &'static str) -> Result<Adapter, tungstenite::Error> {
+    async fn adapter(&self, token: &str) -> Result<Adapter, tungstenite::Error> {
         let mut request = format!(
             "{}/api/v1/channel?channel=telegram&account=bot",
             self.url.replacen("http", "ws", 1)
@@ -246,7 +246,7 @@ impl Gateway {
         .expect("ws request");
         request.headers_mut().insert(
             "x-adapter-token",
-            tungstenite::http::HeaderValue::from_static(token),
+            tungstenite::http::HeaderValue::from_str(token).expect("token header"),
         );
         tokio_tungstenite::connect_async(request)
             .await
@@ -937,6 +937,103 @@ async fn channel_accounts_and_bindings_change_without_a_restart() {
             other.map(|_| ())
         ),
     }
+}
+
+/// That the adapter of the telegram account `bot` is refused (401) with
+/// `token`.
+async fn refused_with(gw: &Gateway, token: &str) {
+    match gw.adapter(token).await {
+        Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), 401),
+        other => panic!("the adapter is refused, got {:?}", other.map(|_| ())),
+    }
+}
+
+// Issue #519: a chat app connected from the dashboard runs at once: its
+// adapter connects with the token the gateway made, a token given anew ends
+// that session, and the chat app removed closes the next one; no secret is
+// given back.
+#[tokio::test]
+async fn chat_apps_from_the_dashboard_apply_without_a_restart() {
+    const PLATFORM_SECRET: &str = "123456:platform-bot-token-of-the-test";
+    let gw = Gateway::start("").await;
+    let agent_id = gw.create_agent("first", json!({})).await;
+    refused_with(&gw, "anything").await;
+    let made = gw
+        .request(
+            reqwest::Method::POST,
+            "/settings/chat-apps",
+            Some(json!({
+                "channel": "telegram",
+                "account_id": "bot",
+                "agent_id": agent_id.to_string(),
+                "dm_policy": "open",
+            })),
+        )
+        .await;
+    let token = made["adapter_token"].as_str().expect("token").to_string();
+    let mut adapter = gw
+        .adapter(&token)
+        .await
+        .expect("the chat app's adapter connects without a restart");
+    let mut first = gw.connect(agent_id).await;
+    adapter.send(from_sender(1, "hello")).await.expect("send");
+    assert_eq!(first.inbound().await, "hello");
+
+    let set = gw
+        .request(
+            reqwest::Method::PUT,
+            "/settings/chat-apps/telegram/bot/secrets/bot_token",
+            Some(json!({ "value": PLATFORM_SECRET })),
+        )
+        .await;
+    assert_eq!(set["state"], "set");
+    refused_with(&gw, PLATFORM_SECRET).await;
+    let listed = gw
+        .request(reqwest::Method::GET, "/settings/chat-apps", None)
+        .await;
+    let audited = gw
+        .request(reqwest::Method::GET, "/settings/audit-log", None)
+        .await;
+    let credentials = gw.request(reqwest::Method::GET, "/credentials", None).await;
+    for shown in [&made["chat_app"], &set, &listed, &audited, &credentials] {
+        let text = shown.to_string();
+        assert!(
+            !text.contains(PLATFORM_SECRET) && !text.contains(&token),
+            "a secret came back: {text}"
+        );
+    }
+    assert_eq!(listed["accounts"][0]["secrets"]["bot_token"], "set");
+
+    let again = gw
+        .request(
+            reqwest::Method::POST,
+            "/settings/chat-apps/telegram/bot/token",
+            None,
+        )
+        .await;
+    assert!(
+        closed_by_the_gateway(&mut adapter).await,
+        "the old token's session is closed:\n{}",
+        gw.log()
+    );
+    refused_with(&gw, &token).await;
+    let token = again["adapter_token"].as_str().expect("token").to_string();
+    let mut adapter = gw.adapter(&token).await.expect("the new token connects");
+    adapter.send(from_sender(2, "again")).await.expect("send");
+    assert_eq!(first.inbound().await, "again");
+
+    gw.request(
+        reqwest::Method::DELETE,
+        "/settings/chat-apps/telegram/bot",
+        None,
+    )
+    .await;
+    assert!(
+        closed_by_the_gateway(&mut adapter).await,
+        "the removed chat app's session is closed:\n{}",
+        gw.log()
+    );
+    refused_with(&gw, &token).await;
 }
 
 #[tokio::test]

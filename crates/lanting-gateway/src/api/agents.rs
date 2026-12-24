@@ -904,6 +904,14 @@ pub async fn delete(
     repo::delete(&state.db, id).await?;
     // Its secrets went with the row.
     state.secrets.forget(id).await;
+    // The chat apps bound to it are unbound in the database: run with that,
+    // so none routes to it any more.
+    {
+        let _changing = state.channel_router.changing().await;
+        if let Err(e) = state.channel_router.reload_dashboard(&state.db).await {
+            warn!(agent_id = %id, error = %e, "chat apps not applied after the agent's delete");
+        }
+    }
 
     let workspace = workspace_for(&state, id);
     if let Err(e) = tokio::fs::remove_dir_all(&workspace).await
@@ -1458,6 +1466,97 @@ mod tests {
         assert!(!super::workspace_for(&state, agent.id).exists());
         assert!(!crate::outbox::dir(root.path(), agent.id).exists());
         assert!(!kept.dir.exists());
+    }
+
+    #[tokio::test]
+    async fn a_deleted_agent_s_chat_apps_route_to_it_no_more() {
+        use lanting_db::repo::channel_accounts::{self as chat_apps, AccountFields, Leftovers};
+        use lanting_db::repo::credentials::{CredentialScope, NewCredential};
+
+        let (mut state, owner) = crate::auth::tests::state_with(false).await;
+        let root = tempfile::tempdir().unwrap();
+        state.workspace_root = root.path().to_path_buf();
+        let agent = lanting_db::repo::agents::create(
+            &state.db,
+            lanting_db::repo::agents::NewAgent {
+                owner_id: owner,
+                team_id: None,
+                name: "bound",
+                config: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let gateway_s = state.bootstrap_user_id.to_string();
+        chat_apps::create(
+            &state.db,
+            "telegram",
+            "bot",
+            &AccountFields {
+                agent_id: Some(agent.id),
+                dm_policy: "allowlist".into(),
+                allow_from: Vec::new(),
+                group_policy: "off".into(),
+                allow_groups: Vec::new(),
+                admins: Vec::new(),
+                bot_username: None,
+                settings: json!({}),
+                paused: false,
+            },
+            Leftovers {
+                owner: &gateway_s,
+                credentials: &[],
+                secrets: None,
+                access: false,
+            },
+            &NewCredential {
+                scope: CredentialScope::User,
+                scope_id: &gateway_s,
+                provider: "channel:telegram",
+                name: Some("bot"),
+                api_key_ciphertext: b"sealed",
+                priority: 0,
+                limits: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        state
+            .channel_router
+            .reload_dashboard(&state.db)
+            .await
+            .unwrap();
+        let bound = |state: &crate::AppState| {
+            crate::channel_router::agent_for_account(
+                &state.channel_router.tables().bindings,
+                "telegram",
+                "bot",
+            )
+            .map(str::to_string)
+        };
+        assert_eq!(bound(&state), Some(agent.id.to_string()));
+
+        let user = crate::auth::AuthedUser {
+            id: owner,
+            display_name: "owner".into(),
+            operator: true,
+        };
+        super::delete(
+            axum::extract::State(state.clone()),
+            user,
+            axum::extract::Path(agent.id.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bound(&state), None, "the running tables unbind it at once");
+        assert!(
+            state
+                .channel_router
+                .tables()
+                .account("telegram", "bot")
+                .is_some(),
+            "the chat app stays, bound to no agent"
+        );
     }
 
     #[test]
