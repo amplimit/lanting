@@ -5,6 +5,13 @@ const settings = {
   /** Between two sentences of one paragraph. */
   sentenceGap: " ",
   setInConfig: "Only the gateway's operator changes this; with trust_header on, in config.toml.",
+  audit: {
+    title: "audit log",
+    body: "What was done to the whole gateway, by anyone: updates and backups, sign-ins and accounts, teams made and deleted, and the settings of this page and of models and media. What a team does is on the team's own audit log.",
+    open: "open the gateway's audit log",
+    back: "← back to settings",
+    notOperator: "Only the gateway's operator reads its audit log.",
+  },
   tasks: {
     title: "tasks",
     body: "People hand work to people of their teams on the tasks page, and are reminded in their chat apps until they answer. Off, the page is gone, nobody is reminded, and what there is stays. Written to <code>[tasks] enabled</code>.",

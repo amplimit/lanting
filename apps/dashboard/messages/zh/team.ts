@@ -54,14 +54,6 @@ const team = {
   },
   audit: {
     notAdmin: "你在这个团队没有管理员权限——审计日志仅限管理员查看。",
-    filter: "筛选：",
-    all: "（全部）",
-    noEntries: "没有记录。",
-    by: "操作者 {user}…",
-    byAgent: "操作者 {user}… · Agent {agent}…",
-    details: "详情",
-    loading: "加载中…",
-    loadOlder: "加载更早的记录",
   },
   credentials: {
     notMember: "仅限成员——你不在这个团队中。",

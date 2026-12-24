@@ -1031,6 +1031,9 @@ export type AuditListResponse = {
   next_before: string | null;
 };
 
+/** What of an audit log to list; `before` is the page's anchor. */
+export type AuditFilter = { actionPrefix?: string; before?: string };
+
 // The gateway answers errors with `{"error": "<kind>: <message>"}`; the
 // kind repeats the status, so only the message is shown.
 const ERROR_KINDS = /^(bad request|forbidden|conflict|too many requests|unavailable): /i;
@@ -1866,6 +1869,15 @@ export const api = {
   },
   myAuditLog: (before?: string, limit = 100) =>
     request<AuditListResponse>(`/me/audit-log${qs({ before, limit })}`),
+  /** A team's audit log, or with `team` null the gateway's own (its operators'). */
+  auditLog: (team: string | null, filter: AuditFilter, limit = 100) =>
+    request<AuditListResponse>(
+      `${team === null ? "/settings/audit-log" : `/teams/${team}/audit-log`}${qs({
+        action_prefix: filter.actionPrefix,
+        before: filter.before,
+        limit,
+      })}`,
+    ),
 
   agents: {
     list: () => request<AgentView[]>("/agents"),

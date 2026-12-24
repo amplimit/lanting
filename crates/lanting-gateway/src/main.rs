@@ -1084,6 +1084,7 @@ fn management() -> Router<AppState> {
             post(api::update::start).layer(few_bytes()),
         )
         .route("/settings/update/run", get(api::update::run))
+        .route("/settings/audit-log", get(api::audit::list_for_gateway))
         .route(
             "/settings/backups",
             get(api::update::backups).merge(post(api::update::back_up).layer(few_bytes())),

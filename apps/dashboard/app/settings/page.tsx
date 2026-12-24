@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useTranslations } from "use-intl";
 import { LoginSetting } from "@/components/LoginSetting";
@@ -77,7 +78,34 @@ export default function SettingsPage() {
       <ProtectAll />
       <DreamingDefaults />
       <UpdateSetting />
+      <AuditLink />
     </div>
+  );
+}
+
+/** Where the gateway's own audit log is, for its operators (issue #512). */
+function AuditLink() {
+  const t = useTranslations("settings.audit");
+  const [operator, setOperator] = useState(false);
+  useEffect(() => {
+    api.me().then(
+      (me) => setOperator(me.operator === true),
+      () => {},
+    );
+  }, []);
+  if (!operator) return null;
+  return (
+    <section id="audit" className="mt-6 card px-4 py-4" aria-labelledby="audit-title">
+      <h2 id="audit-title" className="display-h3 mb-2">
+        {t("title")}
+      </h2>
+      <p className="mb-3 text-sm" style={{ color: "var(--color-body)" }}>
+        {t("body")}
+      </p>
+      <Link href="/settings/audit" className="btn-ghost inline-block">
+        {t("open")}
+      </Link>
+    </section>
   );
 }
 

@@ -75,6 +75,9 @@ pub struct ListFilter {
     pub user_id: Option<UserId>,
     pub agent_id: Option<AgentId>,
     pub action_prefix: Option<String>,
+    /// When not empty, only these actions: a name that ends with `.` stands
+    /// for every action it begins.
+    pub actions: &'static [&'static str],
     /// "Older than" anchor for pagination — pass the oldest `created_at`
     /// seen so far, get the next page back.
     pub before: Option<DateTime<Utc>>,
@@ -112,6 +115,23 @@ pub async fn list(pool: &SqlitePool, filter: ListFilter) -> Result<Vec<AuditEntr
     if let Some(prefix) = &filter.action_prefix {
         sql.push_str(" AND action LIKE ?");
         binds.push(format!("{prefix}%"));
+    }
+    if !filter.actions.is_empty() {
+        // `substr` rather than `LIKE`, where the `_` of `shared_skill.`
+        // would stand for any character.
+        let mut any = Vec::with_capacity(filter.actions.len());
+        for action in filter.actions {
+            if action.ends_with('.') {
+                any.push("substr(action, 1, length(?)) = ?");
+                binds.push((*action).to_string());
+            } else {
+                any.push("action = ?");
+            }
+            binds.push((*action).to_string());
+        }
+        sql.push_str(" AND (");
+        sql.push_str(&any.join(" OR "));
+        sql.push(')');
     }
     if let Some(before) = filter.before {
         // SQLite's `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')` produces
@@ -288,6 +308,56 @@ mod tests {
         .await
         .expect("list");
         assert_eq!(creates.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_the_actions_named_or_begun() {
+        let pool = connect_in_memory().await.expect("db");
+        let u = user_id(&pool).await;
+        for action in [
+            "update.started",
+            "updates.x",
+            "login.signed_in",
+            "login.signed_in_twice",
+            "sharedXskill.installed",
+            "shared_skill.installed",
+            "agent.created",
+        ] {
+            record(
+                &pool,
+                NewAuditEntry {
+                    team_id: None,
+                    user_id: u,
+                    agent_id: None,
+                    action,
+                    details: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("record");
+        }
+        let mut shown: Vec<String> = list(
+            &pool,
+            ListFilter {
+                actions: &["update.", "login.signed_in", "shared_skill."],
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|e| e.action)
+        .collect();
+        shown.sort();
+        assert_eq!(
+            shown,
+            [
+                "login.signed_in",
+                "shared_skill.installed",
+                "update.started"
+            ]
+        );
     }
 
     #[tokio::test]

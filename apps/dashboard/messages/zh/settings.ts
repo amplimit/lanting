@@ -5,6 +5,13 @@ const settings = {
   intro: "整个网关的设置。除登录外，都保存在它的 config.toml 中。",
   sentenceGap: "",
   setInConfig: "只有网关的运维者可以更改此项；启用 trust_header 时，在 config.toml 中设置。",
+  audit: {
+    title: "审计日志",
+    body: "对整个网关做过的操作，不论是谁做的：升级与备份、登录与账号、团队的创建与删除，以及本页和模型、媒体的设置。团队里的操作在该团队自己的审计日志中。",
+    open: "打开网关的审计日志",
+    back: "← 返回设置",
+    notOperator: "只有网关的运维者可以查看它的审计日志。",
+  },
   tasks: {
     title: "任务",
     body: "大家可以在「任务」页面把事情交给同一团队的人，对方回复之前会在聊天软件里一直被提醒。关闭后页面隐藏、不再提醒，已有的内容保留。写入 <code>[tasks] enabled</code>。",

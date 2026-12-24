@@ -1,4 +1,5 @@
-//! `/teams/{id}/audit-log` and `/me/audit-log` — audit log read API.
+//! `/teams/{id}/audit-log`, `/settings/audit-log` and `/me/audit-log` —
+//! audit log read API.
 //!
 //! Read-only. Pagination is `before=<rfc3339>&limit=100`-style: pass
 //! the oldest `created_at` you've seen as `before`, get the next page.
@@ -8,6 +9,9 @@
 //! - Team scope: caller must be a team admin AND the team's `policy.
 //!   admin_visibility.can_view_audit_log` must be true
 //!   (default `true` for admins). Members without admin role get 403.
+//! - Gateway scope (`/settings/audit-log`): the gateway's own events,
+//!   updates, backups, sign-ins, accounts and its settings, by anyone. Its
+//!   operators only (issue #512).
 //! - User scope (`/me/audit-log`): the calling user can see actions
 //!   they themselves performed. Always allowed.
 //!
@@ -130,6 +134,26 @@ pub async fn list_for_team(
     Ok(Json(into_response(entries)))
 }
 
+/// `GET /settings/audit-log` — the gateway's own events, whoever did them
+/// ([`crate::audit::GATEWAY_ACTIONS`]): its operators' only.
+pub async fn list_for_gateway(
+    State(state): State<AppState>,
+    user: AuthedUser,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<AuditListResponse>, ApiError> {
+    if !user.operator {
+        return Err(ApiError::Forbidden(
+            "the gateway's audit log: only its operator reads it".into(),
+        ));
+    }
+    let filter = ListFilter {
+        actions: crate::audit::GATEWAY_ACTIONS,
+        ..build_filter(None, &q)?
+    };
+    let entries = repo::list(&state.db, filter).await?;
+    Ok(Json(into_response(entries)))
+}
+
 /// `GET /me/audit-log` — caller's own actions only.
 pub async fn list_for_self(
     State(state): State<AppState>,
@@ -163,6 +187,7 @@ fn build_filter(team_id: Option<TeamId>, q: &AuditQuery) -> Result<ListFilter, A
         user_id,
         agent_id,
         action_prefix: q.action_prefix.clone(),
+        actions: &[],
         before: q.before,
         limit: q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT),
     })
@@ -178,4 +203,105 @@ fn into_response(entries: Vec<AuditEntry>) -> AuditListResponse {
 
 fn parse_team(s: &str) -> Result<TeamId, ApiError> {
     TeamId::from_str(s).map_err(|_| ApiError::BadRequest("invalid team id".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use lanting_db::repo::teams::{NewTeam, create as create_team};
+    use lanting_db::repo::users::{NewUser, create as create_user};
+    use serde_json::json;
+
+    fn reader(state: &AppState, operator: bool) -> AuthedUser {
+        AuthedUser {
+            id: state.bootstrap_user_id,
+            display_name: "ada".into(),
+            operator,
+        }
+    }
+
+    fn asking(action_prefix: Option<&str>, user_id: Option<UserId>) -> AuditQuery {
+        AuditQuery {
+            user_id: user_id.map(|u| u.to_string()),
+            agent_id: None,
+            action_prefix: action_prefix.map(str::to_string),
+            before: None,
+            limit: None,
+        }
+    }
+
+    async fn shown(state: &AppState, q: AuditQuery) -> Vec<String> {
+        let Json(page) = list_for_gateway(State(state.clone()), reader(state, true), Query(q))
+            .await
+            .expect("list");
+        let mut actions: Vec<String> = page.entries.into_iter().map(|e| e.action).collect();
+        actions.sort();
+        actions
+    }
+
+    #[tokio::test]
+    async fn the_operator_reads_the_gateways_own_events_by_anyone() {
+        let (state, _) = crate::auth::tests::state_with(false).await;
+        let bob = create_user(
+            &state.db,
+            NewUser {
+                display_name: "bob",
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+        let team = create_team(&state.db, NewTeam { name: "ops" })
+            .await
+            .unwrap()
+            .id;
+        let db = &state.db;
+        crate::audit::record_user_action(db, bob, "update.started", json!({"to": "v1.0.0"})).await;
+        crate::audit::record_user_action(db, bob, "backup.made", json!({})).await;
+        crate::audit::record_user_action(db, bob, "login.signed_in", json!({})).await;
+        crate::audit::record_user_action(
+            db,
+            state.bootstrap_user_id,
+            "llm.models.updated",
+            json!({}),
+        )
+        .await;
+        // A team's, someone's own, and an agent's of which the agent is gone.
+        crate::audit::record(db, bob, Some(team), None, "member.added", json!({})).await;
+        crate::audit::record_user_action(db, bob, "user.timezone.updated", json!({})).await;
+        crate::audit::record_user_action(db, bob, "web.fetch", json!({"url": "https://a.example"}))
+            .await;
+
+        assert_eq!(
+            shown(&state, asking(None, None)).await,
+            [
+                "backup.made",
+                "llm.models.updated",
+                "login.signed_in",
+                "update.started"
+            ]
+        );
+        assert_eq!(
+            shown(&state, asking(Some("update."), Some(bob))).await,
+            ["update.started"]
+        );
+        assert!(
+            shown(&state, asking(Some("web."), None)).await.is_empty(),
+            "a prefix does not widen what is shown"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_an_operator_reads_the_gateways_events() {
+        let (state, _) = crate::auth::tests::state_with(false).await;
+        let refused = list_for_gateway(
+            State(state.clone()),
+            reader(&state, false),
+            Query(asking(None, None)),
+        )
+        .await;
+        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+    }
 }
