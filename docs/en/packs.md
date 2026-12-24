@@ -67,3 +67,13 @@ description = { en = "Browsers one agent may run at once; 0: no limit." }
 ```
 
 `lanting pack install` keeps each pack it installs, unpacked, in `/var/lib/lanting/packs/<name>/` (skills are copied from there, and `lanting pack remove` runs the uninstaller from there), and a record of it in `/etc/lanting/packs/<name>.toml`: the manifest, where the pack came from, its SHA-256, whether its signature was verified, when and by whom it was installed, and which of its mounts it created, the only ones removing it may delete, and then only if no other installed pack has them too.
+
+## Installed packs
+
+The gateway reads the records in `/etc/lanting/packs` when it starts and again whenever one is added, changed or removed: an installed pack applies to agents started after it was installed, with no gateway restart. An agent that is running keeps the mounts it started with until it is restarted. The gateway logs each pack it finds installed, updated or removed.
+
+- A record is read only if it is a regular file owned by root that no one else may write, in a directory owned by root that no one else may write in, named for the pack it records (`browser.toml` for `browser`), and checks; any other is ignored, with a warning in the gateway's log.
+- Every installed pack's `[[mounts]]` are in every agent's sandbox, beside `[[extra_mounts]]`, read-only, at the path the manifest gives. When an agent starts, each is resolved through any symbolic link on the way (the video pack's `/opt/lanting/ffmpeg` is one) and must still be a directory below `/opt/lanting` or `/usr/share/lanting`; one that resolves anywhere else is refused and one that does not exist is left out, and the agent starts without it. Where `[[extra_mounts]]` names the same path, config.toml's entry is the one used.
+- `[[tmpfs]]` mounts of all installed packs and `[[tmpfs_mounts]]` of config.toml are merged by path: one mount for each path, of the largest size asked for (`size_mb = 0` in config.toml, the kernel's default, counts as the largest).
+
+`lanting doctor` lists the installed packs, with whether each was signed, and flags a record the gateway ignores and a mount that does not exist.

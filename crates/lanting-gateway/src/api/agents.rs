@@ -645,6 +645,9 @@ pub(crate) async fn start_agent(
         .await
         .map_err(|e| not_spawned(e.into()))?;
 
+        // Once, for both the spawner and the Welcome: packs installed or
+        // removed meanwhile apply to this agent's next start.
+        let mounts = state.mounts.for_agent();
         let cfg = AgentSpawnConfig {
             agent_id: id,
             workspace_dir: workspace,
@@ -653,8 +656,8 @@ pub(crate) async fn start_agent(
             init_binary: state.init_binary.clone(),
             gateway_socket: state.agent_socket_path.clone(),
             is_subagent: false,
-            extra_mounts: state.extra_mounts.clone(),
-            tmpfs_mounts: state.tmpfs_mounts.clone(),
+            extra_mounts: mounts.extra_mounts.clone(),
+            tmpfs_mounts: mounts.tmpfs_mounts.clone(),
             seccomp_allow_extra: state.seccomp_allow_extra.clone(),
             agent_dns: state.agent_dns.clone(),
             host_id_slot: Some(host_id_slot),
@@ -679,7 +682,10 @@ pub(crate) async fn start_agent(
             return Err(not_spawned(e.into()));
         }
         spawned = true;
-        let generation = state.registry.register(handle.clone()).await;
+        let generation = state
+            .registry
+            .register_with_mounts(handle.clone(), mounts)
+            .await;
         // A shutdown that began while we spawned has already drained the
         // registry; this instance is ours to stop.
         if state.supervisor.shutting_down() {

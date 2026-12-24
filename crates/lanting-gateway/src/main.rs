@@ -31,6 +31,7 @@ mod metrics;
 mod model_catalog;
 mod office;
 mod outbox;
+mod packs;
 mod people;
 mod perm;
 mod policy_resolver;
@@ -112,19 +113,16 @@ struct AppState {
     /// the file is missing; the spawner errors clearly in that case.
     pub init_binary: Option<PathBuf>,
     pub agent_socket_path: PathBuf,
-    /// Operator-declared extra bind-mounts. Cloned
-    /// from `GatewayConfig::extra_mounts` at startup and threaded into
-    /// every `AgentSpawnConfig` plus every Welcome frame. Held by value
-    /// (not ArcSwap) — adding/removing mounts requires a gateway
-    /// restart anyway because already-running agents wouldn't pick up
-    /// new mounts mid-namespace.
-    pub extra_mounts: Vec<lanting_spawner::ExtraMount>,
+    /// The mounts of agents: `GatewayConfig::extra_mounts` and
+    /// `tmpfs_mounts` as at startup (changing them takes a gateway
+    /// restart), the skills for every agent, and the installed packs',
+    /// whose records are watched. Worked out once for each start of an
+    /// agent, for both its `AgentSpawnConfig` and its Welcome frame; a
+    /// running agent keeps what it started with.
+    pub mounts: packs::Mounts,
     /// The directory of the skills for every agent, and the rules on skills
-    /// (issue #447); one of `extra_mounts`.
+    /// (issue #447); one of every agent's mounts.
     pub shared_skills: Arc<PathBuf>,
-    /// Operator-declared in-namespace tmpfs mounts. Same
-    /// lifetime / restart-required semantics as `extra_mounts`.
-    pub tmpfs_mounts: Vec<lanting_spawner::TmpfsMount>,
     /// Operator-declared seccomp syscall allowances. Same
     /// lifetime / restart-required semantics as `extra_mounts`. The
     /// runtime validates names against `libc::SYS_*` at startup and
@@ -361,6 +359,16 @@ async fn serve() -> anyhow::Result<()> {
         path: shared_skills.as_ref().clone(),
         mode: lanting_spawner::MountMode::Ro,
     });
+    // Installed packs (issue #520), read again whenever their records
+    // change: agents started after an install get its mounts.
+    let packs = packs::Packs::system();
+    let installed: Vec<String> = packs
+        .installed()
+        .into_iter()
+        .map(|p| format!("{} {}", p.name, p.version))
+        .collect();
+    info!(packs = ?installed, "installed packs");
+    let mounts = packs::Mounts::new(extra_mounts, cfg.tmpfs_mounts.clone(), packs);
 
     // Taken before anything touches the database, the agent socket, agent
     // cgroups or the egress chain: a second gateway stops here instead of
@@ -670,9 +678,8 @@ async fn serve() -> anyhow::Result<()> {
         runtime_binary,
         init_binary,
         agent_socket_path: cfg.agent_socket_path.clone(),
-        extra_mounts: extra_mounts.clone(),
+        mounts: mounts.clone(),
         shared_skills: Arc::clone(&shared_skills),
-        tmpfs_mounts: cfg.tmpfs_mounts.clone(),
         seccomp_allow_extra: cfg.seccomp.allow_extra.clone(),
         agent_dns: cfg.network.agent_dns.clone(),
         channels: reload_handles.channels.clone(),
@@ -790,9 +797,7 @@ async fn serve() -> anyhow::Result<()> {
         llm,
         models,
         verify_peer_cgroup: isolated_agent_pool.is_some(),
-        extra_mounts: extra_mounts.clone(),
         shared_skills: Arc::clone(&shared_skills),
-        tmpfs_mounts: cfg.tmpfs_mounts.clone(),
         seccomp_allow_extra: cfg.seccomp.allow_extra.clone(),
         keyring: keyring.clone(),
         secrets: secret_store,
@@ -882,6 +887,13 @@ async fn serve() -> anyhow::Result<()> {
 
     // Background task: config watcher.
     let reload_task = reload::spawn_watcher(config_path, cfg.clone(), reload_handles);
+    // Background task: the installed packs' records (issue #520).
+    let packs_task = state
+        .mounts
+        .packs
+        .watch(std::time::Duration::from_millis(u64::from(
+            cfg.reload.debounce_ms.max(1),
+        )));
 
     let metrics_state = state.clone();
     let management = management();
@@ -1043,6 +1055,8 @@ async fn serve() -> anyhow::Result<()> {
     let _ = socket_task.await;
     reload_task.abort();
     let _ = reload_task.await;
+    packs_task.abort();
+    let _ = packs_task.await;
     Ok(())
 }
 

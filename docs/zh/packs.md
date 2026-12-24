@@ -69,3 +69,14 @@ description = { en = "Browsers one agent may run at once; 0: no limit." }
 ```
 
 `lanting pack install` 把它安装的每个能力包解压后保存在 `/var/lib/lanting/packs/<name>/`（技能从这里复制，`lanting pack remove` 从这里运行卸载脚本），并在 `/etc/lanting/packs/<name>.toml` 中保留一条记录：清单、能力包的来源、它的 SHA-256、签名是否经过验证、安装的时间和安装者，以及它的哪些挂载目录是它创建的：移除时只会删除这些目录，而且只在没有其他已安装的能力包也声明它们时才删除。
+
+## 已安装的能力包
+<a id="installed-packs"></a>
+
+网关在启动时读取 `/etc/lanting/packs` 中的记录，每当有记录被添加、修改或删除时再次读取：已安装的能力包作用于安装之后启动的 Agent，无需重启网关。正在运行的 Agent 保留它启动时的挂载，直到它被重启。网关会在日志中记下它发现的每个已安装、已更新或已移除的能力包。
+
+- 只读取这样的记录：它是 root 所有、其他人不能写入的普通文件，所在目录是 root 所有、其他人不能在其中写入的目录，文件名是它所记录的能力包的名字（`browser` 的记录是 `browser.toml`），并且通过检查；其他记录都会被忽略，并在网关的日志中给出警告。
+- 每个已安装能力包的 `[[mounts]]` 都出现在每个 Agent 的沙箱中，与 `[[extra_mounts]]` 并列，只读，位于清单给出的路径。Agent 启动时，每个挂载都会沿途解析所有符号链接（视频能力包的 `/opt/lanting/ffmpeg` 就是一个），解析结果必须仍是 `/opt/lanting` 或 `/usr/share/lanting` 下的目录；解析到其他地方的会被拒绝，不存在的会被略过，Agent 在没有它的情况下启动。`[[extra_mounts]]` 指定了相同路径时，使用 config.toml 中的那一项。
+- 所有已安装能力包的 `[[tmpfs]]` 与 config.toml 的 `[[tmpfs_mounts]]` 按路径合并：每个路径一个挂载，大小取所要求的最大值（config.toml 中的 `size_mb = 0`，即内核默认值，算作最大）。
+
+`lanting doctor` 列出已安装的能力包，以及每个是否经过签名，并标出网关忽略的记录和不存在的挂载。

@@ -648,9 +648,16 @@ pub(crate) mod tests {
             runtime_binary: dummy_path.clone(),
             init_binary: None,
             agent_socket_path: dummy_path,
-            extra_mounts: Vec::new(),
+            mounts: crate::packs::Mounts::new(
+                Vec::new(),
+                Vec::new(),
+                crate::packs::Packs::new(
+                    std::path::PathBuf::from("/nowhere/packs"),
+                    0,
+                    std::path::PathBuf::from("/"),
+                ),
+            ),
             shared_skills: Arc::new(std::path::PathBuf::from("/nowhere/shared-skills")),
-            tmpfs_mounts: Vec::new(),
             seccomp_allow_extra: Vec::new(),
             agent_dns: Vec::new(),
             channels: Default::default(),
