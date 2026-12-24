@@ -1500,6 +1500,7 @@ mod tests {
             Leftovers {
                 owner: &gateway_s,
                 credentials: &[],
+                secrets: None,
                 access: false,
             },
             &NewCredential {

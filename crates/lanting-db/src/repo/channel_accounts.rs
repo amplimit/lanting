@@ -147,9 +147,12 @@ pub async fn find(
 pub struct Leftovers<'a> {
     /// The user whose credentials (scope `user`) the account's are.
     pub owner: &'a str,
-    /// Its credentials, by provider and name: its adapter token and the
-    /// platform's secrets.
+    /// Its credentials, by provider and name: its adapter token.
     pub credentials: &'a [(String, String)],
+    /// The provider its platform's secrets are kept under: each one named
+    /// `<account_id>.<field>` goes, whatever the field, as one a later
+    /// version knows.
+    pub secrets: Option<&'a str>,
     /// Who was let in on the account, by invite or as a group, and the
     /// refusals, group parents and sender aliases noted on it. Left alone
     /// while config.toml has the account too, which they are then for.
@@ -199,6 +202,21 @@ async fn clear(
         .bind(provider)
         .bind(name)
         .fetch_optional(&mut *tx)
+        .await?;
+        removed.extend(gone);
+    }
+    if let Some(provider) = leftovers.secrets {
+        let gone: Vec<Vec<u8>> = sqlx::query_scalar(
+            "DELETE FROM credentials \
+             WHERE scope = ?1 AND scope_id = ?2 AND provider = ?3 \
+             AND substr(name, 1, length(?4) + 1) = ?4 || '.' \
+             RETURNING api_key",
+        )
+        .bind(crate::repo::credentials::CredentialScope::User.as_str())
+        .bind(leftovers.owner)
+        .bind(provider)
+        .bind(account_id)
+        .fetch_all(&mut *tx)
         .await?;
         removed.extend(gone);
     }
@@ -283,14 +301,25 @@ pub async fn update(
     changed(pool, channel, account_id, done.rows_affected()).await
 }
 
-/// Note a change made elsewhere (one of its secrets set), and with `token`
-/// a new adapter token, which ends the session the old one let in.
-pub async fn bump(
+/// Keep `credential` in place of the one of its handle, enabled, and note
+/// the change on account `account_id` of `channel`, with `token` as a new
+/// adapter token, which ends the session the old one let in: in one
+/// transaction. The account now, and the ciphertext replaced. Not found
+/// when the account is not kept, and then the credential is not touched.
+pub async fn set_credential(
     pool: &SqlitePool,
     channel: &str,
     account_id: &str,
     token: bool,
-) -> Result<ChannelAccount> {
+    credential: &crate::repo::credentials::NewCredential<'_>,
+) -> Result<(ChannelAccount, Option<Vec<u8>>)> {
+    let Some(name) = credential.name else {
+        return Err(DbError::InvalidValue {
+            column: "credentials.name",
+            message: "a chat app's credential has a name".into(),
+        });
+    };
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let done = sqlx::query(
         "UPDATE channel_accounts SET revision = revision + 1, \
          token_revision = token_revision + ?3, \
@@ -300,9 +329,41 @@ pub async fn bump(
     .bind(channel)
     .bind(account_id)
     .bind(i64::from(token))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    changed(pool, channel, account_id, done.rows_affected()).await
+    if done.rows_affected() == 0 {
+        return Err(DbError::NotFound);
+    }
+    let was: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT api_key FROM credentials \
+         WHERE scope = ?1 AND scope_id = ?2 AND provider = ?3 AND name = ?4",
+    )
+    .bind(credential.scope.as_str())
+    .bind(credential.scope_id)
+    .bind(credential.provider)
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if was.is_some() {
+        sqlx::query(
+            "UPDATE credentials SET api_key = ?5, enabled = 1 \
+             WHERE scope = ?1 AND scope_id = ?2 AND provider = ?3 AND name = ?4",
+        )
+        .bind(credential.scope.as_str())
+        .bind(credential.scope_id)
+        .bind(credential.provider)
+        .bind(name)
+        .bind(credential.api_key_ciphertext)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        crate::repo::credentials::insert(&mut *tx, credential).await?;
+    }
+    tx.commit().await?;
+    let now = find(pool, channel, account_id)
+        .await?
+        .ok_or(DbError::NotFound)?;
+    Ok((now, was))
 }
 
 async fn changed(
@@ -386,16 +447,16 @@ mod tests {
     const OWNER: &str = "the-gateway-s-user";
 
     fn handles(channel: &str, id: &str) -> Vec<(String, String)> {
-        vec![
-            (format!("channel:{channel}"), id.to_string()),
-            (format!("channel-app:{channel}"), format!("{id}.bot_token")),
-        ]
+        vec![(format!("channel:{channel}"), id.to_string())]
     }
+
+    const SECRETS: &str = "channel-app:telegram";
 
     fn leftovers(handles: &[(String, String)], access: bool) -> Leftovers<'_> {
         Leftovers {
             owner: OWNER,
             credentials: handles,
+            secrets: Some(SECRETS),
             access,
         }
     }
@@ -492,20 +553,53 @@ mod tests {
             .await
             .expect("create");
         note_access(&pool, "telegram", "bot").await;
-        crate::repo::credentials::create(
-            &pool,
-            credential("channel-app:telegram", "bot.bot_token", b"old-bot"),
-        )
-        .await
-        .expect("secret");
-        // Another account's are left alone.
+        for (name, key) in [
+            ("bot.bot_token", b"old-bot".as_slice()),
+            // A field a later version knows.
+            ("bot.webhook_secret", b"later"),
+        ] {
+            crate::repo::credentials::create(&pool, credential(SECRETS, name, key))
+                .await
+                .expect("secret");
+        }
+        // Another account's are left alone, its name matched by `_` or
+        // not.
         note_access(&pool, "telegram", "other").await;
+        for name in ["box.bot_token", "bot-eu.bot_token", "botx.bot_token"] {
+            crate::repo::credentials::create(&pool, credential(SECRETS, name, b"other"))
+                .await
+                .expect("secret");
+        }
 
         let removed = remove(&pool, "telegram", "bot").await.expect("delete");
-        assert_eq!(removed.len(), 2, "its token and its secret");
+        assert_eq!(removed.len(), 3, "its token and its secrets");
         assert_eq!(let_in(&pool, "telegram", "bot").await, 0);
-        assert!(kept_credentials(&pool).await.is_empty());
+        assert_eq!(kept_credentials(&pool).await.len(), 3);
         assert_eq!(let_in(&pool, "telegram", "other").await, 6);
+        sqlx::query("DELETE FROM credentials")
+            .execute(&pool)
+            .await
+            .expect("clear");
+        keep(&pool, "telegram", "b_t", &fields(None))
+            .await
+            .expect("create");
+        crate::repo::credentials::create(&pool, credential(SECRETS, "bxt.bot_token", b"other"))
+            .await
+            .expect("secret");
+        remove(&pool, "telegram", "b_t").await.expect("delete");
+        assert_eq!(
+            kept_credentials(&pool).await,
+            [(
+                SECRETS.to_string(),
+                "bxt.bot_token".to_string(),
+                b"other".to_vec()
+            )],
+            "`_` in an id matches no other character"
+        );
+        sqlx::query("DELETE FROM credentials")
+            .execute(&pool)
+            .await
+            .expect("clear");
 
         // What was left behind some other way goes when one is made again.
         note_access(&pool, "telegram", "bot").await;
@@ -587,10 +681,57 @@ mod tests {
             Err(DbError::NotFound)
         ));
 
-        let rotated = bump(&pool, "lark", "sales", true).await.expect("bump");
+        let (rotated, was) = set_credential(
+            &pool,
+            "lark",
+            "sales",
+            true,
+            &credential("channel:lark", "sales", b"new-token"),
+        )
+        .await
+        .expect("token");
         assert_eq!((rotated.revision, rotated.token_revision), (3, 2));
-        let set = bump(&pool, "lark", "sales", false).await.expect("bump");
+        assert_eq!(was.as_deref(), Some(b"token".as_slice()));
+        let (set, was) = set_credential(
+            &pool,
+            "lark",
+            "sales",
+            false,
+            &credential("channel-app:lark", "sales.app_secret", b"secret"),
+        )
+        .await
+        .expect("secret");
         assert_eq!((set.revision, set.token_revision), (4, 2));
+        assert_eq!(was, None);
+        assert!(matches!(
+            set_credential(
+                &pool,
+                "lark",
+                "gone",
+                true,
+                &credential("channel:lark", "gone", b"never"),
+            )
+            .await,
+            Err(DbError::NotFound)
+        ));
+        let mut kept: Vec<(String, String, Vec<u8>)> = kept_credentials(&pool).await;
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                (
+                    "channel-app:lark".to_string(),
+                    "sales.app_secret".to_string(),
+                    b"secret".to_vec()
+                ),
+                (
+                    "channel:lark".to_string(),
+                    "sales".to_string(),
+                    b"new-token".to_vec()
+                ),
+            ],
+            "the account not kept, its credential is not made"
+        );
 
         assert_eq!(list(&pool).await.expect("list").len(), 1);
         remove(&pool, "lark", "sales").await.expect("delete");

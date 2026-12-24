@@ -272,26 +272,11 @@ fn forget(state: &AppState, removed: &[Vec<u8>]) {
     }
 }
 
-/// The credentials of the chat app `channel` / `account_id`, by provider
-/// and name: its adapter token's, with `token`, and its platform secrets.
-fn credentials_of(channel: &str, account_id: &str, token: bool) -> Vec<(String, String)> {
-    let mut handles = Vec::new();
-    if token {
-        handles.push((token_provider(channel), account_id.to_string()));
-    }
-    if let Ok(kind) = kind_of(channel) {
-        handles.extend(
-            kind.secrets
-                .iter()
-                .map(|field| (secrets_provider(channel), secret_name(account_id, field))),
-        );
-    }
-    handles
-}
-
 /// Whether the credential `provider` / `name` of `scope` `scope_id` is the
 /// adapter token of a chat app the gateway keeps: changed only on its
-/// page, by the operator.
+/// page, by the operator. Not while config.toml has the account, or lets
+/// one of its accounts in with that token: the chat app's page changes
+/// none of it then, and the token is config.toml's to manage.
 pub async fn is_chat_app_token(
     state: &AppState,
     scope: CredentialScope,
@@ -305,45 +290,45 @@ pub async fn is_chat_app_token(
     if scope != CredentialScope::User || scope_id != state.bootstrap_user_id.to_string() {
         return Ok(false);
     }
+    let config = state.channel_router.config();
+    if config.account(channel, name).is_some() || config_uses_token(&config, channel, name) {
+        return Ok(false);
+    }
     Ok(repo::find(&state.db, channel, name).await?.is_some())
 }
 
-/// Keep `value` as the credential `provider` / `name` of the gateway,
-/// encrypted, in place of what it held.
+/// Keep `value`, encrypted, as the credential `provider` / `name` of the
+/// gateway in place of what it held, and note the change on the chat app
+/// `channel` / `account_id`, with `token` as a new adapter token: in one
+/// transaction. The chat app now.
 async fn keep_credential(
     state: &AppState,
-    provider: &str,
-    name: &str,
+    channel: &str,
+    account_id: &str,
+    token: bool,
+    (provider, name): (&str, &str),
     value: &[u8],
-) -> Result<(), ApiError> {
-    let ring = keyring(state)?;
+) -> Result<Kept, ApiError> {
     let sealed = seal(state, value).await?;
     let owner = state.bootstrap_user_id.to_string();
-    match creds::find_by_handle(&state.db, CredentialScope::User, &owner, provider, name).await? {
-        Some(row) => {
-            creds::set_key(&state.db, row.id, &sealed).await?;
-            ring.forget(&row.api_key_ciphertext);
-            if !row.enabled {
-                creds::set_enabled(&state.db, row.id, true).await?;
-            }
-        }
-        None => {
-            creds::create(
-                &state.db,
-                NewCredential {
-                    scope: CredentialScope::User,
-                    scope_id: &owner,
-                    provider,
-                    name: Some(name),
-                    api_key_ciphertext: &sealed,
-                    priority: 0,
-                    limits: json!({}),
-                },
-            )
-            .await?;
-        }
-    }
-    Ok(())
+    let (now, was) = repo::set_credential(
+        &state.db,
+        channel,
+        account_id,
+        token,
+        &NewCredential {
+            scope: CredentialScope::User,
+            scope_id: &owner,
+            provider,
+            name: Some(name),
+            api_key_ciphertext: &sealed,
+            priority: 0,
+            limits: json!({}),
+        },
+    )
+    .await?;
+    forget(state, was.as_slice());
+    Ok(now)
 }
 
 /// A new adapter token.
@@ -668,7 +653,8 @@ pub async fn create(
     let provider = token_provider(channel);
     // An account of that name left its credentials, or who it let in,
     // behind: they go, so the new one inherits none of it.
-    let handles = credentials_of(channel, account_id, true);
+    let handles = [(provider.clone(), account_id.to_string())];
+    let secrets = secrets_provider(channel);
     let (row, removed) = repo::create(
         &state.db,
         channel,
@@ -677,6 +663,7 @@ pub async fn create(
         Leftovers {
             owner: &owner,
             credentials: &handles,
+            secrets: Some(&secrets),
             access: true,
         },
         &NewCredential {
@@ -815,7 +802,7 @@ pub async fn update(
         return Ok(Json(view(&state, &channel, &account_id).await?));
     }
     repo::update(&state.db, &channel, &account_id, row.revision, &fields).await?;
-    apply(&state).await?;
+    apply_made(&state, &channel, &account_id).await;
     groups_turned_on(
         &state,
         &channel,
@@ -963,7 +950,7 @@ pub(crate) async fn set_policy(
         &fields,
     )
     .await?;
-    apply(state).await?;
+    apply_made(state, &key.channel, &key.account_id).await;
     Ok(Some(was))
 }
 
@@ -1001,7 +988,7 @@ async fn set_paused(
         let mut fields = row.fields.clone();
         fields.paused = paused;
         repo::update(&state.db, channel, account_id, row.revision, &fields).await?;
-        apply(state).await?;
+        apply_made(state, channel, account_id).await;
         audit::record(
             &state.db,
             user.id,
@@ -1034,11 +1021,11 @@ pub async fn delete(
     let owner = state.bootstrap_user_id.to_string();
     // A token one of config.toml's accounts uses stays, and so does who
     // config.toml's account let in.
-    let handles = credentials_of(
-        &channel,
-        &account_id,
-        !config_uses_token(&config, &channel, &account_id),
-    );
+    let handles: Vec<(String, String)> = (!config_uses_token(&config, &channel, &account_id))
+        .then(|| (token_provider(&channel), account_id.clone()))
+        .into_iter()
+        .collect();
+    let secrets = secrets_provider(&channel);
     let removed = repo::delete(
         &state.db,
         &channel,
@@ -1046,6 +1033,7 @@ pub async fn delete(
         Leftovers {
             owner: &owner,
             credentials: &handles,
+            secrets: Some(&secrets),
             access: config.account(&channel, &account_id).is_none(),
         },
     )
@@ -1112,15 +1100,19 @@ pub async fn set_secret(
     }
     let _changing = state.channel_router.changing().await;
     kept(&state, &channel, &account_id).await?;
-    keep_credential(
+    let now = keep_credential(
         &state,
-        &secrets_provider(&channel),
-        &secret_name(&account_id, field),
+        &channel,
+        &account_id,
+        false,
+        (
+            &secrets_provider(&channel),
+            &secret_name(&account_id, field),
+        ),
         value.as_bytes(),
     )
     .await?;
-    let now = repo::bump(&state.db, &channel, &account_id, false).await?;
-    apply(&state).await?;
+    apply_made(&state, &channel, &account_id).await;
     audit::record(
         &state.db,
         user.id,
@@ -1154,15 +1146,16 @@ pub async fn regenerate_token(
     let _changing = state.channel_router.changing().await;
     kept(&state, &channel, &account_id).await?;
     let token = new_token()?;
-    keep_credential(
+    let now = keep_credential(
         &state,
-        &token_provider(&channel),
+        &channel,
         &account_id,
+        true,
+        (&token_provider(&channel), &account_id),
         token.as_bytes(),
     )
     .await?;
-    let now = repo::bump(&state.db, &channel, &account_id, true).await?;
-    apply(&state).await?;
+    apply_made(&state, &channel, &account_id).await;
     audit::record(
         &state.db,
         user.id,
@@ -1280,6 +1273,7 @@ mod tests {
             Leftovers {
                 owner: &owner,
                 credentials: &[],
+                secrets: None,
                 access: false,
             },
             &NewCredential {
@@ -1732,6 +1726,26 @@ mod tests {
         assert!(tables.account("telegram", "bot").is_none());
     }
 
+    /// A Lark chat app's platform secret `name`, kept without this API, as
+    /// an older or a later version may have left it.
+    async fn left_behind(state: &AppState, name: &str) {
+        let owner = state.bootstrap_user_id.to_string();
+        creds::create(
+            &state.db,
+            NewCredential {
+                scope: CredentialScope::User,
+                scope_id: &owner,
+                provider: "channel-app:lark",
+                name: Some(name),
+                api_key_ciphertext: b"the old bot's",
+                priority: 0,
+                limits: json!({}),
+            },
+        )
+        .await
+        .expect("left behind");
+    }
+
     #[tokio::test]
     async fn a_chat_app_made_again_inherits_nothing_of_the_one_removed() {
         let f = fixture().await;
@@ -1752,6 +1766,8 @@ mod tests {
         )
         .await
         .expect("secret");
+        // A secret of a field a later version knows goes too.
+        left_behind(&f.state, "sales.verification_token").await;
         let_in(&f.state, "lark", "sales", "lark:ou_1").await;
         delete(
             State(f.state.clone()),
@@ -1766,21 +1782,8 @@ mod tests {
         // What was left behind some other way (another version, a crash)
         // goes when it is made again: another bot, for another agent.
         let_in(&f.state, "lark", "sales", "lark:ou_1").await;
-        let owner = f.state.bootstrap_user_id.to_string();
-        creds::create(
-            &f.state.db,
-            NewCredential {
-                scope: CredentialScope::User,
-                scope_id: &owner,
-                provider: "channel-app:lark",
-                name: Some("sales.app_secret"),
-                api_key_ciphertext: b"the old bot's",
-                priority: 0,
-                limits: json!({}),
-            },
-        )
-        .await
-        .expect("left behind");
+        left_behind(&f.state, "sales.app_secret").await;
+        left_behind(&f.state, "sales.verification_token").await;
         let (_, Json(again)) = create(State(f.state.clone()), f.operator.clone(), Json(lark(None)))
             .await
             .expect("again");
@@ -1868,6 +1871,183 @@ mod tests {
             .await
             .expect("list");
         assert!(listed.iter().any(|c| c.id == other.id));
+    }
+
+    /// Tables with config.toml's telegram account `id`, let in by `token_ref`.
+    fn config_with(id: &str, token_ref: &str) -> ChannelTables {
+        let mut channels = channel_router::Channels::new();
+        channels.insert(
+            "telegram".into(),
+            ChannelEntry {
+                accounts: vec![ChannelAccount {
+                    id: id.into(),
+                    adapter_token_ref: token_ref.into(),
+                    dm_policy: DmPolicy::Allowlist,
+                    allow_from: Vec::new(),
+                    admins: Vec::new(),
+                    bot_username: None,
+                    group_policy: GroupPolicy::Off,
+                    allow_groups: Vec::new(),
+                }],
+            },
+        );
+        ChannelTables {
+            channels,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_config_toml_shares_stays_a_credential() {
+        use crate::api::credentials::{self as api_creds, UpdateCredentialRequest};
+        let f = fixture().await;
+        // A chat app kept, then config.toml given the account, let in by
+        // the same credential.
+        keep_row(&f.state, "telegram", "bot", &row_fields(None, "open")).await;
+        let _ = f
+            .state
+            .channel_router
+            .swap(config_with("bot", "secret:channel:telegram:bot"));
+        let owner = f.state.bootstrap_user_id.to_string();
+        let shares = || {
+            is_chat_app_token(
+                &f.state,
+                CredentialScope::User,
+                &owner,
+                "channel:telegram",
+                Some("bot"),
+            )
+        };
+        assert!(!shares().await.expect("shadowed"));
+        let token = creds::find_by_handle(
+            &f.state.db,
+            CredentialScope::User,
+            &owner,
+            "channel:telegram",
+            "bot",
+        )
+        .await
+        .expect("lookup")
+        .expect("token");
+        let Json(listed) = api_creds::list(State(f.state.clone()), f.operator.clone())
+            .await
+            .expect("list");
+        assert!(listed.iter().any(|c| c.id == token.id.to_string()));
+        let Json(changed) = api_creds::update(
+            State(f.state.clone()),
+            f.operator.clone(),
+            Path(token.id.to_string()),
+            Json(UpdateCredentialRequest {
+                priority: None,
+                limits: None,
+                enabled: Some(false),
+            }),
+        )
+        .await
+        .expect("config.toml's to change");
+        assert!(!changed.enabled);
+
+        // One of config.toml's accounts of another id let in by it.
+        let _ = f
+            .state
+            .channel_router
+            .swap(config_with("other", "secret:channel:telegram:bot"));
+        assert!(!shares().await.expect("used"));
+        // Neither: the chat app's.
+        let _ = f.state.channel_router.swap(ChannelTables::default());
+        assert!(shares().await.expect("kept"));
+    }
+
+    #[tokio::test]
+    async fn a_change_made_stands_when_it_cannot_be_applied_yet() {
+        let f = fixture().await;
+        let (_, Json(made)) = create(State(f.state.clone()), f.operator.clone(), Json(lark(None)))
+            .await
+            .expect("create");
+        // A row this version cannot read keeps the chat apps from being
+        // applied.
+        sqlx::query(
+            "INSERT INTO channel_accounts (channel, account_id, allow_from) \
+             VALUES ('telegram', 'unread', 'not a list')",
+        )
+        .execute(&f.state.db)
+        .await
+        .expect("unread");
+        assert!(
+            f.state
+                .channel_router
+                .reload_dashboard(&f.state.db)
+                .await
+                .is_err()
+        );
+
+        let Json(given) = regenerate_token(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("lark", "sales"),
+        )
+        .await
+        .expect("the new token is shown");
+        assert_ne!(given.adapter_token, made.adapter_token);
+        assert_eq!(given.chat_app.revision, Some(2));
+        let owner = f.state.bootstrap_user_id.to_string();
+        let kept_token = creds::find_by_handle(
+            &f.state.db,
+            CredentialScope::User,
+            &owner,
+            "channel:lark",
+            "sales",
+        )
+        .await
+        .expect("lookup")
+        .expect("token");
+        let opened = f
+            .state
+            .keyring
+            .as_ref()
+            .expect("keyring")
+            .open(&kept_token.api_key_ciphertext)
+            .await
+            .expect("open");
+        assert_eq!(opened, given.adapter_token.as_bytes());
+        let row = repo::find(&f.state.db, "lark", "sales")
+            .await
+            .expect("find")
+            .expect("kept");
+        assert_eq!(row.token_revision, 2);
+
+        let Json(set) = set_secret(
+            State(f.state.clone()),
+            f.operator.clone(),
+            Path(("lark".into(), "sales".into(), "app_secret".into())),
+            Json(SecretValue {
+                value: APP_SECRET.into(),
+            }),
+        )
+        .await
+        .expect("secret");
+        assert_eq!(set.revision, 3);
+        let Json(paused) = pause(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("lark", "sales"),
+        )
+        .await
+        .expect("pause");
+        assert!(paused.paused);
+        let Json(changed) = update(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("lark", "sales"),
+            Json(ChatAppChange {
+                admins: Some(vec!["lark:ou_1".into()]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("update");
+        assert_eq!(changed.admins, ["lark:ou_1"]);
+        assert_eq!(changed.revision, Some(5));
     }
 
     #[tokio::test]
