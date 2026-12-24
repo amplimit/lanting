@@ -273,12 +273,8 @@ impl Machine {
             Ok(listed) => listed,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "reading {} (as root: sudo lanting pack list)",
-                        dir.display()
-                    )
-                });
+                return Err(e)
+                    .with_context(|| format!("reading {} (run it as root)", dir.display()));
             }
         };
         let mut entries = Vec::new();
@@ -313,7 +309,7 @@ impl Machine {
 
     /// The archive of `repository`'s release of `version` (its latest when
     /// `None`) of the pack `name`, downloaded and checked.
-    async fn from_release(
+    async fn download_release(
         &self,
         http: &reqwest::Client,
         github: &Github,
@@ -366,7 +362,7 @@ impl Machine {
 
     /// The archive at `path`, checked against the `.sha256` beside it if
     /// there is one, its signature the `.minisig` beside it.
-    fn from_file(&self, path: &Path) -> anyhow::Result<Fetched> {
+    fn read_archive(&self, path: &Path) -> anyhow::Result<Fetched> {
         let absolute =
             std::path::absolute(path).with_context(|| format!("finding {}", path.display()))?;
         let shown = absolute
@@ -662,7 +658,10 @@ impl Machine {
         Ok(())
     }
 
-    /// Write `record` in one rename, mode 0644, root's.
+    /// Write `record` in one rename, mode 0644, root's, in a directory of
+    /// root's that only root writes (0755): as the gateway reads records.
+    /// The file written first is `.<name>.toml.part`, which the gateway
+    /// does not take for a record.
     fn write_record(&self, record: &InstalledPack) -> anyhow::Result<()> {
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
@@ -674,8 +673,13 @@ impl Machine {
         );
         let dir = self.registry();
         make_dir(&dir)?;
+        if self.as_root {
+            std::os::unix::fs::chown(&dir, Some(0), Some(0))
+                .with_context(|| format!("giving {} to root", dir.display()))?;
+        }
+        set_mode(&dir, 0o755)?;
         let path = self.record_path(name);
-        let fresh = dir.join(format!(".{name}.toml.tmp"));
+        let fresh = dir.join(format!(".{name}.toml.part"));
         let _ = std::fs::remove_file(&fresh);
         let written = (|| -> std::io::Result<()> {
             let mut file = std::fs::OpenOptions::new()
@@ -691,7 +695,8 @@ impl Machine {
                 std::os::unix::fs::fchown(&file, Some(0), Some(0))?;
             }
             drop(file);
-            std::fs::rename(&fresh, &path)
+            std::fs::rename(&fresh, &path)?;
+            std::fs::File::open(&dir)?.sync_all()
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&fresh);
@@ -1449,10 +1454,10 @@ pub async fn install(
             version,
         } => {
             machine
-                .from_release(http, github, name, repository, version.as_deref())
+                .download_release(http, github, name, repository, version.as_deref())
                 .await?
         }
-        Wanted::File(path) => machine.from_file(path)?,
+        Wanted::File(path) => machine.read_archive(path)?,
     };
     let candidate = machine.prepare(fetched)?;
     let name = candidate.manifest.name.clone();
@@ -1548,7 +1553,7 @@ impl Machine {
             return Ok(());
         }
         let fetched = self
-            .from_release(
+            .download_release(
                 http,
                 github,
                 &record.manifest.name,
@@ -1878,6 +1883,15 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o644);
+        let mode = std::fs::metadata(machine.registry())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o755,
+            "only root writes the records' directory"
+        );
         let text = std::fs::read_to_string(machine.record_path("demo")).unwrap();
         assert!(text.starts_with("# The record of the pack demo"), "{text}");
         let leftovers: Vec<_> = std::fs::read_dir(machine.files())

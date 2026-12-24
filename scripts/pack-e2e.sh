@@ -106,6 +106,8 @@ says "$out" "Runs as root now: setup.sh"
 says "$out" "Seen read-only in every agent's sandbox: /opt/lanting/demo"
 [ "$(stat -c '%a %U' "$RECORD")" = "644 root" ] || die "the record is $(stat -c '%a %U' "$RECORD")"
 [ "$(stat -c '%U' "$FILES/pack.toml")" = root ] || die "the pack's files are not root's"
+[ "$(stat -c '%a %U' /etc/lanting/packs)" = "755 root" ] \
+    || die "/etc/lanting/packs is $(stat -c '%a %U' /etc/lanting/packs)"
 grep -qx 'installed_by = "pack-e2e"' "$RECORD" || { cat "$RECORD" >&2; die "installed_by"; }
 grep -qx 'owned_mounts = \["/opt/lanting/demo"\]' "$RECORD" || { cat "$RECORD" >&2; die "owned_mounts"; }
 grep -qx 'kind = "unsigned"' "$RECORD" || { cat "$RECORD" >&2; die "signature"; }
