@@ -12,6 +12,7 @@ mod audit;
 mod auth;
 mod channel_id_codec;
 mod channel_router;
+mod channel_units;
 mod choice;
 mod commands;
 mod config;
@@ -207,6 +208,9 @@ struct AppState {
     pub people: people::People,
     /// Updating and backing up from the dashboard (issue #501).
     pub upgrade: Arc<upgrade::Upgrade>,
+    /// The adapters of the chat apps the gateway keeps, which it runs as
+    /// systemd units (issue #519).
+    pub channel_units: Arc<channel_units::Units>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -642,6 +646,9 @@ async fn serve() -> anyhow::Result<()> {
             upgrade::Host::detect(&cfg.db_path),
             Arc::new(upgrade::Processes),
         )),
+        channel_units: Arc::new(
+            channel_units::Units::detect(Arc::new(upgrade::Processes), &cfg.listen).await,
+        ),
     };
     let start: agent_requests::Starter = {
         let state = state.clone();
@@ -807,6 +814,11 @@ async fn serve() -> anyhow::Result<()> {
         .upgrade
         .watch(state.db.clone(), state.bootstrap_user_id);
 
+    // Background task: the chat apps' adapters, run as systemd units, and
+    // the socket they connect to (issue #519).
+    let units_task = channel_units::spawn(state.clone());
+    let adapters_state = state.clone();
+
     // Background task: config watcher.
     let reload_task = reload::spawn_watcher(config_path, cfg.clone(), reload_handles);
     // Background task: the installed packs' records (issue #520).
@@ -854,6 +866,7 @@ async fn serve() -> anyhow::Result<()> {
     let addr: SocketAddr = cfg.listen.parse().context("parsing listen address")?;
     let listener = TcpListener::bind(addr).await.context("binding listener")?;
     let signals = count_stop_signals();
+    let adapters_task = adapter_socket(adapters_state, signals.clone());
     let dashboard_task = match dashboard {
         Some(dashboard) => {
             let addr: SocketAddr = cfg
@@ -946,6 +959,10 @@ async fn serve() -> anyhow::Result<()> {
     if let Some(task) = update_task {
         task.abort();
     }
+    units_task.abort();
+    if let Some(task) = adapters_task {
+        task.abort();
+    }
     if let Some(mut task) = dashboard_task {
         tokio::select! {
             _ = &mut task => {}
@@ -980,6 +997,53 @@ async fn serve() -> anyhow::Result<()> {
     packs_task.abort();
     let _ = packs_task.await;
     Ok(())
+}
+
+/// What the adapters the gateway runs reach over its socket (issue #519):
+/// the channel protocol, as on `listen`.
+fn adapter_routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/channel", get(api::channel::handler))
+        .route("/api/v1/channel/files", post(api::channel::upload))
+        .route(
+            "/api/v1/channel/files/{agent}/{file}",
+            get(api::channel::file),
+        )
+}
+
+/// Serve [`adapter_routes`] on the socket the adapters the gateway runs
+/// connect to, when it runs them, until the first stop signal.
+fn adapter_socket(
+    state: AppState,
+    signals: tokio::sync::watch::Receiver<u32>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if state.channel_units.host_reason().is_some() {
+        return None;
+    }
+    let listener = match state.channel_units.listen() {
+        Ok(listener) => listener,
+        Err(e) => {
+            warn!(
+                socket = %state.channel_units.socket().display(),
+                error = %e,
+                "cannot listen for the chat apps' adapters on the socket; those the gateway runs \
+                 get no secrets"
+            );
+            return None;
+        }
+    };
+    info!(socket = %state.channel_units.socket().display(), "chat apps' adapters connect here");
+    let service = adapter_routes()
+        .with_state(state)
+        .into_make_service_with_connect_info::<channel_units::Peer>();
+    Some(tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, service)
+            .with_graceful_shutdown(stop_signals(signals, 1))
+            .await
+        {
+            warn!(error = %e, "the adapters' socket stopped being served");
+        }
+    }))
 }
 
 /// What anyone may send, before they signed in.

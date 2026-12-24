@@ -233,7 +233,7 @@ impl Host {
 }
 
 /// `name`, an executable on `PATH` (or in `/usr/bin` or `/bin`).
-fn on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
         .chain([PathBuf::from("/usr/bin"), PathBuf::from("/bin")])
@@ -1297,7 +1297,7 @@ fn write_audited(path: &Path, runs: &[(String, Noted)], owner: u32) -> std::io::
 /// line, with `"`, `\`, `` ` `` and `$` escaped, which every systemd since
 /// 236 reads back as written (no value holds a line break or NUL, see
 /// [`passed_env`]).
-fn env_file_text(env: &[(String, String)]) -> String {
+pub(crate) fn env_file_text(env: &[(String, String)]) -> String {
     env.iter()
         .map(|(name, value)| {
             let mut line = format!("{name}=\"");
@@ -1318,7 +1318,7 @@ fn env_file_text(env: &[(String, String)]) -> String {
 /// directory is made 0700 if it is not there; there already, it is opened
 /// without following a link, must be `owner`'s (root's), and is made 0700
 /// through the open directory, in which the file is then written.
-fn write_whole(path: &Path, text: &str, owner: u32) -> std::io::Result<()> {
+pub(crate) fn write_whole(path: &Path, text: &str, owner: u32) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::io::AsRawFd as _;
@@ -1359,7 +1359,7 @@ fn write_whole(path: &Path, text: &str, owner: u32) -> std::io::Result<()> {
 }
 
 /// Directory `dir`, opened without following a link, and `owner`'s.
-fn open_own_dir(dir: &Path, owner: u32) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_own_dir(dir: &Path, owner: u32) -> std::io::Result<std::fs::File> {
     let open = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -1382,7 +1382,7 @@ fn open_own_dir(dir: &Path, owner: u32) -> std::io::Result<std::fs::File> {
 
 /// Remove `path`, if it is there, through its directory as [`write_whole`]
 /// writes it: opened without following a link, and `owner`'s.
-fn remove_whole(path: &Path, owner: u32) -> std::io::Result<()> {
+pub(crate) fn remove_whole(path: &Path, owner: u32) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd as _;
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(std::io::Error::other("no directory or no file name"));

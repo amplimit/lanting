@@ -714,6 +714,7 @@ pub(crate) mod tests {
         let app = AppState {
             people,
             upgrade: Arc::new(crate::upgrade::Upgrade::idle()),
+            channel_units: Arc::new(crate::channel_units::Units::idle()),
             db: pool,
             bootstrap_user_id: bootstrap,
             passwords: crate::login::Passwords::default(),

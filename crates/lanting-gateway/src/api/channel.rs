@@ -315,6 +315,7 @@ pub async fn handler(
     State(state): State<AppState>,
     Query(q): Query<ChannelQuery>,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    unix: Option<axum::Extension<axum::extract::ConnectInfo<crate::channel_units::Peer>>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
@@ -338,15 +339,32 @@ pub async fn handler(
                  own settings, so it connects without managed=true"
             )));
         }
-        let peer = peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip());
-        Some(
-            crate::auth::private_transport(
-                state.trusted_proxies.as_deref().map(Vec::as_slice),
-                peer,
-                &headers,
-            )
-            .err(),
-        )
+        let key = AccountKey::new(&channel_id, &account_id);
+        let withheld = match unix {
+            // Over the gateway's socket: only to the instance it runs.
+            Some(axum::Extension(axum::extract::ConnectInfo(unix))) => {
+                state.channel_units.instance_peer(&key, unix).await.err()
+            }
+            // The gateway runs the adapter: its secrets go to that instance
+            // and over the socket alone, as a forwarder on this host makes
+            // the network look like loopback.
+            None if state.channel_units.runs(&key) => Some(format!(
+                "the gateway runs this chat app's adapter as {}: its secrets go only to that \
+                 instance, over {}",
+                crate::channel_units::unit_name(&channel_id, &account_id),
+                state.channel_units.socket().display()
+            )),
+            None => {
+                let peer = peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip());
+                crate::auth::private_transport(
+                    state.trusted_proxies.as_deref().map(Vec::as_slice),
+                    peer,
+                    &headers,
+                )
+                .err()
+            }
+        };
+        Some(withheld)
     } else {
         None
     };

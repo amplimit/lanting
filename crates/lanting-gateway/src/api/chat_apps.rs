@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use lanting_core::AgentId;
@@ -34,6 +34,7 @@ use crate::api::ApiError;
 use crate::audit;
 use crate::auth::AuthedUser;
 use crate::channel_router::{self, AccountKey, ChannelTables};
+use crate::channel_units::UnitView;
 use crate::config::{ChannelAccount, DmPolicy, GroupPolicy};
 
 const WHAT: &str = "chat apps";
@@ -106,6 +107,12 @@ pub const KINDS: &[Kind] = &[
         secrets: &["bot_token"],
     },
 ];
+
+/// Whether a chat app can be of the kind `channel`.
+#[must_use]
+pub fn is_kind(channel: &str) -> bool {
+    KINDS.iter().any(|k| k.kind == channel)
+}
 
 fn kind_of(channel: &str) -> Result<&'static Kind, ApiError> {
     KINDS.iter().find(|k| k.kind == channel).ok_or_else(|| {
@@ -661,6 +668,21 @@ fn shown_error(text: &str, secrets: &[&str]) -> String {
     }
 }
 
+/// The adapter token of the chat app `key` now, when it can be opened.
+pub(crate) async fn adapter_token(state: &AppState, key: &AccountKey) -> Option<String> {
+    let row = creds::find_by_handle(
+        &state.db,
+        CredentialScope::User,
+        &state.bootstrap_user_id.to_string(),
+        &token_provider(&key.channel),
+        &key.account_id,
+    )
+    .await
+    .ok()??;
+    let opened = state.keyring.as_ref()?.open(&row.api_key_ciphertext).await;
+    opened.ok().and_then(|token| String::from_utf8(token).ok())
+}
+
 /// The adapter token and platform secrets of `key` now, to keep out of
 /// what an adapter says.
 async fn said_secrets(state: &AppState, key: &AccountKey) -> Vec<String> {
@@ -669,22 +691,7 @@ async fn said_secrets(state: &AppState, key: &AccountKey) -> Vec<String> {
         .unwrap_or_default()
         .into_values()
         .collect();
-    let token = creds::find_by_handle(
-        &state.db,
-        CredentialScope::User,
-        &state.bootstrap_user_id.to_string(),
-        &token_provider(&key.channel),
-        &key.account_id,
-    )
-    .await;
-    if let (Ok(Some(row)), Some(ring)) = (token, state.keyring.as_ref())
-        && let Ok(Ok(token)) = ring
-            .open(&row.api_key_ciphertext)
-            .await
-            .map(String::from_utf8)
-    {
-        secrets.push(token);
-    }
+    secrets.extend(adapter_token(state, key).await);
     secrets
 }
 
@@ -830,6 +837,10 @@ pub struct ChatAppView {
     /// the secrets were withheld; cleared once it connects to it.
     pub last_error: Option<String>,
     pub last_error_at: Option<DateTime<Utc>>,
+    /// Of a chat app kept by the gateway: the systemd unit the gateway runs
+    /// its adapter as, how systemd says it is, and why the gateway does not
+    /// run it, when it does not (issue #519).
+    pub unit: Option<UnitView>,
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -876,15 +887,38 @@ async fn config_view(
         secrets_withheld: None,
         last_error: None,
         last_error_at: None,
+        unit: None,
         created_at: None,
         updated_at: None,
     }
+}
+
+/// Whether the gateway is to run the adapter of the chat app `row`: it is
+/// known, not paused, and config.toml does not have the account.
+fn wanted(config: &ChannelTables, row: &Kept) -> bool {
+    !row.fields.paused
+        && config.account(&row.channel, &row.account_id).is_none()
+        && channel_router::dashboard_account(row).is_some()
 }
 
 async fn dashboard_view(
     state: &AppState,
     config: &ChannelTables,
     row: &Kept,
+) -> Result<ChatAppView, ApiError> {
+    let key = AccountKey::new(&row.channel, &row.account_id);
+    let mut units = state
+        .channel_units
+        .views(&[(key.clone(), wanted(config, row))])
+        .await;
+    dashboard_view_with(state, config, row, units.remove(&key)).await
+}
+
+async fn dashboard_view_with(
+    state: &AppState,
+    config: &ChannelTables,
+    row: &Kept,
+    unit: Option<UnitView>,
 ) -> Result<ChatAppView, ApiError> {
     let known = channel_router::dashboard_account(row).is_some();
     let shadowed = config.account(&row.channel, &row.account_id).is_some();
@@ -938,6 +972,7 @@ async fn dashboard_view(
         secrets_withheld: session.and_then(|s| s.withheld),
         last_error: row.last_error.clone(),
         last_error_at: row.last_error_at,
+        unit,
         created_at: Some(row.created_at),
         updated_at: Some(row.updated_at),
     })
@@ -957,8 +992,19 @@ pub async fn list(
             accounts.push(config_view(&state, &config, channel, account).await);
         }
     }
-    for row in repo::list(&state.db).await? {
-        accounts.push(dashboard_view(&state, &config, &row).await?);
+    let rows = repo::list(&state.db).await?;
+    let keys: Vec<(AccountKey, bool)> = rows
+        .iter()
+        .map(|row| {
+            (
+                AccountKey::new(&row.channel, &row.account_id),
+                wanted(&config, row),
+            )
+        })
+        .collect();
+    let mut units = state.channel_units.views(&keys).await;
+    for (row, (key, _)) in rows.iter().zip(&keys) {
+        accounts.push(dashboard_view_with(&state, &config, row, units.remove(key)).await?);
     }
     accounts.sort_by(|a, b| {
         (&a.channel, &a.account_id, a.source).cmp(&(&b.channel, &b.account_id, b.source))
@@ -1016,12 +1062,40 @@ pub struct NewChatApp {
     pub settings: Option<Value>,
 }
 
-/// What `POST /settings/chat-apps` and `POST .../token` answer: the adapter
-/// token is shown this once, for an adapter run by hand.
+/// What `POST /settings/chat-apps` and `POST .../token` answer: the chat
+/// app, and its adapter token only when asked for with `show_token=true`,
+/// for an adapter run by hand, this once.
 #[derive(Debug, Serialize)]
 pub struct TokenGiven {
     pub chat_app: ChatAppView,
-    pub adapter_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_token: Option<String>,
+}
+
+/// `?show_token=true` on `POST /settings/chat-apps` and `POST .../token`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShowToken {
+    #[serde(default)]
+    pub show_token: bool,
+}
+
+/// Refuses to show the adapter token of `key` where the gateway would run
+/// its adapter: the gateway gives it to the instance it starts, and to
+/// nothing else (issue #519).
+async fn may_show_token(
+    state: &AppState,
+    key: &AccountKey,
+    show: &ShowToken,
+) -> Result<(), ApiError> {
+    if show.show_token && state.channel_units.may_run(key).await {
+        return Err(ApiError::Conflict(format!(
+            "the gateway runs the adapter of {}/{} itself and gives it its adapter token: it is \
+             not shown",
+            key.channel, key.account_id
+        )));
+    }
+    Ok(())
 }
 
 /// `POST /settings/chat-apps`: keep a chat app, with an adapter token the
@@ -1029,11 +1103,13 @@ pub struct TokenGiven {
 pub async fn create(
     State(state): State<AppState>,
     user: AuthedUser,
+    Query(show): Query<ShowToken>,
     Json(req): Json<NewChatApp>,
 ) -> Result<(StatusCode, Json<TokenGiven>), ApiError> {
     user.must_operate(WHAT)?;
     let kind = kind_of(&req.channel)?;
     check_id(&req.account_id)?;
+    may_show_token(&state, &AccountKey::new(kind.kind, &req.account_id), &show).await?;
     let fields = AccountFields {
         agent_id: check_agent(&state, req.agent_id.as_deref()).await?,
         dm_policy: req.dm_policy.name().into(),
@@ -1119,7 +1195,7 @@ pub async fn create(
         StatusCode::CREATED,
         Json(TokenGiven {
             chat_app,
-            adapter_token: token,
+            adapter_token: show.show_token.then_some(token),
         }),
     ))
 }
@@ -1554,8 +1630,10 @@ pub async fn regenerate_token(
     State(state): State<AppState>,
     user: AuthedUser,
     Path((channel, account_id)): Path<(String, String)>,
+    Query(show): Query<ShowToken>,
 ) -> Result<Json<TokenGiven>, ApiError> {
     user.must_operate(WHAT)?;
+    may_show_token(&state, &AccountKey::new(&channel, &account_id), &show).await?;
     keyring(&state)?;
     let _changing = state.channel_router.changing().await;
     kept(&state, &channel, &account_id).await?;
@@ -1586,7 +1664,7 @@ pub async fn regenerate_token(
     let config = state.channel_router.config();
     Ok(Json(TokenGiven {
         chat_app: dashboard_view(&state, &config, &now).await?,
-        adapter_token: token,
+        adapter_token: show.show_token.then_some(token),
     }))
 }
 
@@ -1654,6 +1732,11 @@ mod tests {
             bot_username: None,
             settings: Some(json!({"app_id": "cli_a1", "domain": "feishu"})),
         }
+    }
+
+    /// `?show_token=true`: tests run no adapter, so it is shown.
+    fn token_shown() -> Query<ShowToken> {
+        Query(ShowToken { show_token: true })
     }
 
     fn path(channel: &str, account: &str) -> Path<(String, String)> {
@@ -1760,12 +1843,13 @@ mod tests {
         let (status, Json(made)) = create(
             State(f.state.clone()),
             f.operator.clone(),
+            token_shown(),
             Json(lark(Some(f.agent))),
         )
         .await
         .expect("create");
         assert_eq!(status, StatusCode::CREATED);
-        let token = made.adapter_token.clone();
+        let token = made.adapter_token.clone().expect("shown");
         assert_eq!(token.len(), 64);
         said.push(serde_json::to_string(&made.chat_app).unwrap());
         // It runs at once: the account and its binding, let in by the token
@@ -1827,10 +1911,11 @@ mod tests {
             State(f.state.clone()),
             f.operator.clone(),
             path("lark", "sales"),
+            token_shown(),
         )
         .await
         .expect("regenerate");
-        assert_ne!(again.adapter_token, token);
+        assert_ne!(again.adapter_token.as_deref(), Some(token.as_str()));
         assert!(
             !f.state.channel_router.is_live(&key).await,
             "the old token's session is closed"
@@ -1964,7 +2049,11 @@ mod tests {
         }
         said.extend(audited);
         for text in &said {
-            for secret in [APP_SECRET, token.as_str(), again.adapter_token.as_str()] {
+            for secret in [
+                APP_SECRET,
+                token.as_str(),
+                again.adapter_token.as_deref().unwrap(),
+            ] {
                 assert!(!text.contains(secret), "a secret came back: {text}");
             }
         }
@@ -2009,7 +2098,13 @@ mod tests {
         same.account_id = "bot".into();
         same.settings = None;
         assert!(matches!(
-            create(State(state.clone()), f.operator.clone(), Json(same)).await,
+            create(
+                State(state.clone()),
+                f.operator.clone(),
+                token_shown(),
+                Json(same)
+            )
+            .await,
             Err(ApiError::Conflict(_))
         ));
         // A chat app kept under the same name, as when config.toml gained
@@ -2078,7 +2173,8 @@ mod tests {
             regenerate_token(
                 State(state.clone()),
                 f.operator.clone(),
-                path("telegram", "bot")
+                path("telegram", "bot"),
+                token_shown()
             )
             .await,
             Err(ApiError::Conflict(_))
@@ -2131,9 +2227,14 @@ mod tests {
         assert!(allowed(&state, "telegram", "bot", "tg:9").await);
 
         // config.toml read again keeps the chat apps of the database.
-        let _ = create(State(state.clone()), f.operator.clone(), Json(lark(None)))
-            .await
-            .expect("create");
+        let _ = create(
+            State(state.clone()),
+            f.operator.clone(),
+            token_shown(),
+            Json(lark(None)),
+        )
+        .await
+        .expect("create");
         let _ = state.channel_router.swap(ChannelTables::default());
         let tables = state.channel_router.tables();
         assert!(tables.account("lark", "sales").is_some());
@@ -2166,6 +2267,7 @@ mod tests {
         let _ = create(
             State(f.state.clone()),
             f.operator.clone(),
+            token_shown(),
             Json(lark(Some(f.agent))),
         )
         .await
@@ -2198,9 +2300,14 @@ mod tests {
         let_in(&f.state, "lark", "sales", "lark:ou_1").await;
         left_behind(&f.state, "sales.app_secret").await;
         left_behind(&f.state, "sales.verification_token").await;
-        let (_, Json(again)) = create(State(f.state.clone()), f.operator.clone(), Json(lark(None)))
-            .await
-            .expect("again");
+        let (_, Json(again)) = create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            token_shown(),
+            Json(lark(None)),
+        )
+        .await
+        .expect("again");
         assert_eq!(again.chat_app.secrets.get("app_secret"), Some(&"missing"));
         assert!(!allowed(&f.state, "lark", "sales", "lark:ou_1").await);
         assert_eq!(
@@ -2215,9 +2322,14 @@ mod tests {
             self as api_creds, CreateCredentialRequest, UpdateCredentialRequest,
         };
         let f = fixture().await;
-        let _ = create(State(f.state.clone()), f.operator.clone(), Json(lark(None)))
-            .await
-            .expect("create");
+        let _ = create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            token_shown(),
+            Json(lark(None)),
+        )
+        .await
+        .expect("create");
         let owner = f.state.bootstrap_user_id.to_string();
         let token = creds::find_by_handle(
             &f.state.db,
@@ -2375,9 +2487,14 @@ mod tests {
     #[tokio::test]
     async fn a_change_made_stands_when_it_cannot_be_applied_yet() {
         let f = fixture().await;
-        let (_, Json(made)) = create(State(f.state.clone()), f.operator.clone(), Json(lark(None)))
-            .await
-            .expect("create");
+        let (_, Json(made)) = create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            token_shown(),
+            Json(lark(None)),
+        )
+        .await
+        .expect("create");
         // A row this version cannot read keeps the chat apps from being
         // applied.
         sqlx::query(
@@ -2399,6 +2516,7 @@ mod tests {
             State(f.state.clone()),
             f.operator.clone(),
             path("lark", "sales"),
+            token_shown(),
         )
         .await
         .expect("the new token is shown");
@@ -2423,7 +2541,7 @@ mod tests {
             .open(&kept_token.api_key_ciphertext)
             .await
             .expect("open");
-        assert_eq!(opened, given.adapter_token.as_bytes());
+        assert_eq!(opened, given.adapter_token.as_deref().unwrap().as_bytes());
         let row = repo::find(&f.state.db, "lark", "sales")
             .await
             .expect("find")
@@ -2489,9 +2607,14 @@ mod tests {
             .reload_dashboard(&f.state.db)
             .await
             .expect("reload");
-        let _ = create(State(f.state.clone()), f.operator.clone(), Json(lark(None)))
-            .await
-            .expect("create");
+        let _ = create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            token_shown(),
+            Json(lark(None)),
+        )
+        .await
+        .expect("create");
         assert!(
             f.state
                 .channel_router
@@ -2546,6 +2669,7 @@ mod tests {
                 State(f.state.clone()),
                 f.operator.clone(),
                 path("telegram", "later"),
+                token_shown(),
             )
             .await
             .map(|_| ()),
@@ -2577,6 +2701,7 @@ mod tests {
         let _ = create(
             State(f.state.clone()),
             f.operator.clone(),
+            token_shown(),
             Json(lark(Some(f.agent))),
         )
         .await
@@ -2619,7 +2744,7 @@ mod tests {
             get(state(), someone(), path("lark", "sales"))
                 .await
                 .map(|_| ()),
-            create(state(), someone(), Json(lark(None)))
+            create(state(), someone(), token_shown(), Json(lark(None)))
                 .await
                 .map(|_| ()),
             update(
@@ -2649,7 +2774,7 @@ mod tests {
             )
             .await
             .map(|_| ()),
-            regenerate_token(state(), someone(), path("lark", "sales"))
+            regenerate_token(state(), someone(), path("lark", "sales"), token_shown())
                 .await
                 .map(|_| ()),
         ];
@@ -2665,7 +2790,12 @@ mod tests {
         let attempt = |change: fn(&mut NewChatApp)| {
             let mut req = lark(None);
             change(&mut req);
-            create(State(f.state.clone()), f.operator.clone(), Json(req))
+            create(
+                State(f.state.clone()),
+                f.operator.clone(),
+                token_shown(),
+                Json(req),
+            )
         };
         for (why, r) in [
             (
@@ -2698,7 +2828,14 @@ mod tests {
         // A secret among the settings is refused by name, never echoed.
         let mut req = lark(None);
         req.settings = Some(json!({"app_id": "a", "app_secret": APP_SECRET}));
-        match create(State(f.state.clone()), f.operator.clone(), Json(req)).await {
+        match create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            token_shown(),
+            Json(req),
+        )
+        .await
+        {
             Err(ApiError::BadRequest(why)) => {
                 assert!(
                     why.contains("app_secret") && !why.contains(APP_SECRET),
@@ -2709,9 +2846,14 @@ mod tests {
         }
         assert!(repo::list(&f.state.db).await.expect("list").is_empty());
         // A secret field the kind does not have.
-        let _ = create(State(f.state.clone()), f.operator.clone(), Json(lark(None)))
-            .await
-            .expect("create");
+        let _ = create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            token_shown(),
+            Json(lark(None)),
+        )
+        .await
+        .expect("create");
         assert!(matches!(
             set_secret(
                 State(f.state.clone()),
@@ -2813,6 +2955,247 @@ mod tests {
         assert!(read.len() <= channel_router::MAX_STATUS_ERROR_BYTES);
         assert!(read.len() + 2 > channel_router::MAX_STATUS_ERROR_BYTES);
         assert_eq!(status_error("short"), "short");
+    }
+
+    fn telegram() -> NewChatApp {
+        NewChatApp {
+            channel: "telegram".into(),
+            account_id: "bot".into(),
+            agent_id: None,
+            dm_policy: DmPolicy::Allowlist,
+            allow_from: Vec::new(),
+            group_policy: GroupPolicy::Off,
+            allow_groups: Vec::new(),
+            admins: Vec::new(),
+            bot_username: None,
+            settings: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_token_is_shown_only_when_asked_for_and_the_gateway_runs_no_adapter() {
+        let f = fixture().await;
+        let (_, Json(made)) = create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            Query(ShowToken::default()),
+            Json(lark(None)),
+        )
+        .await
+        .expect("create");
+        assert_eq!(made.adapter_token, None);
+        let answer = serde_json::to_value(&made).unwrap();
+        assert!(answer.get("adapter_token").is_none(), "{answer}");
+        // Of a gateway that cannot run it, what to do instead is said.
+        let unit = made.chat_app.unit.expect("unit");
+        assert_eq!(unit.unit, "lanting-channel-lark@sales.service");
+        assert!(!unit.runs);
+        let why = unit.cannot_run.expect("why");
+        assert_eq!(why.reason, crate::channel_units::Reason::NotRoot);
+        let Json(again) = regenerate_token(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("lark", "sales"),
+            Query(ShowToken::default()),
+        )
+        .await
+        .expect("regenerate");
+        assert_eq!(again.adapter_token, None);
+        let Json(shown) = regenerate_token(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("lark", "sales"),
+            token_shown(),
+        )
+        .await
+        .expect("regenerate");
+        let token = shown.adapter_token.expect("shown");
+        assert_eq!(
+            adapter_token(&f.state, &AccountKey::new("lark", "sales")).await,
+            Some(token)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_gateway_runs_a_chat_app_s_adapter_as_its_unit_and_says_how_it_is() {
+        use crate::channel_units::tests::{Systemd, adapter_binary, running, scripted};
+        let mut f = fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let systemd = std::sync::Arc::new(std::sync::Mutex::new(Systemd {
+            installed: vec!["telegram".into()],
+            binary: adapter_binary(dir.path()),
+            ..Systemd::default()
+        }));
+        let script = scripted(std::sync::Arc::clone(&systemd));
+        f.state.channel_units = std::sync::Arc::new(running(
+            script,
+            std::sync::Arc::new(crate::channel_units::ProcFs),
+            dir.path(),
+        ));
+        let unit = "lanting-channel-telegram@bot.service";
+        let env = dir.path().join("run/channels/telegram/bot.env");
+        let key = AccountKey::new("telegram", "bot");
+        let how = || systemd.lock().unwrap().units.get(unit).cloned();
+
+        // The gateway gives the token to the instance, and shows it to no one.
+        let refused = create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            token_shown(),
+            Json(telegram()),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(ApiError::Conflict(_))),
+            "{:?}",
+            refused.map(|_| ())
+        );
+        assert!(
+            repo::find(&f.state.db, "telegram", "bot")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (_, Json(made)) = create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            Query(ShowToken::default()),
+            Json(telegram()),
+        )
+        .await
+        .expect("create");
+        assert_eq!(made.adapter_token, None);
+        crate::channel_units::reconcile(&f.state).await;
+        let token = adapter_token(&f.state, &key).await.expect("token");
+        let given = std::fs::read_to_string(&env).expect("written");
+        assert!(
+            given.contains(&format!("LANTING_ADAPTER_TOKEN=\"{token}\"\n")),
+            "{given}"
+        );
+        assert!(given.contains("LANTING_ACCOUNT_ID=\"bot\"\n"), "{given}");
+        assert_eq!(how(), Some(("active".into(), 1)));
+        let shown = view(&f.state, "telegram", "bot")
+            .await
+            .unwrap()
+            .unit
+            .expect("unit");
+        assert_eq!(shown.unit, unit);
+        assert!(shown.runs, "{shown:?}");
+        assert_eq!(shown.active_state.as_deref(), Some("active"));
+        assert_eq!(shown.sub_state.as_deref(), Some("running"));
+        assert_eq!(shown.logs, format!("journalctl -u '{unit}'"));
+        assert_eq!(shown.cannot_run, None);
+
+        // A new adapter token: shown to no one, and the instance restarted
+        // with it.
+        let refused = regenerate_token(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("telegram", "bot"),
+            token_shown(),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(ApiError::Conflict(_))),
+            "{:?}",
+            refused.map(|_| ())
+        );
+        assert_eq!(
+            adapter_token(&f.state, &key).await.as_deref(),
+            Some(token.as_str())
+        );
+        let Json(again) = regenerate_token(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("telegram", "bot"),
+            Query(ShowToken::default()),
+        )
+        .await
+        .expect("regenerate");
+        assert_eq!(again.adapter_token, None);
+        crate::channel_units::reconcile(&f.state).await;
+        let now = adapter_token(&f.state, &key).await.expect("token");
+        assert_ne!(now, token);
+        let given = std::fs::read_to_string(&env).unwrap();
+        assert!(
+            given.contains(&format!("LANTING_ADAPTER_TOKEN=\"{now}\"\n")),
+            "{given}"
+        );
+        assert_eq!(how(), Some(("active".into(), 2)));
+
+        // Paused: stopped, and what it was given removed; resumed: started.
+        pause(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("telegram", "bot"),
+        )
+        .await
+        .expect("pause");
+        crate::channel_units::reconcile(&f.state).await;
+        assert!(!env.exists());
+        assert_eq!(how().unwrap().0, "inactive");
+        let shown = view(&f.state, "telegram", "bot")
+            .await
+            .unwrap()
+            .unit
+            .expect("unit");
+        assert!(!shown.runs && shown.cannot_run.is_none(), "{shown:?}");
+        resume(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("telegram", "bot"),
+        )
+        .await
+        .expect("resume");
+        crate::channel_units::reconcile(&f.state).await;
+        assert!(env.exists());
+        assert_eq!(how().unwrap().0, "active");
+
+        // config.toml's accounts are not the gateway's to run.
+        let _ = f.state.channel_router.swap(channel_router::ChannelTables {
+            channels: [(
+                "telegram".to_string(),
+                ChannelEntry {
+                    accounts: vec![ChannelAccount {
+                        id: "bot".into(),
+                        adapter_token_ref: "secret:channel:telegram:other".into(),
+                        dm_policy: DmPolicy::Allowlist,
+                        allow_from: Vec::new(),
+                        admins: Vec::new(),
+                        bot_username: None,
+                        group_policy: GroupPolicy::Off,
+                        allow_groups: Vec::new(),
+                    }],
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        crate::channel_units::reconcile(&f.state).await;
+        assert!(!env.exists());
+        assert_eq!(how().unwrap().0, "inactive");
+        let listed = view(&f.state, "telegram", "bot").await.unwrap();
+        assert_eq!(listed.source, "config");
+        assert!(listed.unit.is_none());
+        let _ = f
+            .state
+            .channel_router
+            .swap(channel_router::ChannelTables::default());
+        crate::channel_units::reconcile(&f.state).await;
+        assert_eq!(how().unwrap().0, "active");
+
+        // Removed: stopped, its file gone.
+        delete(
+            State(f.state.clone()),
+            f.operator.clone(),
+            path("telegram", "bot"),
+        )
+        .await
+        .expect("delete");
+        crate::channel_units::reconcile(&f.state).await;
+        assert!(!env.exists());
+        assert_eq!(how().unwrap().0, "inactive");
     }
 
     /// Adapters in managed mode (issue #519), over a real WebSocket.
@@ -3058,6 +3441,7 @@ mod tests {
             let (_, Json(made)) = create(
                 State(f.state.clone()),
                 f.operator.clone(),
+                token_shown(),
                 Json(NewChatApp {
                     account_id: account.into(),
                     ..lark(Some(f.agent))
@@ -3075,7 +3459,7 @@ mod tests {
             )
             .await
             .expect("secret");
-            made.adapter_token
+            made.adapter_token.expect("shown")
         }
 
         /// A managed session of `account`, from its connection until it
@@ -3111,11 +3495,12 @@ mod tests {
             let (_, Json(made)) = create(
                 State(f.state.clone()),
                 f.operator.clone(),
+                token_shown(),
                 Json(lark(Some(f.agent))),
             )
             .await
             .expect("create");
-            let token = made.adapter_token.clone();
+            let token = made.adapter_token.clone().expect("shown");
             let set = put_secret(&f, APP_SECRET).await;
             let local = served(f.state.clone(), None).await;
             let mut said = vec![serde_json::to_string(&made.chat_app).unwrap()];
@@ -3340,6 +3725,7 @@ mod tests {
                 State(f.state.clone()),
                 f.operator.clone(),
                 path("lark", "renewed"),
+                token_shown(),
             )
             .await
             .expect("a new token");
@@ -3371,13 +3757,20 @@ mod tests {
             let (_, Json(made)) = create(
                 State(f.state.clone()),
                 f.operator.clone(),
+                token_shown(),
                 Json(lark(Some(f.agent))),
             )
             .await
             .expect("create");
             put_secret(&f, APP_SECRET).await;
             let local = served(f.state.clone(), None).await;
-            let mut adapter = opened(local, &made.adapter_token, "&managed=true", &[]).await;
+            let mut adapter = opened(
+                local,
+                made.adapter_token.as_deref().unwrap(),
+                "&managed=true",
+                &[],
+            )
+            .await;
             let first = settings(&mut adapter).await;
             put_secret(&f, ROTATED).await;
             let second = settings(&mut adapter).await;
@@ -3490,6 +3883,45 @@ mod tests {
             }
             let mut adapter = opened(local, token, "", &[]).await;
             nothing_more(&mut adapter).await;
+        }
+
+        #[tokio::test]
+        async fn over_tcp_an_adapter_the_gateway_runs_is_sent_no_secret() {
+            let mut f = fixture().await;
+            let dir = tempfile::tempdir().unwrap();
+            f.state.channel_units = std::sync::Arc::new(crate::channel_units::tests::running(
+                std::sync::Arc::new(crate::upgrade::tests::Script::default()),
+                std::sync::Arc::new(crate::channel_units::ProcFs),
+                dir.path(),
+            ));
+            let (_, Json(made)) = create(
+                State(f.state.clone()),
+                f.operator.clone(),
+                Query(ShowToken::default()),
+                Json(lark(Some(f.agent))),
+            )
+            .await
+            .expect("create");
+            assert_eq!(made.adapter_token, None);
+            put_secret(&f, APP_SECRET).await;
+            let token = adapter_token(&f.state, &AccountKey::new("lark", "sales"))
+                .await
+                .expect("token");
+            // From loopback, as a forwarder on this host would connect.
+            let local = served(f.state.clone(), None).await;
+            let mut adapter = opened(local, &token, "&managed=true", &[]).await;
+            let sent = settings(&mut adapter).await;
+            assert!(sent.secrets.is_empty());
+            let why = sent.withheld.expect("withheld");
+            assert!(why.contains("lanting-channel-lark@sales.service"), "{why}");
+            let listed = shown_when(&f, |v| v.secrets_withheld.is_some()).await;
+            assert!(
+                listed
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("secrets withheld: the gateway runs")),
+                "{listed:?}"
+            );
         }
     }
 }

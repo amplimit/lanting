@@ -1,0 +1,1614 @@
+//! The adapters of the chat apps the gateway keeps (issue #519), run by the
+//! gateway as instances of a systemd template unit:
+//! `lanting-channel-<kind>@<account>.service`, one process per account,
+//! each as a user of its own (`DynamicUser=yes`). The template and the
+//! adapter's binary are installed by root on the command line
+//! (`lanting channel install <kind>`); the gateway only starts, restarts and
+//! stops instances of it, and only those it started.
+//!
+//! What an instance is given is written by the gateway, as root, to
+//! `/run/lanting/channels/<kind>/<account>.env` (0600, in a directory only
+//! root reads), which systemd reads as root before it starts the adapter as
+//! its own user: the gateway's addresses, the chat app's channel and account,
+//! and its adapter token. An instance whose file is there is one the gateway
+//! started; it never stops, restarts or starts one whose file is not, nor any
+//! unit of config.toml's accounts.
+//!
+//! The adapters connect over the Unix socket `/run/lanting/channel.sock`,
+//! which the gateway listens on beside its TCP port. The secrets of a chat
+//! app go, over it, only to a process of the instance the gateway runs for
+//! that chat app: the peer's credentials (`SO_PEERCRED`) say which process
+//! it is, and its cgroup must be that unit's, as systemd says, and its user
+//! the one that connected. Over TCP, the secrets of a chat app whose adapter
+//! the gateway runs are never sent: a forwarder on this host can make the
+//! network look like loopback there.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde::Serialize;
+use tracing::{info, warn};
+
+use crate::AppState;
+use crate::channel_router::AccountKey;
+use crate::upgrade::Launcher;
+
+/// Where the gateway keeps what it shares with the adapters it runs.
+pub const RUNTIME_DIR: &str = "/run/lanting";
+/// Below [`RUNTIME_DIR`]: what each instance is given, by kind.
+const ENV_DIR: &str = "channels";
+/// Below [`RUNTIME_DIR`]: the socket the adapters connect to.
+const SOCKET_NAME: &str = "channel.sock";
+/// The gateway's own unit, as install.sh sets it up.
+const GATEWAY_UNIT: &str = "lanting.service";
+/// How long one `systemctl` call may take: a stop waits for the adapter to
+/// exit (the template gives it 10 seconds).
+const SYSTEMCTL_WITHIN: Duration = Duration::from_secs(30);
+/// How often the instances are looked at though nothing changed: a kind
+/// installed since is started within this.
+pub const RECONCILE_EVERY: Duration = Duration::from_secs(60);
+
+/// The unit the gateway runs the adapter of `kind`'s chat app `account` as.
+#[must_use]
+pub fn unit_name(kind: &str, account: &str) -> String {
+    format!("lanting-channel-{kind}@{}.service", escape(account))
+}
+
+/// The template unit of `kind`'s adapters.
+#[must_use]
+pub fn template_name(kind: &str) -> String {
+    format!("lanting-channel-{kind}@.service")
+}
+
+/// `text` as `systemd-escape` writes it: letters, digits, `:`, `_` and `.`
+/// (but a leading `.`) are kept, `/` becomes `-`, and anything else
+/// `\xNN`, byte by byte.
+#[must_use]
+pub fn escape(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut escaped = String::with_capacity(text.len());
+    for (i, byte) in text.bytes().enumerate() {
+        match byte {
+            b'/' => escaped.push('-'),
+            b'.' if i == 0 => {
+                let _ = write!(escaped, "\\x{byte:02x}");
+            }
+            b if b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.') => {
+                escaped.push(char::from(b));
+            }
+            b => {
+                let _ = write!(escaped, "\\x{b:02x}");
+            }
+        }
+    }
+    escaped
+}
+
+/// What to give `journalctl` to read `unit`'s log, quoted for a shell.
+#[must_use]
+pub fn logs_command(unit: &str) -> String {
+    format!("journalctl -u '{unit}'")
+}
+
+/// What `sudo` installs `kind`'s adapter with.
+fn install_command(kind: &str) -> String {
+    format!("sudo lanting channel install {kind}")
+}
+
+/// Why the gateway does not run an adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// The gateway does not run as root.
+    NotRoot,
+    /// The gateway is not the main process of the unit `lanting`.
+    NotSystemdUnit,
+    /// No template unit `lanting-channel-<kind>@.service`.
+    NotInstalled,
+    /// The template's binary is not there.
+    NoBinary,
+    /// The template's binary, or its directory, is not root's alone.
+    BinaryUnsafe,
+    /// An instance runs that the gateway did not start.
+    Foreign,
+}
+
+/// Why the gateway does not run a chat app's adapter, and what to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CannotRun {
+    pub reason: Reason,
+    pub says: String,
+    /// The command that lets the gateway run it, when there is one.
+    pub run: Option<String>,
+}
+
+impl CannotRun {
+    fn of_host(reason: Reason) -> Self {
+        let what = match reason {
+            Reason::NotRoot => "the gateway does not run as root",
+            _ => "the gateway does not run as the systemd unit lanting",
+        };
+        Self {
+            reason,
+            says: format!(
+                "{what}, so it starts no adapter: run the adapter yourself in managed mode, with \
+                 the adapter token (POST /settings/chat-apps/<kind>/<id>/token?show_token=true), \
+                 as Managed adapters in channels.md says"
+            ),
+            run: None,
+        }
+    }
+
+    fn not_installed(kind: &str) -> Self {
+        Self {
+            reason: Reason::NotInstalled,
+            says: format!(
+                "the {kind} adapter is not installed on this server (there is no unit {})",
+                template_name(kind)
+            ),
+            run: Some(install_command(kind)),
+        }
+    }
+}
+
+/// How systemd says a unit is, as `systemctl show` prints it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub id: String,
+    pub load: String,
+    pub active: String,
+    pub sub: String,
+    pub restarts: Option<u32>,
+    /// The binary of its first `ExecStart=`.
+    pub exec: Option<PathBuf>,
+}
+
+impl Shown {
+    /// Its process may run: started, starting, waiting to be restarted or
+    /// stopping.
+    fn up(&self) -> bool {
+        matches!(
+            self.active.as_str(),
+            "active" | "activating" | "deactivating" | "reloading" | "refreshing"
+        )
+    }
+
+    fn loaded(&self) -> bool {
+        self.load == "loaded"
+    }
+}
+
+/// The properties [`parse_shown`] reads.
+const SHOWN: &[&str] = &[
+    "Id",
+    "LoadState",
+    "ActiveState",
+    "SubState",
+    "NRestarts",
+    "ExecStart",
+];
+
+/// The units in what `systemctl show` printed for several, one block each,
+/// blocks apart by an empty line, by `Id`.
+#[must_use]
+pub fn parse_shown(printed: &str) -> HashMap<String, Shown> {
+    let mut units = HashMap::new();
+    for block in printed.split("\n\n") {
+        let mut shown = Shown::default();
+        for line in block.lines() {
+            let Some((name, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match name.trim() {
+                "Id" => shown.id = value.to_string(),
+                "LoadState" => shown.load = value.to_string(),
+                "ActiveState" => shown.active = value.to_string(),
+                "SubState" => shown.sub = value.to_string(),
+                "NRestarts" => shown.restarts = value.parse().ok(),
+                "ExecStart" => {
+                    shown.exec = value
+                        .split("{ path=")
+                        .nth(1)
+                        .and_then(|rest| rest.split([' ', ';']).next())
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_absolute());
+                }
+                _ => {}
+            }
+        }
+        if !shown.id.is_empty() {
+            units.insert(shown.id.clone(), shown);
+        }
+    }
+    units
+}
+
+/// Whether the binary at `path` may be run as an adapter: a file, not a
+/// link, executable, and it and its directory `owner`'s (root's), writable
+/// by no one else. Why not, when not.
+fn binary_check(path: &Path, owner: u32) -> Result<(), CannotRun> {
+    let unsafe_binary = || CannotRun {
+        reason: Reason::BinaryUnsafe,
+        says: format!(
+            "{} or its directory is not root's alone to change, so the gateway does not run it",
+            path.display()
+        ),
+        run: None,
+    };
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Err(CannotRun {
+            reason: Reason::NoBinary,
+            says: format!("the adapter's binary {} is not there", path.display()),
+            run: None,
+        });
+    };
+    let safe = |m: &std::fs::Metadata| m.uid() == owner && m.mode() & 0o022 == 0;
+    let dir_safe = path
+        .parent()
+        .and_then(|dir| std::fs::metadata(dir).ok())
+        .is_some_and(|m| safe(&m));
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.mode() & 0o111 == 0 {
+        return Err(unsafe_binary());
+    }
+    if !safe(&meta) || !dir_safe {
+        return Err(unsafe_binary());
+    }
+    Ok(())
+}
+
+/// What the gateway reads of a process in `/proc`: on another host, in
+/// tests, what they say.
+pub trait Procs: Send + Sync + std::fmt::Debug {
+    /// `/proc/<pid>/cgroup`.
+    fn cgroup(&self, pid: i32) -> Option<String>;
+    /// The effective user of `pid`, from `/proc/<pid>/status`.
+    fn euid(&self, pid: i32) -> Option<u32>;
+}
+
+/// This host's `/proc`.
+#[derive(Debug)]
+pub struct ProcFs;
+
+impl Procs for ProcFs {
+    fn cgroup(&self, pid: i32) -> Option<String> {
+        std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()
+    }
+
+    fn euid(&self, pid: i32) -> Option<u32> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    }
+}
+
+/// The cgroup systemd keeps a process in, in what `/proc/<pid>/cgroup`
+/// says: the unified hierarchy's (`0::`), or else the `name=systemd` one.
+#[must_use]
+pub fn cgroup_path(text: &str) -> Option<&str> {
+    let unified = text.lines().find_map(|line| line.strip_prefix("0::"));
+    let named = || {
+        text.lines().find_map(|line| {
+            let mut parts = line.splitn(3, ':');
+            let (_, controllers, path) = (parts.next()?, parts.next()?, parts.next()?);
+            (controllers == "name=systemd").then_some(path)
+        })
+    };
+    unified
+        .or_else(named)
+        .map(str::trim)
+        .filter(|path| path.starts_with('/'))
+}
+
+/// Who is at the other end of a connection to the gateway's socket, as the
+/// kernel said when it connected (`SO_PEERCRED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer {
+    pub pid: Option<i32>,
+    pub uid: u32,
+}
+
+impl Peer {
+    /// Of `stream`; nobody known when the kernel does not say.
+    #[must_use]
+    pub fn of(stream: &tokio::net::UnixStream) -> Self {
+        match stream.peer_cred() {
+            Ok(cred) => Self {
+                pid: cred.pid(),
+                uid: cred.uid(),
+            },
+            Err(_) => Self {
+                pid: None,
+                uid: u32::MAX,
+            },
+        }
+    }
+}
+
+impl
+    axum::extract::connect_info::Connected<
+        axum::serve::IncomingStream<'_, tokio::net::UnixListener>,
+    > for Peer
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        Self::of(stream.io())
+    }
+}
+
+/// Whether `peer` is a process of `unit`, which runs in `cgroup` as systemd
+/// says: its cgroup is that, or one below it, and its user is still the one
+/// that connected (so its pid was not taken by another process since). Why
+/// not, when not.
+pub fn check_peer(unit: &str, cgroup: &str, peer: Peer, procs: &dyn Procs) -> Result<(), String> {
+    let Some(pid) = peer.pid.filter(|pid| *pid > 0) else {
+        return Err(
+            "the kernel did not say which process is at the other end of the socket".into(),
+        );
+    };
+    if cgroup.is_empty() || !cgroup.starts_with('/') {
+        return Err(format!("{unit} does not run"));
+    }
+    let not_of = || {
+        format!(
+            "the process at the other end of the socket (pid {pid}) is not of {unit}, which the \
+             gateway runs for this chat app"
+        )
+    };
+    let text = procs.cgroup(pid).ok_or_else(not_of)?;
+    let of = cgroup_path(&text).ok_or_else(not_of)?;
+    let within = of == cgroup
+        || of
+            .strip_prefix(cgroup)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if !within {
+        return Err(not_of());
+    }
+    if procs.euid(pid) != Some(peer.uid) {
+        return Err(not_of());
+    }
+    Ok(())
+}
+
+/// A chat app whose adapter the gateway is to run, with its adapter token
+/// (`None` when it cannot be opened).
+#[derive(Debug, Clone)]
+pub struct Want {
+    pub key: AccountKey,
+    pub token: Option<String>,
+}
+
+/// What the last look at the instances found.
+#[derive(Debug, Default)]
+struct Seen {
+    /// Kinds whose adapter cannot be run, and why.
+    kinds: HashMap<String, CannotRun>,
+    /// Chat apps whose instance runs, started by someone else.
+    foreign: HashSet<AccountKey>,
+    /// What systemctl said, failing, for a chat app's instance.
+    errors: HashMap<AccountKey, String>,
+}
+
+/// One chat app's instance, as the API shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnitView {
+    /// The unit the gateway runs it as.
+    pub unit: String,
+    /// The gateway runs it.
+    pub runs: bool,
+    /// As systemd says: `ActiveState`, `SubState`, `NRestarts`.
+    pub active_state: Option<String>,
+    pub sub_state: Option<String>,
+    pub restarts: Option<u32>,
+    /// The command that shows its log.
+    pub logs: String,
+    /// What systemctl said when the gateway last started, restarted or
+    /// stopped it, failing.
+    pub error: Option<String>,
+    pub cannot_run: Option<CannotRun>,
+}
+
+/// The adapters the gateway runs.
+#[derive(Debug)]
+pub struct Units {
+    /// Why this gateway runs none, when it does not.
+    host: Option<Reason>,
+    launcher: Arc<dyn Launcher>,
+    procs: Arc<dyn Procs>,
+    /// What each instance is given: `<env_dir>/<kind>/<account>.env`.
+    env_dir: PathBuf,
+    socket: PathBuf,
+    /// The gateway's TCP address, as a WebSocket URL.
+    gateway: String,
+    /// Who must own what the gateway writes and the binaries it runs: root.
+    owner: u32,
+    reconciling: tokio::sync::Mutex<()>,
+    seen: Mutex<Seen>,
+}
+
+impl Units {
+    /// This gateway's: it runs adapters as root and the main process of the
+    /// unit `lanting`, which it asks systemd through `launcher`. `listen` is
+    /// its TCP address.
+    pub async fn detect(launcher: Arc<dyn Launcher>, listen: &str) -> Self {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        let host = if !root {
+            Some(Reason::NotRoot)
+        } else if !Path::new("/run/systemd/system").is_dir() {
+            Some(Reason::NotSystemdUnit)
+        } else {
+            let args = ["show", "-p", "MainPID", "--value", GATEWAY_UNIT].map(String::from);
+            let main = launcher
+                .run(Path::new("systemctl"), &args, SYSTEMCTL_WITHIN)
+                .await
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| {
+                    String::from_utf8_lossy(&out.stdout)
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                });
+            (main != Some(std::process::id())).then_some(Reason::NotSystemdUnit)
+        };
+        let runtime = Path::new(RUNTIME_DIR);
+        Self::new(
+            host,
+            launcher,
+            Arc::new(ProcFs),
+            (runtime.join(ENV_DIR), runtime.join(SOCKET_NAME)),
+            gateway_url(listen),
+            0,
+        )
+    }
+
+    /// Units run with `launcher` and `procs`, the files at `paths` (the
+    /// directory of what instances are given, the socket), owned by `owner`;
+    /// none when `host` says why not.
+    #[must_use]
+    pub fn new(
+        host: Option<Reason>,
+        launcher: Arc<dyn Launcher>,
+        procs: Arc<dyn Procs>,
+        (env_dir, socket): (PathBuf, PathBuf),
+        gateway: String,
+        owner: u32,
+    ) -> Self {
+        Self {
+            host,
+            launcher,
+            procs,
+            env_dir,
+            socket,
+            gateway,
+            owner,
+            reconciling: tokio::sync::Mutex::new(()),
+            seen: Mutex::default(),
+        }
+    }
+
+    /// Why this gateway runs no adapter, when it does not.
+    #[must_use]
+    pub fn host_reason(&self) -> Option<Reason> {
+        self.host
+    }
+
+    /// The socket the adapters connect to.
+    #[must_use]
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the gateway runs, or is about to run, the adapter of the chat
+    /// app `key` (one it keeps and runs now): so its secrets go to nothing
+    /// but that instance. A kind not looked at yet is taken as installed.
+    #[must_use]
+    pub fn runs(&self, key: &AccountKey) -> bool {
+        if self.host.is_some() {
+            return false;
+        }
+        let seen = self.seen();
+        !seen.kinds.contains_key(&key.channel) && !seen.foreign.contains(key)
+    }
+
+    /// Whether the gateway would run the adapter of `key`, as systemd says
+    /// now of its kind: it runs adapters, and the kind is installed. Taken
+    /// as so when systemd cannot be asked.
+    pub async fn may_run(&self, key: &AccountKey) -> bool {
+        if self.host.is_some() {
+            return false;
+        }
+        let unit = unit_name(&key.channel, &key.account_id);
+        match self.show(std::slice::from_ref(&unit)).await {
+            Some(shown) => self.kind_check(&key.channel, shown.get(&unit)).is_none(),
+            None => true,
+        }
+    }
+
+    /// Where what the instance of `key` is given is written.
+    fn env_path(&self, key: &AccountKey) -> PathBuf {
+        self.env_dir
+            .join(&key.channel)
+            .join(format!("{}.env", key.account_id))
+    }
+
+    /// What the instance of `key` is given, with `token`.
+    fn env_text(&self, key: &AccountKey, token: &str) -> String {
+        crate::upgrade::env_file_text(&[
+            ("LANTING_MANAGED".into(), "1".into()),
+            ("LANTING_CHANNEL_ID".into(), key.channel.clone()),
+            ("LANTING_ACCOUNT_ID".into(), key.account_id.clone()),
+            (
+                "LANTING_GATEWAY_SOCKET".into(),
+                self.socket.to_string_lossy().into_owned(),
+            ),
+            ("LANTING_GATEWAY".into(), self.gateway.clone()),
+            ("LANTING_ADAPTER_TOKEN".into(), token.to_string()),
+        ])
+    }
+
+    /// The chat apps an instance was started for: those whose file is in
+    /// the gateway's directory, of a kind and id the gateway could have
+    /// written.
+    fn ours(&self) -> Vec<AccountKey> {
+        let mut ours = Vec::new();
+        let Ok(kinds) = std::fs::read_dir(&self.env_dir) else {
+            return ours;
+        };
+        for kind in kinds.flatten() {
+            let Some(channel) = kind.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !plain_name(&channel) || !kind.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(kind.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let name = file.file_name();
+                let Some(account) = name.to_str().and_then(|n| n.strip_suffix(".env")) else {
+                    continue;
+                };
+                if plain_name(account) {
+                    ours.push(AccountKey::new(&channel, account));
+                }
+            }
+        }
+        ours.sort_by(|a, b| (&a.channel, &a.account_id).cmp(&(&b.channel, &b.account_id)));
+        ours
+    }
+
+    /// Write `text` for `key`'s instance; whether it changed what was
+    /// there. The directories are made as they must be: the gateway's
+    /// runtime directory open to all (the socket is in it), the rest root's
+    /// alone.
+    fn write_env(&self, key: &AccountKey, text: &str) -> std::io::Result<bool> {
+        let path = self.env_path(key);
+        if std::fs::read_to_string(&path).is_ok_and(|was| was == text) {
+            return Ok(false);
+        }
+        if let Some(runtime) = self.env_dir.parent() {
+            own_dir(runtime, 0o755, self.owner)?;
+        }
+        own_dir(&self.env_dir, 0o700, self.owner)?;
+        crate::upgrade::write_whole(&path, text, self.owner)?;
+        Ok(true)
+    }
+
+    async fn systemctl(&self, args: &[&str]) -> Result<String, String> {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        match self
+            .launcher
+            .run(Path::new("systemctl"), &args, SYSTEMCTL_WITHIN)
+            .await
+        {
+            Ok(out) if out.status.success() => {
+                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            }
+            Ok(out) => {
+                let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                Err(if said.is_empty() {
+                    format!("systemctl {} ended with {}", args.join(" "), out.status)
+                } else {
+                    said
+                })
+            }
+            Err(e) => Err(format!("systemctl {} gave no answer: {e}", args.join(" "))),
+        }
+    }
+
+    /// How systemd says `units` are; `None` when it cannot be asked.
+    async fn show(&self, units: &[String]) -> Option<HashMap<String, Shown>> {
+        if units.is_empty() {
+            return Some(HashMap::new());
+        }
+        let mut args = vec!["show"];
+        for property in SHOWN {
+            args.extend(["-p", property]);
+        }
+        args.extend(units.iter().map(String::as_str));
+        match self.systemctl(&args).await {
+            Ok(printed) => Some(parse_shown(&printed)),
+            Err(e) => {
+                warn!(error = %e, "could not ask systemd how the chat apps' adapters are");
+                None
+            }
+        }
+    }
+
+    /// Why `kind`'s adapter cannot be run, as systemd shows its instance.
+    fn kind_check(&self, kind: &str, shown: Option<&Shown>) -> Option<CannotRun> {
+        let Some(shown) = shown.filter(|s| s.loaded()) else {
+            return Some(CannotRun::not_installed(kind));
+        };
+        let Some(binary) = &shown.exec else {
+            return Some(CannotRun::not_installed(kind));
+        };
+        binary_check(binary, self.owner).err().map(|mut why| {
+            why.run = Some(install_command(kind));
+            why
+        })
+    }
+
+    /// Run the adapters of `wants` and only those: of each, the instance is
+    /// given what it needs and started, or restarted when what it is given
+    /// changed (a new adapter token); an instance the gateway started for a
+    /// chat app not wanted (paused, removed, config.toml's now) is stopped
+    /// and its file removed. Units the gateway did not start are left alone.
+    pub async fn reconcile_with(&self, wants: &[Want]) {
+        if self.host.is_some() {
+            return;
+        }
+        let _reconciling = self.reconciling.lock().await;
+        let ours = self.ours();
+        let wanted: HashSet<&AccountKey> = wants.iter().map(|w| &w.key).collect();
+        let mut names: Vec<String> = wants
+            .iter()
+            .map(|w| &w.key)
+            .chain(ours.iter())
+            .map(|k| unit_name(&k.channel, &k.account_id))
+            .collect();
+        names.sort();
+        names.dedup();
+        let Some(shown) = self.show(&names).await else {
+            return;
+        };
+        let mut kinds: BTreeMap<String, Option<CannotRun>> = BTreeMap::new();
+        let mut foreign = HashSet::new();
+        let mut errors = HashMap::new();
+        for want in wants {
+            let key = &want.key;
+            let unit = unit_name(&key.channel, &key.account_id);
+            let now = shown.get(&unit);
+            let cannot = kinds
+                .entry(key.channel.clone())
+                .or_insert_with(|| self.kind_check(&key.channel, now))
+                .clone();
+            if let Some(why) = cannot {
+                warn!(channel = %key.channel, account = %key.account_id, reason = %why.says, "not running a chat app's adapter");
+                continue;
+            }
+            let up = now.is_some_and(Shown::up);
+            let is_ours = ours.contains(key);
+            if up && !is_ours {
+                warn!(channel = %key.channel, account = %key.account_id, %unit, "a chat app's adapter runs, started by someone else; the gateway leaves it alone");
+                foreign.insert(key.clone());
+                continue;
+            }
+            let Some(token) = &want.token else {
+                errors.insert(
+                    key.clone(),
+                    "the chat app's adapter token could not be opened".to_string(),
+                );
+                continue;
+            };
+            let changed = match self.write_env(key, &self.env_text(key, token)) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    warn!(channel = %key.channel, account = %key.account_id, error = %e, "could not write what a chat app's adapter is given");
+                    errors.insert(key.clone(), format!("could not write its environment: {e}"));
+                    continue;
+                }
+            };
+            let done = if up && changed {
+                info!(channel = %key.channel, account = %key.account_id, %unit, "restarting a chat app's adapter with what it is given now");
+                self.systemctl(&["restart", unit.as_str()]).await
+            } else if up {
+                Ok(String::new())
+            } else {
+                if now.is_some_and(|s| s.active == "failed") {
+                    let _ = self.systemctl(&["reset-failed", unit.as_str()]).await;
+                }
+                info!(channel = %key.channel, account = %key.account_id, %unit, "starting a chat app's adapter");
+                self.systemctl(&["start", unit.as_str()]).await
+            };
+            if let Err(e) = done {
+                warn!(channel = %key.channel, account = %key.account_id, %unit, error = %e, "systemd did not start a chat app's adapter");
+                errors.insert(key.clone(), e);
+            }
+        }
+        for key in ours.iter().filter(|k| !wanted.contains(k)) {
+            let unit = unit_name(&key.channel, &key.account_id);
+            info!(channel = %key.channel, account = %key.account_id, %unit, "stopping the adapter of a chat app no longer run");
+            match self.systemctl(&["stop", unit.as_str()]).await {
+                Ok(_) => {
+                    if let Err(e) = crate::upgrade::remove_whole(&self.env_path(key), self.owner) {
+                        warn!(channel = %key.channel, account = %key.account_id, error = %e, "could not remove what a stopped adapter was given");
+                    }
+                }
+                // Its file stays, so it is stopped at the next look.
+                Err(e) => {
+                    warn!(channel = %key.channel, account = %key.account_id, %unit, error = %e, "systemd did not stop a chat app's adapter");
+                    errors.insert(key.clone(), e);
+                }
+            }
+        }
+        *self.seen() = Seen {
+            kinds: kinds
+                .into_iter()
+                .filter_map(|(kind, why)| why.map(|why| (kind, why)))
+                .collect(),
+            foreign,
+            errors,
+        };
+    }
+
+    /// How the instances of `keys` are now, as the API shows them; `wanted`
+    /// says of each whether the gateway is to run it (it is not paused, nor
+    /// config.toml's).
+    pub async fn views(&self, keys: &[(AccountKey, bool)]) -> HashMap<AccountKey, UnitView> {
+        let names: Vec<String> = keys
+            .iter()
+            .map(|(k, _)| unit_name(&k.channel, &k.account_id))
+            .collect();
+        let shown = match self.host {
+            Some(_) => None,
+            None => self.show(&names).await,
+        };
+        let ours: HashSet<AccountKey> = self.ours().into_iter().collect();
+        let seen = self.seen();
+        keys.iter()
+            .zip(names)
+            .map(|((key, wanted), unit)| {
+                let now = shown.as_ref().and_then(|s| s.get(&unit));
+                let cannot_run = match self.host {
+                    Some(reason) => Some(CannotRun::of_host(reason)),
+                    None if shown.is_none() => None,
+                    None => self.kind_check(&key.channel, now).or_else(|| {
+                        (now.is_some_and(Shown::up) && !ours.contains(key)).then(|| CannotRun {
+                            reason: Reason::Foreign,
+                            says: format!(
+                                "{unit} runs, but the gateway did not start it, so it leaves it \
+                                 alone; stop it to have the gateway run the adapter"
+                            ),
+                            run: Some(format!("sudo systemctl stop '{unit}'")),
+                        })
+                    }),
+                };
+                let view = UnitView {
+                    runs: *wanted && cannot_run.is_none() && self.host.is_none() && shown.is_some(),
+                    active_state: now.map(|s| s.active.clone()),
+                    sub_state: now.map(|s| s.sub.clone()),
+                    restarts: now.and_then(|s| s.restarts),
+                    logs: logs_command(&unit),
+                    error: seen.errors.get(key).cloned(),
+                    cannot_run: cannot_run.filter(|_| *wanted),
+                    unit,
+                };
+                (key.clone(), view)
+            })
+            .collect()
+    }
+
+    /// Whether `peer`, connected to the gateway's socket, is a process of the
+    /// instance the gateway runs for `key`, as [`check_peer`] tells; why
+    /// not, when not.
+    pub async fn instance_peer(&self, key: &AccountKey, peer: Peer) -> Result<(), String> {
+        let unit = unit_name(&key.channel, &key.account_id);
+        if self.host.is_some() {
+            return Err("the gateway runs no adapter here".into());
+        }
+        let cgroup = self
+            .systemctl(&["show", "-p", "ControlGroup", "--value", unit.as_str()])
+            .await
+            .map_err(|e| format!("systemd did not say where {unit} runs: {e}"))?;
+        check_peer(&unit, cgroup.trim(), peer, self.procs.as_ref())
+    }
+
+    /// The socket the adapters connect to, listened on: made anew, in the
+    /// gateway's runtime directory (root's, open to all), anyone may
+    /// connect (what lets an adapter in is its token).
+    ///
+    /// # Errors
+    ///
+    /// The directory is not root's, or the socket cannot be made.
+    pub fn listen(&self) -> std::io::Result<tokio::net::UnixListener> {
+        if let Some(dir) = self.socket.parent() {
+            own_dir(dir, 0o755, self.owner)?;
+        }
+        match std::fs::symlink_metadata(&self.socket) {
+            Ok(meta) if std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()) => {
+                std::fs::remove_file(&self.socket)?;
+            }
+            Ok(_) => {
+                return Err(std::io::Error::other(format!(
+                    "{} is there and is not a socket",
+                    self.socket.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let listener = tokio::net::UnixListener::bind(&self.socket)?;
+        std::fs::set_permissions(&self.socket, std::fs::Permissions::from_mode(0o666))?;
+        Ok(listener)
+    }
+}
+
+/// `dir`, made with `mode` if it is not there; there, it must be a
+/// directory (not a link) of `owner`'s, and is given `mode`.
+fn own_dir(dir: &Path, mode: u32, owner: u32) -> std::io::Result<()> {
+    match std::fs::DirBuilder::new().mode(mode).create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let open = crate::upgrade::open_own_dir(dir, owner)?;
+    if open.metadata()?.mode() & 0o7777 != mode {
+        open.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+/// A kind or an account id as the gateway names files after: lowercase
+/// letters, digits, `-` and `_`, not starting with `-`.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// The gateway's TCP address `listen` as the WebSocket URL an adapter on
+/// this host reaches it at: an unspecified address is loopback.
+#[must_use]
+pub fn gateway_url(listen: &str) -> String {
+    match listen.parse::<std::net::SocketAddr>() {
+        Ok(mut addr) => {
+            if addr.ip().is_unspecified() {
+                addr.set_ip(match addr {
+                    std::net::SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                    std::net::SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+                });
+            }
+            format!("ws://{addr}")
+        }
+        Err(_) => format!("ws://{listen}"),
+    }
+}
+
+/// Run the adapters of the chat apps the gateway keeps as the tables say
+/// now ([`Units::reconcile_with`]).
+pub async fn reconcile(state: &AppState) {
+    let units = &state.channel_units;
+    if units.host_reason().is_some() {
+        return;
+    }
+    let tables = state.channel_router.tables();
+    let mut keys: Vec<&AccountKey> = tables
+        .from_dashboard
+        .keys()
+        .filter(|k| crate::api::chat_apps::is_kind(&k.channel))
+        .collect();
+    keys.sort_by(|a, b| (&a.channel, &a.account_id).cmp(&(&b.channel, &b.account_id)));
+    let mut wants = Vec::with_capacity(keys.len());
+    for key in keys {
+        wants.push(Want {
+            key: key.clone(),
+            token: crate::api::chat_apps::adapter_token(state, key).await,
+        });
+    }
+    units.reconcile_with(&wants).await;
+}
+
+/// Look at the instances at once, then whenever the tables change, and
+/// every [`RECONCILE_EVERY`] though they do not.
+pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Some(reason) = state.channel_units.host_reason() {
+            info!(
+                ?reason,
+                "the gateway runs no chat app's adapter: {}",
+                CannotRun::of_host(reason).says
+            );
+            return;
+        }
+        let changes = state.channel_router.changes();
+        loop {
+            reconcile(&state).await;
+            tokio::select! {
+                () = changes.notified() => {}
+                () = tokio::time::sleep(RECONCILE_EVERY) => {}
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+impl Units {
+    /// Units that run nothing, for tests that do not look at them.
+    pub(crate) fn idle() -> Self {
+        Self::new(
+            Some(Reason::NotRoot),
+            Arc::new(crate::upgrade::tests::Script::default()),
+            Arc::new(ProcFs),
+            (
+                PathBuf::from("/nonexistent/lanting/channels"),
+                PathBuf::from("/nonexistent/lanting/channel.sock"),
+            ),
+            "ws://127.0.0.1:8080".into(),
+            0,
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use crate::upgrade::tests::Script;
+
+    /// systemd as tests see it: the units there, with how each is, changed
+    /// by start, restart and stop as systemd would; a template is there for
+    /// the kinds in `installed`, its binary `binary`.
+    #[derive(Debug, Default)]
+    pub(crate) struct Systemd {
+        pub(crate) installed: Vec<String>,
+        pub(crate) binary: PathBuf,
+        /// By unit: ActiveState, and how often it was started.
+        pub(crate) units: HashMap<String, (String, u32)>,
+        /// Units whose start fails.
+        pub(crate) failing: HashSet<String>,
+        pub(crate) cgroup: HashMap<String, String>,
+    }
+
+    impl Systemd {
+        fn kind_of(unit: &str) -> Option<&str> {
+            unit.strip_prefix("lanting-channel-")?.split('@').next()
+        }
+
+        fn answer(&mut self, args: &str) -> (i32, String, String) {
+            let words: Vec<&str> = args.split(' ').collect();
+            match words.first().copied() {
+                Some("show") if words.contains(&"ControlGroup") => {
+                    let unit = words.last().copied().unwrap_or_default();
+                    (
+                        0,
+                        self.cgroup.get(unit).cloned().unwrap_or_default(),
+                        String::new(),
+                    )
+                }
+                Some("show") => {
+                    let units = words.iter().skip(1).filter(|w| w.ends_with(".service"));
+                    let blocks: Vec<String> = units
+                        .map(|unit| {
+                            let installed = Self::kind_of(unit)
+                                .is_some_and(|k| self.installed.iter().any(|i| i == k));
+                            let (active, starts) = self
+                                .units
+                                .get(*unit)
+                                .cloned()
+                                .unwrap_or_else(|| ("inactive".into(), 0));
+                            let sub = if active == "active" {
+                                "running"
+                            } else {
+                                "dead"
+                            };
+                            let load = if installed { "loaded" } else { "not-found" };
+                            let exec = if installed {
+                                format!(
+                                    "{{ path={} ; argv[]={} ; ignore_errors=no }}",
+                                    self.binary.display(),
+                                    self.binary.display()
+                                )
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "Id={unit}\nLoadState={load}\nActiveState={active}\n\
+                                 SubState={sub}\nNRestarts={starts}\nExecStart={exec}\n"
+                            )
+                        })
+                        .collect();
+                    (0, blocks.join("\n"), String::new())
+                }
+                Some(verb @ ("start" | "restart")) => {
+                    let unit = words[1];
+                    let installed =
+                        Self::kind_of(unit).is_some_and(|k| self.installed.iter().any(|i| i == k));
+                    if !installed {
+                        return (5, String::new(), format!("Unit {unit} not found."));
+                    }
+                    if self.failing.contains(unit) {
+                        self.units.insert(unit.into(), ("failed".into(), 0));
+                        return (1, String::new(), format!("Job for {unit} failed."));
+                    }
+                    let entry = self
+                        .units
+                        .entry(unit.into())
+                        .or_insert_with(|| ("inactive".into(), 0));
+                    if verb == "restart" || entry.0 != "active" {
+                        entry.1 += 1;
+                    }
+                    entry.0 = "active".into();
+                    (0, String::new(), String::new())
+                }
+                Some("stop") => {
+                    if let Some(entry) = self.units.get_mut(words[1]) {
+                        entry.0 = "inactive".into();
+                    }
+                    (0, String::new(), String::new())
+                }
+                Some("reset-failed") => {
+                    if let Some(entry) = self.units.get_mut(words[1]) {
+                        entry.0 = "inactive".into();
+                    }
+                    (0, String::new(), String::new())
+                }
+                _ => (1, String::new(), format!("unexpected systemctl {args}")),
+            }
+        }
+    }
+
+    /// A launcher answering as `systemd` says, and the calls made.
+    pub(crate) fn scripted(systemd: Arc<Mutex<Systemd>>) -> Arc<Script> {
+        Arc::new(Script::answering(move |program, args| {
+            if program != "systemctl" {
+                return (1, String::new(), format!("no {program} here"));
+            }
+            systemd.lock().unwrap().answer(args)
+        }))
+    }
+
+    /// A binary root would install, owned by whoever runs the test, in a
+    /// directory only they write.
+    pub(crate) fn adapter_binary(dir: &Path) -> PathBuf {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = bin.join("lanting-channel-telegram");
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    pub(crate) fn me() -> u32 {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        unsafe { libc::getuid() }
+    }
+
+    /// Units that run adapters with `launcher`, writing below `dir`.
+    pub(crate) fn running(launcher: Arc<Script>, procs: Arc<dyn Procs>, dir: &Path) -> Units {
+        let runtime = dir.join("run");
+        Units::new(
+            None,
+            launcher,
+            procs,
+            (runtime.join("channels"), runtime.join("channel.sock")),
+            gateway_url("0.0.0.0:8080"),
+            me(),
+        )
+    }
+
+    fn want(channel: &str, account: &str, token: &str) -> Want {
+        Want {
+            key: AccountKey::new(channel, account),
+            token: Some(token.into()),
+        }
+    }
+
+    fn verbs(script: &Script) -> Vec<String> {
+        script
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, args)| args.first().is_some_and(|a| a != "show"))
+            .map(|(_, args)| args.join(" "))
+            .collect()
+    }
+
+    fn forget_calls(script: &Script) {
+        script.calls.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn names_are_as_systemd_escapes_them() {
+        assert_eq!(
+            unit_name("telegram", "sales"),
+            "lanting-channel-telegram@sales.service"
+        );
+        assert_eq!(
+            unit_name("lark", "eu-bot_2"),
+            "lanting-channel-lark@eu\\x2dbot_2.service"
+        );
+        assert_eq!(escape("a/b.c:d"), "a-b.c:d");
+        assert_eq!(escape(".x y"), "\\x2ex\\x20y");
+        assert_eq!(
+            logs_command(&unit_name("lark", "eu-bot")),
+            "journalctl -u 'lanting-channel-lark@eu\\x2dbot.service'"
+        );
+        assert_eq!(template_name("discord"), "lanting-channel-discord@.service");
+        assert_eq!(gateway_url("0.0.0.0:8080"), "ws://127.0.0.1:8080");
+        assert_eq!(gateway_url("[::]:9"), "ws://[::1]:9");
+        assert_eq!(gateway_url("127.0.0.1:18080"), "ws://127.0.0.1:18080");
+    }
+
+    #[test]
+    fn several_units_are_read_from_one_show() {
+        let printed = "Id=lanting-channel-lark@a.service\nLoadState=loaded\nActiveState=active\n\
+                       SubState=running\nNRestarts=3\nExecStart={ path=/usr/local/bin/lanting-channel-lark ; \
+                       argv[]=/usr/local/bin/lanting-channel-lark ; ignore_errors=no }\n\n\
+                       Id=lanting-channel-lark@b.service\nLoadState=not-found\nActiveState=inactive\n\
+                       SubState=dead\nNRestarts=0\nExecStart=\n";
+        let shown = parse_shown(printed);
+        let a = &shown["lanting-channel-lark@a.service"];
+        assert!(a.loaded() && a.up());
+        assert_eq!(a.restarts, Some(3));
+        assert_eq!(
+            a.exec.as_deref(),
+            Some(Path::new("/usr/local/bin/lanting-channel-lark"))
+        );
+        let b = &shown["lanting-channel-lark@b.service"];
+        assert!(!b.loaded() && !b.up());
+        assert_eq!(b.exec, None);
+    }
+
+    #[tokio::test]
+    async fn the_gateway_runs_the_chat_apps_it_wants_and_only_the_units_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let systemd = Arc::new(Mutex::new(Systemd {
+            installed: vec!["telegram".into()],
+            binary: adapter_binary(dir.path()),
+            ..Systemd::default()
+        }));
+        // Someone else's instance, of an account the gateway does not keep.
+        systemd
+            .lock()
+            .unwrap()
+            .units
+            .insert(unit_name("telegram", "by-hand"), ("active".into(), 1));
+        let script = scripted(Arc::clone(&systemd));
+        let units = running(Arc::clone(&script), Arc::new(ProcFs), dir.path());
+        let sales = AccountKey::new("telegram", "sales");
+        let sales_unit = unit_name("telegram", "sales");
+
+        // Started, with what it needs written root's alone.
+        units
+            .reconcile_with(&[want("telegram", "sales", "token-one")])
+            .await;
+        assert_eq!(verbs(&script), [format!("start {sales_unit}")]);
+        let env = units.env_path(&sales);
+        assert_eq!(env, dir.path().join("run/channels/telegram/sales.env"));
+        let text = std::fs::read_to_string(&env).unwrap();
+        let socket = dir.path().join("run/channel.sock");
+        assert_eq!(
+            text,
+            format!(
+                "LANTING_MANAGED=\"1\"\nLANTING_CHANNEL_ID=\"telegram\"\n\
+                 LANTING_ACCOUNT_ID=\"sales\"\nLANTING_GATEWAY_SOCKET=\"{}\"\n\
+                 LANTING_GATEWAY=\"ws://127.0.0.1:8080\"\nLANTING_ADAPTER_TOKEN=\"token-one\"\n",
+                socket.display()
+            )
+        );
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+        assert_eq!(mode(&env), 0o600);
+        assert_eq!(mode(env.parent().unwrap()), 0o700);
+        assert_eq!(mode(&dir.path().join("run/channels")), 0o700);
+        assert_eq!(mode(&dir.path().join("run")), 0o755);
+        assert!(units.runs(&sales));
+
+        // Nothing changed: nothing done.
+        forget_calls(&script);
+        units
+            .reconcile_with(&[want("telegram", "sales", "token-one")])
+            .await;
+        assert!(verbs(&script).is_empty(), "{:?}", verbs(&script));
+
+        // A new adapter token: written and restarted.
+        units
+            .reconcile_with(&[want("telegram", "sales", "token-two")])
+            .await;
+        assert_eq!(verbs(&script), [format!("restart {sales_unit}")]);
+        assert!(
+            std::fs::read_to_string(&env)
+                .unwrap()
+                .contains("LANTING_ADAPTER_TOKEN=\"token-two\"")
+        );
+
+        // Stopped by hand: started again at the next look.
+        systemd
+            .lock()
+            .unwrap()
+            .units
+            .insert(sales_unit.clone(), ("failed".into(), 2));
+        forget_calls(&script);
+        units
+            .reconcile_with(&[want("telegram", "sales", "token-two")])
+            .await;
+        assert_eq!(
+            verbs(&script),
+            [
+                format!("reset-failed {sales_unit}"),
+                format!("start {sales_unit}")
+            ]
+        );
+
+        // No longer wanted (paused, removed): stopped, its file removed.
+        // The instance someone else started is never touched.
+        forget_calls(&script);
+        units.reconcile_with(&[]).await;
+        assert_eq!(verbs(&script), [format!("stop {sales_unit}")]);
+        assert!(!env.exists());
+        assert_eq!(
+            systemd.lock().unwrap().units[&unit_name("telegram", "by-hand")].0,
+            "active"
+        );
+        forget_calls(&script);
+        units.reconcile_with(&[]).await;
+        assert!(verbs(&script).is_empty(), "{:?}", verbs(&script));
+        let all = script.calls.lock().unwrap().clone();
+        assert!(
+            all.iter()
+                .all(|(_, args)| !args.join(" ").contains("by\\x2dhand")),
+            "{all:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_instance_someone_else_started_is_left_alone_and_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let systemd = Arc::new(Mutex::new(Systemd {
+            installed: vec!["telegram".into()],
+            binary: adapter_binary(dir.path()),
+            ..Systemd::default()
+        }));
+        let unit = unit_name("telegram", "shared");
+        systemd
+            .lock()
+            .unwrap()
+            .units
+            .insert(unit.clone(), ("active".into(), 1));
+        let script = scripted(Arc::clone(&systemd));
+        let units = running(Arc::clone(&script), Arc::new(ProcFs), dir.path());
+        let key = AccountKey::new("telegram", "shared");
+
+        units
+            .reconcile_with(&[want("telegram", "shared", "t")])
+            .await;
+        assert!(verbs(&script).is_empty(), "{:?}", verbs(&script));
+        assert!(!units.env_path(&key).exists());
+        assert!(!units.runs(&key), "its secrets are not held back for it");
+        let views = units.views(&[(key.clone(), true)]).await;
+        let view = &views[&key];
+        assert!(!view.runs);
+        assert_eq!(view.active_state.as_deref(), Some("active"));
+        let why = view.cannot_run.as_ref().expect("said");
+        assert_eq!(why.reason, Reason::Foreign);
+        assert_eq!(
+            why.run.as_deref(),
+            Some(format!("sudo systemctl stop '{unit}'").as_str())
+        );
+
+        // Once it is stopped, the gateway runs it.
+        systemd
+            .lock()
+            .unwrap()
+            .units
+            .insert(unit.clone(), ("inactive".into(), 1));
+        units
+            .reconcile_with(&[want("telegram", "shared", "t")])
+            .await;
+        assert_eq!(verbs(&script), [format!("start {unit}")]);
+        assert!(units.runs(&key));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_started_where_the_adapter_is_not_installed_and_the_command_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = adapter_binary(dir.path());
+        let systemd = Arc::new(Mutex::new(Systemd {
+            installed: Vec::new(),
+            binary: binary.clone(),
+            ..Systemd::default()
+        }));
+        let script = scripted(Arc::clone(&systemd));
+        let units = running(Arc::clone(&script), Arc::new(ProcFs), dir.path());
+        let key = AccountKey::new("telegram", "sales");
+        assert!(units.runs(&key), "taken as installed until looked at");
+        assert!(!units.may_run(&key).await, "systemd says it is not");
+
+        units
+            .reconcile_with(&[want("telegram", "sales", "t")])
+            .await;
+        assert!(verbs(&script).is_empty(), "{:?}", verbs(&script));
+        assert!(!units.env_path(&key).exists());
+        assert!(!units.runs(&key));
+        let views = units.views(&[(key.clone(), true)]).await;
+        let why = views[&key].cannot_run.clone().expect("said");
+        assert_eq!(why.reason, Reason::NotInstalled);
+        assert_eq!(
+            why.run.as_deref(),
+            Some("sudo lanting channel install telegram")
+        );
+        assert!(
+            why.says.contains("lanting-channel-telegram@.service"),
+            "{}",
+            why.says
+        );
+
+        // Installed, but its binary is anyone's to change: not run.
+        systemd.lock().unwrap().installed = vec!["telegram".into()];
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o777)).unwrap();
+        units
+            .reconcile_with(&[want("telegram", "sales", "t")])
+            .await;
+        assert!(verbs(&script).is_empty(), "{:?}", verbs(&script));
+        let views = units.views(&[(key.clone(), true)]).await;
+        let why = views[&key].cannot_run.clone().expect("said");
+        assert_eq!(why.reason, Reason::BinaryUnsafe);
+        assert_eq!(
+            why.run.as_deref(),
+            Some("sudo lanting channel install telegram")
+        );
+
+        // Its binary gone.
+        std::fs::remove_file(&binary).unwrap();
+        units
+            .reconcile_with(&[want("telegram", "sales", "t")])
+            .await;
+        let views = units.views(&[(key.clone(), true)]).await;
+        assert_eq!(
+            views[&key].cannot_run.clone().unwrap().reason,
+            Reason::NoBinary
+        );
+
+        // Installed as root would: started.
+        adapter_binary(dir.path());
+        units
+            .reconcile_with(&[want("telegram", "sales", "t")])
+            .await;
+        assert_eq!(
+            verbs(&script),
+            [format!("start {}", unit_name("telegram", "sales"))]
+        );
+        let views = units.views(&[(key.clone(), true)]).await;
+        let view = &views[&key];
+        assert!(view.runs && view.cannot_run.is_none());
+        assert!(units.runs(&key) && units.may_run(&key).await);
+        assert_eq!(view.active_state.as_deref(), Some("active"));
+        assert_eq!(view.sub_state.as_deref(), Some("running"));
+        assert_eq!(view.restarts, Some(1));
+        // A paused one is not said to be runnable or not.
+        let views = units.views(&[(key.clone(), false)]).await;
+        assert!(!views[&key].runs && views[&key].cannot_run.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_start_systemd_refuses_is_shown_and_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let systemd = Arc::new(Mutex::new(Systemd {
+            installed: vec!["telegram".into()],
+            binary: adapter_binary(dir.path()),
+            ..Systemd::default()
+        }));
+        let unit = unit_name("telegram", "sales");
+        systemd.lock().unwrap().failing.insert(unit.clone());
+        let script = scripted(Arc::clone(&systemd));
+        let units = running(Arc::clone(&script), Arc::new(ProcFs), dir.path());
+        let key = AccountKey::new("telegram", "sales");
+
+        units
+            .reconcile_with(&[want("telegram", "sales", "t")])
+            .await;
+        let views = units.views(&[(key.clone(), true)]).await;
+        assert_eq!(
+            views[&key].error.as_deref(),
+            Some(format!("Job for {unit} failed.").as_str())
+        );
+        assert_eq!(views[&key].active_state.as_deref(), Some("failed"));
+
+        systemd.lock().unwrap().failing.clear();
+        forget_calls(&script);
+        units
+            .reconcile_with(&[want("telegram", "sales", "t")])
+            .await;
+        assert_eq!(
+            verbs(&script),
+            [format!("reset-failed {unit}"), format!("start {unit}")]
+        );
+        let views = units.views(&[(key.clone(), true)]).await;
+        assert_eq!(views[&key].error, None);
+    }
+
+    #[tokio::test]
+    async fn a_gateway_not_root_runs_nothing_and_says_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let systemd = Arc::new(Mutex::new(Systemd {
+            installed: vec!["telegram".into()],
+            binary: adapter_binary(dir.path()),
+            ..Systemd::default()
+        }));
+        let script = scripted(Arc::clone(&systemd));
+        let runtime = dir.path().join("run");
+        for reason in [Reason::NotRoot, Reason::NotSystemdUnit] {
+            let units = Units::new(
+                Some(reason),
+                script.clone(),
+                Arc::new(ProcFs),
+                (runtime.join("channels"), runtime.join("channel.sock")),
+                gateway_url("127.0.0.1:8080"),
+                me(),
+            );
+            let key = AccountKey::new("telegram", "sales");
+            units
+                .reconcile_with(&[want("telegram", "sales", "t")])
+                .await;
+            assert!(script.calls.lock().unwrap().is_empty());
+            assert!(!runtime.exists());
+            assert!(!units.runs(&key) && !units.may_run(&key).await);
+            let views = units.views(&[(key.clone(), true)]).await;
+            let why = views[&key].cannot_run.clone().expect("said");
+            assert_eq!(why.reason, reason);
+            assert!(why.says.contains("show_token=true"), "{}", why.says);
+            assert!(!views[&key].runs);
+            assert!(
+                units
+                    .instance_peer(
+                        &key,
+                        Peer {
+                            pid: Some(1),
+                            uid: 0
+                        }
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    /// `/proc` as told: each pid's cgroup file and user.
+    #[derive(Debug, Default)]
+    struct Told(HashMap<i32, (String, u32)>);
+
+    impl Procs for Told {
+        fn cgroup(&self, pid: i32) -> Option<String> {
+            self.0.get(&pid).map(|(c, _)| c.clone())
+        }
+
+        fn euid(&self, pid: i32) -> Option<u32> {
+            self.0.get(&pid).map(|(_, u)| *u)
+        }
+    }
+
+    const CGROUP: &str = "/system.slice/system-lanting\\x2dchannel\\x2dtelegram.slice/\
+                          lanting-channel-telegram@sales.service";
+
+    #[tokio::test]
+    async fn secrets_go_only_to_a_process_of_the_instance_the_gateway_runs() {
+        // Who is at the other end, as the kernel says: this test's process.
+        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        let peer = Peer::of(&ours);
+        let me_pid = i32::try_from(std::process::id()).unwrap();
+        assert_eq!(
+            peer,
+            Peer {
+                pid: Some(me_pid),
+                uid: me()
+            }
+        );
+        assert_eq!(Peer::of(&theirs), peer);
+        let unit = unit_name("telegram", "sales");
+
+        // This process is not of the unit: refused, read from this /proc.
+        let why = check_peer(&unit, CGROUP, peer, &ProcFs).expect_err("not the unit");
+        assert!(why.contains(&unit), "{why}");
+
+        let told = |cgroup: &str, uid: u32| {
+            let mut procs = Told::default();
+            procs.0.insert(me_pid, (cgroup.to_string(), uid));
+            procs
+        };
+        let unified = format!("0::{CGROUP}\n");
+        assert_eq!(
+            check_peer(&unit, CGROUP, peer, &told(&unified, me())),
+            Ok(())
+        );
+        // Below its cgroup: still the unit's.
+        let below = format!("0::{CGROUP}/worker\n");
+        assert_eq!(check_peer(&unit, CGROUP, peer, &told(&below, me())), Ok(()));
+        // cgroup v1 beside the unified one.
+        let hybrid = format!("12:cpu,cpuacct:/elsewhere\n1:name=systemd:{CGROUP}\n");
+        assert_eq!(
+            check_peer(&unit, CGROUP, peer, &told(&hybrid, me())),
+            Ok(())
+        );
+        // The same name elsewhere: a user's own unit of that name.
+        let users = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/\
+                     lanting-channel-telegram@sales.service\n";
+        assert!(check_peer(&unit, CGROUP, peer, &told(users, me())).is_err());
+        // A name that only starts as the unit's.
+        let longer = format!("0::{CGROUP}x\n");
+        assert!(check_peer(&unit, CGROUP, peer, &told(&longer, me())).is_err());
+        // Its pid now another user's: taken by another process since.
+        assert!(check_peer(&unit, CGROUP, peer, &told(&unified, me() + 1)).is_err());
+        // The process gone, the unit not running, no pid said.
+        assert!(check_peer(&unit, CGROUP, peer, &Told::default()).is_err());
+        assert!(check_peer(&unit, "", peer, &told(&unified, me())).is_err());
+        let no_pid = Peer {
+            pid: None,
+            uid: me(),
+        };
+        assert!(check_peer(&unit, CGROUP, no_pid, &told(&unified, me())).is_err());
+
+        // Through Units: the cgroup is the one systemd says.
+        let dir = tempfile::tempdir().unwrap();
+        let systemd = Arc::new(Mutex::new(Systemd::default()));
+        systemd
+            .lock()
+            .unwrap()
+            .cgroup
+            .insert(unit.clone(), format!("{CGROUP}\n"));
+        let units = running(
+            scripted(Arc::clone(&systemd)),
+            Arc::new(told(&unified, me())),
+            dir.path(),
+        );
+        let key = AccountKey::new("telegram", "sales");
+        assert_eq!(units.instance_peer(&key, peer).await, Ok(()));
+        let other = AccountKey::new("telegram", "other");
+        assert!(units.instance_peer(&other, peer).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_socket_is_made_anew_where_anyone_may_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let units = running(Arc::new(Script::default()), Arc::new(ProcFs), dir.path());
+        let first = units.listen().expect("listen");
+        drop(first);
+        // A socket left by an earlier gateway is replaced.
+        let listener = units.listen().expect("listen again");
+        let mode = std::fs::metadata(units.socket()).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o666);
+        assert_eq!(
+            std::fs::metadata(dir.path().join("run")).unwrap().mode() & 0o7777,
+            0o755
+        );
+        let connected = tokio::net::UnixStream::connect(units.socket())
+            .await
+            .unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        assert_eq!(Peer::of(&accepted).uid, me());
+        drop(connected);
+        // Something else there is not removed.
+        drop(listener);
+        std::fs::remove_file(units.socket()).unwrap();
+        std::fs::write(units.socket(), "x").unwrap();
+        assert!(units.listen().is_err());
+        assert_eq!(std::fs::read_to_string(units.socket()).unwrap(), "x");
+    }
+}
