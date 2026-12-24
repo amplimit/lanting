@@ -66,12 +66,21 @@ while True:
 
 const AGE_KEY: &str = "misbehaving-agent-test";
 
+/// What the gateway logs once it applied a change to its channel accounts
+/// or bindings.
+const CHANNELS_RELOADED: &str = "hot-reloaded the channel accounts and bindings";
+
+type Adapter =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 struct Gateway {
     dir: tempfile::TempDir,
     process: Option<std::process::Child>,
     url: String,
     http: reqwest::Client,
     isolated: bool,
+    /// config.toml without the test's own settings.
+    base_config: String,
 }
 
 impl Gateway {
@@ -112,6 +121,7 @@ impl Gateway {
             url: String::new(),
             http: reqwest::Client::new(),
             isolated,
+            base_config: String::new(),
         };
         gateway.run(extra_config).await;
         gateway
@@ -129,21 +139,24 @@ impl Gateway {
         } else {
             String::new()
         };
-        let config = format!(
+        self.base_config = format!(
             "listen = \"127.0.0.1:{port}\"\n\
              db_path = {:?}\n\
              agent_socket_path = {:?}\n\
              workspace_root = {:?}\n\
              runtime_binary = {:?}\n\
-             {init}\n\
-             {extra_config}\n",
+             {init}\n",
             dir.join("lanting.db"),
             dir.join("agent.sock"),
             dir.join("agents"),
             dir.join("bin/runtime-stub"),
         );
         let config_path = dir.join("config.toml");
-        std::fs::write(&config_path, config).expect("write config");
+        std::fs::write(
+            &config_path,
+            format!("{}{extra_config}\n", self.base_config),
+        )
+        .expect("write config");
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -205,6 +218,39 @@ impl Gateway {
     async fn restart(&mut self, extra_config: &str) {
         self.terminate();
         self.run(extra_config).await;
+    }
+
+    /// Save config.toml with `extra_config` as an editor does, and wait
+    /// until the running gateway applied the channel accounts and bindings
+    /// it gives.
+    async fn reconfigure(&self, extra_config: &str) {
+        let reloads = |log: &str| log.matches(CHANNELS_RELOADED).count();
+        let before = reloads(&self.log());
+        let saving = self.dir.path().join(".config.toml.saving");
+        std::fs::write(&saving, format!("{}{extra_config}\n", self.base_config))
+            .expect("write config");
+        std::fs::rename(&saving, self.dir.path().join("config.toml")).expect("save config");
+        self.wait_until("the gateway reloaded its config", STEP, async || {
+            reloads(&self.log()) > before
+        })
+        .await;
+    }
+
+    /// Connect as the adapter of the telegram account `bot`, with `token`.
+    async fn adapter(&self, token: &'static str) -> Result<Adapter, tungstenite::Error> {
+        let mut request = format!(
+            "{}/api/v1/channel?channel=telegram&account=bot",
+            self.url.replacen("http", "ws", 1)
+        )
+        .into_client_request()
+        .expect("ws request");
+        request.headers_mut().insert(
+            "x-adapter-token",
+            tungstenite::http::HeaderValue::from_static(token),
+        );
+        tokio_tungstenite::connect_async(request)
+            .await
+            .map(|(adapter, _)| adapter)
     }
 
     fn terminate(&mut self) {
@@ -495,6 +541,27 @@ impl Agent {
         }
     }
 
+    /// The text of the next message from a chat app; other frames are
+    /// passed over.
+    async fn inbound(&mut self) -> String {
+        let deadline = Instant::now() + STEP;
+        loop {
+            match self
+                .next(deadline.saturating_duration_since(Instant::now()))
+                .await
+            {
+                Next::Frame(frame) => {
+                    if let GatewayToAgent::InboundMessage(m) = *frame
+                        && let MessageContent::Text { text } = m.content
+                    {
+                        return text;
+                    }
+                }
+                other => panic!("expected a message from a chat app, got {other:?}"),
+            }
+        }
+    }
+
     /// Round-trip one request, so every frame sent before it has been
     /// handled by the gateway. Frames that arrive meanwhile are kept.
     async fn fence(&mut self) {
@@ -776,6 +843,100 @@ async fn outbound_through_unbound_channels_is_dropped() {
             text: "allowed".into()
         }
     );
+}
+
+/// A message from the sender `tg:1` to the account `bot`.
+fn from_sender(seq: u64, text: &str) -> tungstenite::Message {
+    let frame = json!({
+        "kind": "inbound",
+        "seq": seq,
+        "account_id": "bot",
+        "channel_message_id": format!("m{seq}"),
+        "sender_id": "tg:1",
+        "content": { "type": "text", "text": text },
+        "timestamp": "2026-12-24T00:00:00Z",
+    });
+    tungstenite::Message::Text(frame.to_string().into())
+}
+
+/// Read `adapter` until the gateway closes it, answering its pings.
+async fn closed_by_the_gateway(adapter: &mut Adapter) -> bool {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, adapter.next()).await {
+            Err(_) => return false,
+            Ok(None | Some(Err(_) | Ok(tungstenite::Message::Close(_)))) => return true,
+            Ok(Some(Ok(tungstenite::Message::Ping(p)))) => {
+                let _ = adapter.send(tungstenite::Message::Pong(p)).await;
+            }
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+// Issue #519: an account added to config.toml can connect, a binding
+// changed routes the next message, and an account dropped has its
+// adapter's session closed, all without a restart.
+#[tokio::test]
+async fn channel_accounts_and_bindings_change_without_a_restart() {
+    let gw = Gateway::start("").await;
+    let first_id = gw.create_agent("first", json!({})).await;
+    let second_id = gw.create_agent("second", json!({})).await;
+    gw.request(
+        reqwest::Method::POST,
+        "/credentials",
+        Some(json!({ "provider": "channel:telegram", "name": "bot", "api_key": "adapter-token" })),
+    )
+    .await;
+    assert!(
+        gw.adapter("adapter-token").await.is_err(),
+        "no account is configured yet"
+    );
+    let bound_to = |agent: AgentId| {
+        format!(
+            "[[channels.telegram.accounts]]\n\
+             id = \"bot\"\n\
+             adapter_token_ref = \"secret:channel:telegram:bot\"\n\
+             dm_policy = \"open\"\n\
+             \n\
+             [[bindings]]\n\
+             agent_id = \"{agent}\"\n\
+             channel = \"telegram\"\n\
+             account_id = \"bot\"\n"
+        )
+    };
+    gw.reconfigure(&bound_to(first_id)).await;
+    let mut adapter = gw
+        .adapter("adapter-token")
+        .await
+        .expect("the account added connects");
+    let mut first = gw.connect(first_id).await;
+    let mut second = gw.connect(second_id).await;
+
+    adapter.send(from_sender(1, "hello")).await.expect("send");
+    assert_eq!(first.inbound().await, "hello");
+
+    gw.reconfigure(&bound_to(second_id)).await;
+    adapter.send(from_sender(2, "again")).await.expect("send");
+    assert_eq!(second.inbound().await, "again", "to the agent bound now");
+    first
+        .expect_quiet("the agent bound before gets no more messages")
+        .await;
+
+    gw.reconfigure("").await;
+    assert!(
+        closed_by_the_gateway(&mut adapter).await,
+        "the dropped account's session is closed:\n{}",
+        gw.log()
+    );
+    match gw.adapter("adapter-token").await {
+        Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), 401),
+        other => panic!(
+            "the dropped account is refused, got {:?}",
+            other.map(|_| ())
+        ),
+    }
 }
 
 #[tokio::test]

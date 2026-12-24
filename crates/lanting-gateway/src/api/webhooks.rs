@@ -98,6 +98,8 @@ fn deliver_of(
     let deliver = deliver.trim();
     let agent_id = agent.id.to_string();
     let on_channel = state
+        .channel_router
+        .tables()
         .bindings
         .iter()
         .any(|b| b.agent_id == agent_id && b.channel == deliver);
@@ -419,15 +421,11 @@ pub async fn call(
             warn!(webhook = %hook.id, error = %e, "could not start the agent for a webhook call");
             return;
         }
-        let channels = state.channels.load_full();
-        let targets = crate::heartbeat::targets_for(
-            &state.db,
-            &state.bindings,
-            &channels,
-            &agent,
-            &hook.deliver,
-        )
-        .await;
+        let tables = state.channel_router.tables();
+        let (bindings, channels) = (&tables.bindings, &tables.channels);
+        let targets =
+            crate::heartbeat::targets_for(&state.db, bindings, channels, &agent, &hook.deliver)
+                .await;
         let frame = lanting_proto::GatewayToAgent::WebhookCall(lanting_proto::WebhookCall {
             webhook_id: hook.id.to_string(),
             run_id: run,

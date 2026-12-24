@@ -12,7 +12,7 @@ db_path = "~/.local/share/lanting/lanting.db"
 
 记忆、技能和过去的聊天都按关键词搜索。早期版本用于向量搜索的 `[embedding]` 自 v0.3.3 起被忽略：仍包含它的配置可以启动，但会给出警告，该段可以删除。
 
-配置修改会实时生效：`allowed_origins`、`dashboard_urls`、`[llm] default_model`、`[[llm.models]]` 和 `[channels]` 就地应用，其他修改（`listen`、`db_path`、各种路径、`[[bindings]]` 等）会记录为需要 `lanting gateway restart` 才能生效——网关从不自行重启。在 `[channels]` 中，谁可以联系机器人（`dm_policy`、`allow_from`、`group_policy`、`allow_groups`、`admins`、`bot_username`）对下一条消息生效；新增或移除账户，或修改其 `adapter_token_ref`，会记录为需要重启，因为适配器的会话是凭其令牌接入的（已修改账户的策略仍会立即生效）。`[workspace] browse`、`[tasks] enabled`、`[channel_texts]`、`[transcription]`、`[video]`、`[attachments]` 以及 `[agents]` 的 `memory_total_mb` 和 `memory_reserve_mb` 也会就地应用。每个 Agent 的资源限制来自 Agent 的角色策略，而不是全局配置块；`[agents]` 为所有 Agent 的内存设一个总上限。
+配置修改会实时生效：`allowed_origins`、`dashboard_urls`、`[llm] default_model`、`[[llm.models]]`、`[channels]` 和 `[[bindings]]` 就地应用，其他修改（`listen`、`db_path`、各种路径等）会记录为需要 `lanting gateway restart` 才能生效——网关从不自行重启。在 `[channels]` 中，谁可以联系机器人（`dm_policy`、`allow_from`、`group_policy`、`allow_groups`、`admins`、`bot_username`）对下一条消息生效。新增的账户可以立即接入；移除的账户，或修改了 `adapter_token_ref` 的账户，其适配器的会话会被关闭，为它保留的内容（等适配器恢复时补发的回复）也会丢弃，于是适配器重新连接，凭新的令牌接入或被拒绝。修改 `[[bindings]]` 后，下一条消息就按新的绑定路由，新绑定的 Agent 也可以发送消息，不会关闭任何会话。`[workspace] browse`、`[tasks] enabled`、`[channel_texts]`、`[transcription]`、`[video]`、`[attachments]` 以及 `[agents]` 的 `memory_total_mb` 和 `memory_reserve_mb` 也会就地应用。每个 Agent 的资源限制来自 Agent 的角色策略，而不是全局配置块；`[agents]` 为所有 Agent 的内存设一个总上限。
 
 <a id="agents-memory"></a>
 ## Agent 的内存

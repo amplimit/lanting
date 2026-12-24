@@ -653,9 +653,9 @@ pub(crate) mod tests {
             tmpfs_mounts: Vec::new(),
             seccomp_allow_extra: Vec::new(),
             agent_dns: Vec::new(),
-            channels: Default::default(),
-            bindings: Arc::new(Vec::new()),
-            channel_router: crate::channel_router::ChannelRouter::new(),
+            channel_router: crate::channel_router::ChannelRouter::new(
+                crate::channel_router::ChannelTables::default(),
+            ),
             dm_reject_limiter: crate::api::channel::DmRejectLimiter::new(),
             invite_attempt_limiter: crate::api::channel::InviteAttemptLimiter::new(),
             webchat_router,
