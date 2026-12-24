@@ -244,6 +244,27 @@ impl WorkspaceDir {
         std::fs::rename(self.child(name)?, to.child(as_name)?)
     }
 
+    /// Put the entry `from` in place of `to`, in this directory, whatever
+    /// `to` is but a directory. A link at either is the link itself.
+    pub fn replace(&self, from: &str, to: &str) -> io::Result<()> {
+        std::fs::rename(self.child(from)?, self.child(to)?)
+    }
+
+    /// This directory's own metadata.
+    pub fn metadata(&self) -> io::Result<Metadata> {
+        self.dir.metadata()
+    }
+
+    /// The metadata of the entry `name`, a link's own; `Ok(None)` when it
+    /// does not exist.
+    pub fn metadata_of(&self, name: &str) -> io::Result<Option<Metadata>> {
+        match std::fs::symlink_metadata(self.child(name)?) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Remove the directory `name` and what it holds, not through links.
     pub fn remove_tree(&self, name: &str) -> io::Result<()> {
         match std::fs::remove_dir_all(self.child(name)?) {

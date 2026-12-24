@@ -1021,6 +1021,11 @@ fn management() -> Router<AppState> {
         )
         .route("/settings/update/run", get(api::update::run))
         .route("/settings/audit-log", get(api::audit::list_for_gateway))
+        .route("/settings/packs", get(api::packs::list))
+        .route(
+            "/settings/packs/{name}/settings",
+            put(api::packs::settings_put),
+        )
         .route(
             "/settings/backups",
             get(api::update::backups).merge(post(api::update::back_up).layer(few_bytes())),
@@ -1104,6 +1109,10 @@ fn management() -> Router<AppState> {
         .route("/agents/{id}/start", post(api::agents::start))
         .route("/agents/{id}/stop", post(api::agents::stop))
         .route("/agents/{id}/main", put(api::agents::make_main))
+        .route(
+            "/agents/{id}/packs/{name}",
+            put(api::packs::enable).delete(api::packs::disable),
+        )
         .route(
             "/agents/{id}/cron",
             get(api::cron::list).post(api::cron::create),

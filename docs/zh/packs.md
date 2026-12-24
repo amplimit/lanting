@@ -110,3 +110,34 @@ sudo lanting pack remove video
 - config.toml 的 `[[tmpfs_mounts]]` 设置了的 tmpfs 挂载按其设置使用，与挂载一样以 config.toml 为准：在同一路径上要求更大空间的能力包得不到它，网关日志会写明该能力包和两个大小。config.toml 中的 `size_mb = 0` 是内核默认值（宿主机内存的一半），与其他大小一样是 config.toml 的选择。config.toml 未设置的路径得到一个挂载，大小取已安装能力包所要求的最大值；能力包不能要求 0。
 
 `lanting doctor` 列出已安装的能力包，以及每个是否经过签名，并标出网关忽略的记录和 Agent 启动时会缺少的挂载：区分不存在的（重新安装该能力包）和被拒绝的（检查其链接指向哪里，以及沿途目录归谁所有）。
+
+## 为 Agent 启用能力包
+<a id="enabling-a-pack-for-an-agent"></a>
+
+已安装能力包的挂载出现在每个 Agent 的沙箱中；它的技能、限额和 MCP 服务器只有在为某个 Agent 启用之后才属于这个 Agent。只有网关的运维者能启用和停用能力包，在仪表盘上或通过 [API](#api) 进行；启用不会安装任何东西。开启 `trust_header` 时没有人是运维者，因此也没有人能启用。
+
+为 Agent 启用能力包时：
+
+- **放入技能**：从 `/var/lib/lanting/packs/<name>/` 复制到 Agent 的工作区，与 Agent 自己的技能一样归 Agent 所有：只有一个技能的能力包放在 `skills/<pack>/`；有多个技能的，各自放在 `skills/<pack>-<directory>/`，以技能所在的目录（或其 `SKILL.md` 所在的目录）命名（位于能力包顶层的 `SKILL.md` 放在 `skills/<pack>/`）。清单中写成 `SKILL.md` 的技能就是这一个文件，不含它旁边的文件。能力包的文件以 root 身份逐级读取，不跟随任何链接：技能中任何位置的符号链接、设备、FIFO 或套接字，沿途有 root 以外的人可以写入的目录，或者技能中没有可读的 `SKILL.md`，都会使整个能力包被拒绝，什么都不放入。`skills/` 中已有内容的文件夹保持原样、不被覆盖，返回结果中会说明；停用时也不动它。工作区中的链接一律不跟随。
+- **提高限额**：在 Agent 自己的策略中，把低于能力包最低要求的限额（`memory_mb`、`pids_max`）提高到该要求；不限（0）仍为不限。Agent 受其所有者角色约束时（开启 `trust_header` 时所有人的 Agent，否则是运维者以外所有人的 Agent），超过角色允许值的最低要求会被拒绝，并说明是哪个角色（所有者在 Agent 所属团队中的角色、所有者的各个角色，或不属于任何团队的所有者的默认值）以及它允许多少：请先提高该角色的限额。角色始终是上限。超过 `[agents] memory_total_mb`（所有 Agent 合计的内存上限）的 `memory_mb` 也会被拒绝。
+- **加入 MCP 服务器**：加入 Agent 自己的 MCP 服务器，无论清单怎么写，所有者的聊天记录一律关闭：只有 Agent 的所有者能在 Agent 的 MCP 设置中打开。Agent 已有同名服务器、且与能力包的运行方式相同时，保持原样，所有者的聊天记录开关也随之保留；运行方式不同的会被拒绝（请先改名或移除）。Agent 自己的策略还没有列出任何服务器时，所有者策略给它的服务器会与能力包的服务器一起列入，使它们继续运行；但被给予密钥或所有者聊天记录的服务器除外，它们从所有者策略本来就不会启动。启用不会为 Agent 打开 MCP（`can_use_mcp`）；返回结果会说明能力包的哪些服务器不运行以及原因：MCP 未打开，或者角色没有列出同名服务器（受角色约束的 Agent 只运行角色列出的服务器，见 [MCP 服务器](mcp.md)）。
+- **重启 Agent**：如果它正在运行；已停止的 Agent 在下次启动时得到这一切。
+- **记录下来**：记在 Agent 的配置中（`packs`）：能力包的版本、启用的时间和人，以及它加入的 `skills/` 文件夹和 MCP 服务器，也就是停用时要撤销的内容。只有启用和停用会写入它：`PATCH /agents/{id}` 拒绝写入。审计为 `pack.enabled`，附带所做的事。
+
+停用时，把启用放入的 `skills/` 文件夹移出 `skills/`（移到 `.archive/`，与在仪表盘上移除的技能一样），从 Agent 自己的策略中移除它加入的 MCP 服务器，限额保持不变，Agent 正在运行时将其重启，并审计为 `pack.disabled`。
+
+为 Agent 启用期间被从宿主机上移除的能力包会被列为缺失；它的技能留在各工作区中，直到停用为止，停用不需要该能力包的任何东西。
+
+**设置。** 能力包的 `[[settings]]` 属于整个网关，在能力包页面上编辑：只接受清单声明的设置，每个的值必须符合其类型，`int` 还必须在 `min` 与 `max` 之间。文件中设置它们的行会被修改，其他每一行（包括注释）保持原样；没有任何行设置的设置会添加到末尾。文件写成旁边的一个新文件（root 所有，权限 0644），再重命名覆盖原文件，沿途每一级目录和文件本身都不跟随链接打开。能力包的工具在下一条命令时读取它。审计为 `pack.settings.changed`。
+
+### API
+<a id="api"></a>
+
+全部只有运维者可用；其他人得到 403。
+
+| 请求 | 说明 |
+|------|------|
+| `GET /settings/packs` | `packs`：每个已安装能力包的 `name`、`version`、`description`（`en`、`zh`）、`source`、`signature`、`installed_at`、`installed_by`、`limits`、`skills`、`mounts`、`mcp_servers`（希望获得所有者聊天记录的带有 `chats`）、`settings`（按清单声明，附带 `value`，即能力包工具实际使用的值；文件给出的值合法时 `set` 为真）、`settings_problems`（无法读取的设置文件），以及 `agents`，即为之启用了它的 Agent（附带启用时的 `version`，与已安装版本不同时 `outdated` 为真）。`missing`：为 Agent 启用了、但已不再安装的能力包，以及这些 Agent。是否有更新的发布版暂不显示：在宿主机上运行 `lanting pack list` 查看。 |
+| `PUT /settings/packs/{name}/settings` | 一个由设置及其值组成的 JSON 对象，例如 `{"max_browsers": 3}`；其他设置保持不变。返回与 `GET` 相同形式的该能力包。清单未声明的设置或它不能接受的值返回 400；无法写入的文件返回 409。 |
+| `PUT /agents/{id}/packs/{name}` | 启用。返回所做的事：放入的 `skills`、`kept_skills`、提高的 `limits`（`limit`、`from`、`to`）、加入的 `mcp_servers`、`kept_mcp_servers`、`chats_off`（希望获得所有者聊天记录、但没有获得的服务器）、`mcp_servers_off`（附原因），以及 `restart`（`restarted`，无法重启时附 `error`）。能力包已经启用时 `changed` 为 `false`，什么都不做。最低要求超过角色限额或 `memory_total_mb` 返回 403；技能无法放入，或者有同名但不属于该能力包的 MCP 服务器，返回 409。 |
+| `DELETE /agents/{id}/packs/{name}` | 停用。返回移出的 `skills`、`skills_gone`（已经不在的）、移除的 `mcp_servers` 和 `restart`。该能力包没有为这个 Agent 启用时返回 404。 |
