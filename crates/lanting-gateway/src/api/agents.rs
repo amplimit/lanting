@@ -647,7 +647,7 @@ pub(crate) async fn start_agent(
 
         // Once, for both the spawner and the Welcome: packs installed or
         // removed meanwhile apply to this agent's next start.
-        let mounts = state.mounts.for_agent();
+        let mounts = state.mounts.for_agent().await;
         let cfg = AgentSpawnConfig {
             agent_id: id,
             workspace_dir: workspace,

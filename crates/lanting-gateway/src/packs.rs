@@ -5,8 +5,8 @@
 //! are, from the next start of each agent on: no gateway restart. An agent
 //! running keeps the mounts it started with.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -66,6 +66,7 @@ pub struct Packs {
     /// Why each record that did not read did not, as last warned of, so a
     /// read that changes nothing warns of nothing again.
     refused: Arc<Mutex<BTreeMap<PathBuf, String>>>,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Packs {
@@ -83,6 +84,7 @@ impl Packs {
             root: Arc::new(root),
             installed: Arc::default(),
             refused: Arc::default(),
+            reads: Arc::default(),
         };
         let read = packs.read();
         packs.installed.store(Arc::new(read));
@@ -142,6 +144,8 @@ impl Packs {
     }
 
     fn read(&self) -> BTreeMap<String, InstalledPack> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut read = BTreeMap::new();
         let mut refused = BTreeMap::new();
         match pack::read_registry(&self.dir, self.owner) {
@@ -179,44 +183,63 @@ impl Packs {
     }
 
     /// The mounts of the installed packs that resolve where they may, at
-    /// the paths their manifests give, and their tmpfs mounts.
-    fn mounts(&self) -> (Vec<ExtraMount>, Vec<PackTmpfs>) {
+    /// the paths their manifests give, their tmpfs mounts, and why each
+    /// mount left out is. Reads the host: not to be run on the runtime.
+    fn mounts(&self) -> PackMounts {
         let installed = self.installed.load();
-        let mut mounts: Vec<ExtraMount> = Vec::new();
-        let mut tmpfs = Vec::new();
+        let mut found = PackMounts::default();
         for record in installed.values() {
             let name = &record.manifest.name;
             for mount in &record.manifest.mounts {
                 // Bound at the path the manifest gives, which agents use
                 // (a link there, such as the video pack's, is followed
-                // again by the spawner): its links are in directories
-                // only root writes, as the record is.
-                match pack::resolve_mount(&self.root, &mount.path) {
+                // again by the spawner): every link on the way is in a
+                // directory only root may write in, as checked here.
+                let reason = match pack::resolve_mount(&self.root, &mount.path, self.owner) {
                     Ok(_) => {
                         let path = PathBuf::from(&mount.path);
-                        if !mounts.iter().any(|m| m.path == path) {
-                            mounts.push(ExtraMount {
+                        if !found.mounts.iter().any(|m| m.path == path) {
+                            found.mounts.push(ExtraMount {
                                 path,
                                 mode: MountMode::Ro,
                             });
                         }
+                        continue;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => warn!(
-                        pack = %name,
-                        mount = %mount.path,
-                        "a pack's mount does not exist: the agent starts without it"
-                    ),
-                    Err(e) => warn!(
-                        pack = %name,
-                        mount = %mount.path,
-                        error = %e,
-                        "a pack's mount is refused: the agent starts without it"
-                    ),
-                }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        "the mount does not exist: agents start without it".to_string()
+                    }
+                    Err(e) => format!("the mount is refused: {e}; agents start without it"),
+                };
+                found.problems.push(Problem {
+                    pack: name.clone(),
+                    mount: mount.path.clone(),
+                    reason,
+                });
             }
-            tmpfs.extend(record.manifest.tmpfs.iter().cloned());
+            found.tmpfs.extend(
+                record
+                    .manifest
+                    .tmpfs
+                    .iter()
+                    .map(|tmpfs| (name.clone(), tmpfs.clone())),
+            );
         }
-        (mounts, tmpfs)
+        found
+    }
+
+    /// Whether `event` is of the records: made, changed or removed in
+    /// their directory, or the directory itself or one above it made or
+    /// removed. Opening and reading them, as [`Self::reload`] does, is not.
+    fn concerns(dir: &Path, event: &notify::Event) -> bool {
+        use notify::EventKind;
+        matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+        ) && event
+            .paths
+            .iter()
+            .any(|path| path.starts_with(dir) || dir.starts_with(path))
     }
 
     /// What to watch: the records' directory, or, while there is none, the
@@ -240,27 +263,30 @@ impl Packs {
     }
 
     async fn run_watch(self, debounce: Duration) {
-        use notify::{RecursiveMode, Watcher as _};
+        use notify::{EventKindMask, RecursiveMode, Watcher as _};
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         // Closed when there is no watcher: then only the rescans read.
         let mut open = true;
-        let mut watcher =
-            match notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if event.is_ok() {
-                    let _ = tx.send(());
-                }
-            }) {
-                Ok(watcher) => Some(watcher),
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        dir = %self.dir.display(),
-                        "cannot watch the pack records; they are read again every minute"
-                    );
-                    None
-                }
-            };
+        let dir = Arc::clone(&self.dir);
+        let handler = move |event: notify::Result<notify::Event>| {
+            if event.is_ok_and(|event| Self::concerns(&dir, &event)) {
+                let _ = tx.send(());
+            }
+        };
+        // No access events: reading the records would wake the watcher.
+        let config = notify::Config::default().with_event_kinds(EventKindMask::CORE);
+        let mut watcher = match notify::RecommendedWatcher::new(handler, config) {
+            Ok(watcher) => Some(watcher),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    dir = %self.dir.display(),
+                    "cannot watch the pack records; they are read again every minute"
+                );
+                None
+            }
+        };
         info!(dir = %self.dir.display(), "watching the pack records");
         let mut watched: Option<(PathBuf, u64)> = None;
         loop {
@@ -293,6 +319,30 @@ impl Packs {
             }
         }
     }
+
+    /// How many times the records were read.
+    #[cfg(test)]
+    fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Why one of a pack's mounts is not as its manifest asks: warned of once,
+/// until it changes, not at every start of every agent.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Problem {
+    pack: String,
+    mount: String,
+    reason: String,
+}
+
+/// The installed packs' mounts that may be had, their tmpfs mounts by
+/// pack, and why the mounts left out are.
+#[derive(Debug, Default)]
+struct PackMounts {
+    mounts: Vec<ExtraMount>,
+    tmpfs: Vec<(String, PackTmpfs)>,
+    problems: Vec<Problem>,
 }
 
 /// The mounts one start of an agent gets, worked out once for it: what the
@@ -333,6 +383,8 @@ pub struct Mounts {
     extra_mounts: Arc<Vec<ExtraMount>>,
     tmpfs_mounts: Arc<Vec<TmpfsMount>>,
     pub packs: Packs,
+    /// The problems last warned of.
+    warned: Arc<Mutex<BTreeSet<Problem>>>,
 }
 
 impl Mounts {
@@ -341,56 +393,114 @@ impl Mounts {
             extra_mounts: Arc::new(extra_mounts),
             tmpfs_mounts: Arc::new(tmpfs_mounts),
             packs,
+            warned: Arc::default(),
         }
     }
 
     /// The mounts of an agent starting now. Those of `config.toml` win
-    /// where a pack names the same path; tmpfs mounts are merged by path.
-    pub fn for_agent(&self) -> Arc<AgentMounts> {
-        let (pack_mounts, pack_tmpfs) = self.packs.mounts();
+    /// where a pack names the same path, tmpfs mounts as bind mounts. The
+    /// host is read off the runtime's threads.
+    pub async fn for_agent(&self) -> Arc<AgentMounts> {
+        let mounts = self.clone();
+        match tokio::task::spawn_blocking(move || mounts.resolve()).await {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "working out the packs' mounts failed: the agent starts with config.toml's"
+                );
+                Arc::new(AgentMounts {
+                    extra_mounts: self.extra_mounts.as_ref().clone(),
+                    tmpfs_mounts: self.tmpfs_mounts.as_ref().clone(),
+                })
+            }
+        }
+    }
+
+    fn resolve(&self) -> Arc<AgentMounts> {
+        let PackMounts {
+            mounts,
+            tmpfs,
+            mut problems,
+        } = self.packs.mounts();
         let mut extra_mounts = self.extra_mounts.as_ref().clone();
-        for mount in pack_mounts {
+        for mount in mounts {
             if !extra_mounts.iter().any(|m| m.path == mount.path) {
                 extra_mounts.push(mount);
             }
         }
+        let (tmpfs_mounts, overridden) = merge_tmpfs(&self.tmpfs_mounts, &tmpfs);
+        problems.extend(overridden);
+        self.warn_once(problems);
         Arc::new(AgentMounts {
             extra_mounts,
-            tmpfs_mounts: merge_tmpfs(&self.tmpfs_mounts, &pack_tmpfs),
+            tmpfs_mounts,
         })
+    }
+
+    fn warn_once(&self, problems: Vec<Problem>) {
+        let problems: BTreeSet<Problem> = problems.into_iter().collect();
+        let mut warned = self
+            .warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for problem in problems.difference(&warned) {
+            warn!(
+                pack = %problem.pack,
+                mount = %problem.mount,
+                "{}",
+                problem.reason
+            );
+        }
+        *warned = problems;
     }
 }
 
-/// One tmpfs mount for each path, of the largest size asked for, in the
-/// order the paths are first named: `config.toml`'s, then the packs'. A
-/// size of 0, the kernel's default (half the memory), is the largest.
-fn merge_tmpfs(config: &[TmpfsMount], packs: &[PackTmpfs]) -> Vec<TmpfsMount> {
-    let from_packs = packs.iter().map(|t| TmpfsMount {
-        path: PathBuf::from(&t.path),
-        size_mb: t.size_mb,
-    });
-    let mut merged: Vec<TmpfsMount> = Vec::new();
-    for mount in config.iter().cloned().chain(from_packs) {
-        match merged.iter_mut().find(|m| m.path == mount.path) {
-            Some(kept) => {
-                kept.size_mb = if kept.size_mb == 0 || mount.size_mb == 0 {
-                    0
-                } else {
-                    kept.size_mb.max(mount.size_mb)
-                };
+/// The tmpfs mounts of an agent: `config.toml`'s as it sets them, then
+/// one for each other path the packs name, of the largest size one of them
+/// asks for. A pack that asks for more than `config.toml` sets at the same
+/// path does not get it, and is said to; `size_mb = 0` in `config.toml`
+/// (the kernel's default, half the memory) is its choice too. Packs cannot
+/// ask for 0.
+fn merge_tmpfs(
+    config: &[TmpfsMount],
+    packs: &[(String, PackTmpfs)],
+) -> (Vec<TmpfsMount>, Vec<Problem>) {
+    let mut merged = config.to_vec();
+    let mut overridden = Vec::new();
+    for (pack, tmpfs) in packs {
+        let path = PathBuf::from(&tmpfs.path);
+        if let Some(set) = config.iter().find(|m| m.path == path) {
+            if set.size_mb != 0 && tmpfs.size_mb > set.size_mb {
+                overridden.push(Problem {
+                    pack: pack.clone(),
+                    mount: tmpfs.path.clone(),
+                    reason: format!(
+                        "the pack asks for a tmpfs of {} MB; config.toml's [[tmpfs_mounts]] \
+                         sets {} MB, which agents get",
+                        tmpfs.size_mb, set.size_mb
+                    ),
+                });
             }
-            None => merged.push(mount),
+            continue;
+        }
+        match merged[config.len()..].iter_mut().find(|m| m.path == path) {
+            Some(kept) => kept.size_mb = kept.size_mb.max(tmpfs.size_mb),
+            None => merged.push(TmpfsMount {
+                path,
+                size_mb: tmpfs.size_mb,
+            }),
         }
     }
-    merged
+    (merged, overridden)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+    use std::fs::Permissions;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    use std::path::Path;
 
     use chrono::{DateTime, Utc};
     use lanting_core::pack::{PackManifest, RECORD_FORMAT};
@@ -442,23 +552,20 @@ pub(crate) mod tests {
     }
 
     /// A host: `/` in a temporary directory, with `/opt/lanting` and the
-    /// records' directory, both owned by whoever runs the tests.
+    /// records' directory, both owned by whoever runs the tests, and
+    /// writable by them alone.
     pub(crate) struct Host {
         pub(crate) root: tempfile::TempDir,
     }
 
     impl Host {
         pub(crate) fn new() -> Self {
-            let root = tempfile::tempdir().expect("tempdir");
-            for dir in ["opt/lanting", "etc/lanting/packs"] {
-                std::fs::create_dir_all(root.path().join(dir)).expect("dir");
-            }
-            std::fs::set_permissions(
-                root.path().join("etc/lanting/packs"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .expect("mode");
-            Self { root }
+            let host = Self {
+                root: tempfile::tempdir().expect("tempdir"),
+            };
+            host.make("/opt/lanting");
+            host.make("/etc/lanting/packs");
+            host
         }
 
         pub(crate) fn owner(&self) -> u32 {
@@ -484,9 +591,21 @@ pub(crate) mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode");
         }
 
+        /// The directory `path`, and those above it, of mode 0755.
         pub(crate) fn make(&self, path: &str) {
-            std::fs::create_dir_all(self.root.path().join(path.trim_start_matches('/')))
-                .expect("mount dir");
+            let path = self.root.path().join(path.trim_start_matches('/'));
+            std::fs::create_dir_all(&path).expect("dir");
+            for dir in path.ancestors().take_while(|dir| *dir != self.root.path()) {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+                    .expect("mode");
+            }
+        }
+
+        /// `path` on this host, by a path with no link on the way.
+        pub(crate) fn at(&self, path: &str) -> PathBuf {
+            std::fs::canonicalize(self.root.path())
+                .expect("canonical")
+                .join(path.trim_start_matches('/'))
         }
     }
 
@@ -614,15 +733,69 @@ pub(crate) mod tests {
         watcher.abort();
     }
 
-    fn mounts_of(host: &Host, config: Vec<ExtraMount>, tmpfs: Vec<TmpfsMount>) -> AgentMounts {
+    async fn mounts_of(
+        host: &Host,
+        config: Vec<ExtraMount>,
+        tmpfs: Vec<TmpfsMount>,
+    ) -> AgentMounts {
         Mounts::new(config, tmpfs, host.packs())
             .for_agent()
+            .await
             .as_ref()
             .clone()
     }
 
+    #[tokio::test]
+    async fn the_watcher_does_not_wake_itself() {
+        let host = Host::new();
+        host.install("browser", &record("browser", &[], None));
+        let packs = host.packs();
+        let watcher = packs.watch(Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // One change, read once: the reading opens the directory and the
+        // records, which must not count as another change.
+        host.install("video", &record("video", &[], None));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while names(&packs) != ["browser", "video"] {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the install is seen");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let reads = packs.reads();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(packs.reads(), reads, "read again with nothing changed");
+        watcher.abort();
+    }
+
     #[test]
-    fn pack_mounts_join_the_config_ones_once() {
+    fn only_changes_of_the_records_concern_them() {
+        use notify::event::{AccessKind, CreateKind, EventKind, ModifyKind};
+        let dir = Path::new("/etc/lanting/packs");
+        let event = |kind, path: &str| notify::Event::new(kind).add_path(PathBuf::from(path));
+        let create = EventKind::Create(CreateKind::Any);
+        assert!(Packs::concerns(
+            dir,
+            &event(create, "/etc/lanting/packs/browser.toml")
+        ));
+        assert!(Packs::concerns(dir, &event(create, "/etc/lanting")));
+        assert!(Packs::concerns(
+            dir,
+            &event(EventKind::Modify(ModifyKind::Any), "/etc/lanting/packs")
+        ));
+        assert!(!Packs::concerns(dir, &event(create, "/etc/passwd")));
+        assert!(!Packs::concerns(
+            dir,
+            &event(
+                EventKind::Access(AccessKind::Any),
+                "/etc/lanting/packs/browser.toml"
+            )
+        ));
+    }
+
+    #[tokio::test]
+    async fn pack_mounts_join_the_config_ones_once() {
         let host = Host::new();
         host.make("/opt/lanting/node");
         host.make("/opt/lanting/playwright-cli");
@@ -651,7 +824,7 @@ pub(crate) mod tests {
                 mode: MountMode::Rw,
             },
         ];
-        let mounts = mounts_of(&host, config, Vec::new());
+        let mounts = mounts_of(&host, config, Vec::new()).await;
         let paths: Vec<_> = mounts
             .extra_mounts
             .iter()
@@ -670,12 +843,12 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn a_mount_that_resolves_outside_the_roots_is_refused() {
+    #[tokio::test]
+    async fn a_mount_that_resolves_outside_the_roots_is_refused() {
         let host = Host::new();
         host.make("/etc/secrets");
         host.make("/opt/lanting/good");
-        let outside = host.root.path().join("etc/secrets");
+        let outside = host.at("/etc/secrets");
         std::os::unix::fs::symlink(&outside, host.root.path().join("opt/lanting/evil"))
             .expect("link");
         std::os::unix::fs::symlink("../../etc", host.root.path().join("opt/lanting/up"))
@@ -695,18 +868,19 @@ pub(crate) mod tests {
                 None,
             ),
         );
-        let mounts = mounts_of(&host, Vec::new(), Vec::new());
+        let mounts = mounts_of(&host, Vec::new(), Vec::new()).await;
         assert_eq!(mounts.extra_mounts.len(), 1, "{:?}", mounts.extra_mounts);
         assert!(has(&mounts.extra_mounts, Path::new("/opt/lanting/good")));
         let root = host.root.path();
+        let owner = host.owner();
         for path in ["/opt/lanting/evil", "/opt/lanting/up", "/opt/lanting/file"] {
             assert!(
-                pack::resolve_mount(root, path).is_err(),
+                pack::resolve_mount(root, path, owner).is_err(),
                 "{path} is refused"
             );
         }
         assert_eq!(
-            pack::resolve_mount(root, "/opt/lanting/missing")
+            pack::resolve_mount(root, "/opt/lanting/missing", owner)
                 .expect_err("missing")
                 .kind(),
             std::io::ErrorKind::NotFound
@@ -714,14 +888,94 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tmpfs_mounts_merge_by_path_to_the_largest() {
+    fn a_mount_root_that_is_a_link_is_followed() {
+        let host = Host::new();
+        // `/opt/lanting` a link to `/data/lanting`, as on a host whose
+        // `/opt` is small.
+        std::fs::remove_dir(host.at("/opt/lanting")).expect("rmdir");
+        host.make("/data/lanting/node");
+        std::os::unix::fs::symlink(host.at("/data/lanting"), host.at("/opt/lanting"))
+            .expect("link");
+        let root = host.root.path();
+        let resolved =
+            pack::resolve_mount(root, "/opt/lanting/node", host.owner()).expect("resolved");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(host.at("/data/lanting/node")).expect("canonical")
+        );
+        // Not below the root itself.
+        assert!(pack::resolve_mount(root, "/opt/lanting", host.owner()).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_mount_through_a_directory_others_may_write_in_is_refused() {
+        let host = Host::new();
+        let root = host.root.path();
+        let owner = host.owner();
+        host.make("/opt/lanting/node");
+        assert!(pack::resolve_mount(root, "/opt/lanting/node", owner).is_ok());
+        // Not the owner asked for.
+        let other = pack::resolve_mount(root, "/opt/lanting/node", owner.wrapping_add(1))
+            .expect_err("owned by another");
+        assert!(other.to_string().contains("is owned by uid"), "{other}");
+
+        // The mount itself, or a directory above it, writable by others.
+        host.make("/opt/lanting/open");
+        std::fs::set_permissions(host.at("/opt/lanting/open"), Permissions::from_mode(0o775))
+            .expect("mode");
+        let open = pack::resolve_mount(root, "/opt/lanting/open", owner).expect_err("open");
+        assert!(
+            open.to_string().contains("may be written by others"),
+            "{open}"
+        );
+        host.make("/opt/lanting/shared/inner");
+        std::fs::set_permissions(
+            host.at("/opt/lanting/shared"),
+            Permissions::from_mode(0o777),
+        )
+        .expect("mode");
+        assert!(pack::resolve_mount(root, "/opt/lanting/shared/inner", owner).is_err());
+
+        // A link held in a directory others may write in, though it points
+        // somewhere safe.
+        host.make("/opt/lanting/safe");
+        host.make("/opt/lanting/drop");
+        std::os::unix::fs::symlink(
+            host.at("/opt/lanting/safe"),
+            host.at("/opt/lanting/drop/link"),
+        )
+        .expect("link");
+        std::fs::set_permissions(host.at("/opt/lanting/drop"), Permissions::from_mode(0o777))
+            .expect("mode");
+        let linked = pack::resolve_mount(root, "/opt/lanting/drop/link", owner).expect_err("link");
+        assert!(
+            linked.to_string().contains("is a symbolic link"),
+            "{linked}"
+        );
+
+        host.install(
+            "open",
+            &record("open", &["/opt/lanting/open", "/opt/lanting/node"], None),
+        );
+        let mounts = mounts_of(&host, Vec::new(), Vec::new()).await;
+        let paths: Vec<_> = mounts.extra_mounts.iter().map(|m| m.path.clone()).collect();
+        assert_eq!(paths, [PathBuf::from("/opt/lanting/node")]);
+    }
+
+    #[tokio::test]
+    async fn tmpfs_sizes_set_in_config_win_and_packs_get_the_largest_otherwise() {
         let shm = |size_mb| TmpfsMount {
             path: "/dev/shm".into(),
             size_mb,
         };
-        let pack = |size_mb| PackTmpfs {
-            path: "/dev/shm".into(),
-            size_mb,
+        let pack = |name: &str, size_mb| {
+            (
+                name.to_string(),
+                PackTmpfs {
+                    path: "/dev/shm".into(),
+                    size_mb,
+                },
+            )
         };
         let other = TmpfsMount {
             path: "/run/cache".into(),
@@ -733,39 +987,66 @@ pub(crate) mod tests {
                 .map(|m| (m.path.display().to_string(), m.size_mb))
                 .collect()
         };
+        // Between packs, the largest.
+        let (merged, overridden) =
+            merge_tmpfs(&[other], &[pack("browser", 1024), pack("video", 512)]);
         assert_eq!(
-            sizes(merge_tmpfs(
-                &[shm(64), other.clone()],
-                &[pack(1024), pack(512)]
-            )),
+            sizes(merged),
             [
-                ("/dev/shm".to_string(), 1024),
-                ("/run/cache".to_string(), 16)
+                ("/run/cache".to_string(), 16),
+                ("/dev/shm".to_string(), 1024)
             ]
         );
-        assert_eq!(
-            sizes(merge_tmpfs(&[shm(2048)], &[pack(1024)])),
-            [("/dev/shm".to_string(), 2048)]
+        assert!(overridden.is_empty());
+        // config.toml's size wins, and a pack that wanted more is named.
+        let (merged, overridden) =
+            merge_tmpfs(&[shm(64)], &[pack("browser", 1024), pack("video", 32)]);
+        assert_eq!(sizes(merged), [("/dev/shm".to_string(), 64)]);
+        assert_eq!(overridden.len(), 1, "{overridden:?}");
+        assert_eq!(overridden[0].pack, "browser");
+        assert!(
+            overridden[0].reason.contains("1024 MB") && overridden[0].reason.contains("64 MB"),
+            "{overridden:?}"
         );
-        assert_eq!(
-            sizes(merge_tmpfs(&[shm(0)], &[pack(1024)])),
-            [("/dev/shm".to_string(), 0)],
-            "the kernel's default is the largest"
-        );
-        assert_eq!(
-            sizes(merge_tmpfs(&[], &[pack(256), pack(1024)])),
-            [("/dev/shm".to_string(), 1024)]
-        );
+        let (merged, overridden) = merge_tmpfs(&[shm(2048)], &[pack("browser", 1024)]);
+        assert_eq!(sizes(merged), [("/dev/shm".to_string(), 2048)]);
+        assert!(overridden.is_empty());
+        // 0 in config.toml, the kernel's default, is config.toml's choice.
+        let (merged, overridden) = merge_tmpfs(&[shm(0)], &[pack("browser", 1024)]);
+        assert_eq!(sizes(merged), [("/dev/shm".to_string(), 0)]);
+        assert!(overridden.is_empty());
 
         let host = Host::new();
         host.install("browser", &record("browser", &[], Some(1024)));
         host.install("other", &record("other", &[], Some(1536)));
-        let mounts = mounts_of(&host, Vec::new(), vec![shm(64)]);
+        let mounts = mounts_of(&host, Vec::new(), Vec::new()).await;
         assert_eq!(sizes(mounts.tmpfs_mounts), [("/dev/shm".to_string(), 1536)]);
+        let mounts = mounts_of(&host, Vec::new(), vec![shm(64)]).await;
+        assert_eq!(sizes(mounts.tmpfs_mounts), [("/dev/shm".to_string(), 64)]);
     }
 
     #[test]
-    fn an_agent_keeps_the_mounts_it_started_with() {
+    fn a_problem_is_warned_of_once_until_it_changes() {
+        let host = Host::new();
+        let mounts = Mounts::new(Vec::new(), Vec::new(), host.packs());
+        let problem = |reason: &str| Problem {
+            pack: "video".into(),
+            mount: "/opt/lanting/ffmpeg".into(),
+            reason: reason.into(),
+        };
+        let warned = || mounts.warned.lock().expect("lock").clone();
+        mounts.warn_once(vec![problem("missing")]);
+        mounts.warn_once(vec![problem("missing")]);
+        assert_eq!(warned().len(), 1);
+        mounts.warn_once(Vec::new());
+        assert!(
+            warned().is_empty(),
+            "mended: warned of again if it comes back"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_keeps_the_mounts_it_started_with() {
         let host = Host::new();
         host.make("/opt/lanting/node");
         host.install(
@@ -773,12 +1054,12 @@ pub(crate) mod tests {
             &record("browser", &["/opt/lanting/node"], Some(1024)),
         );
         let mounts = Mounts::new(Vec::new(), Vec::new(), host.packs());
-        let started = mounts.for_agent();
+        let started = mounts.for_agent().await;
         std::fs::remove_file(host.dir().join("browser.toml")).expect("rm");
         assert!(mounts.packs.reload());
         assert!(has(&started.extra_mounts, Path::new("/opt/lanting/node")));
         assert_eq!(started.tmpfs_mounts.len(), 1);
-        let later = mounts.for_agent();
+        let later = mounts.for_agent().await;
         assert!(later.extra_mounts.is_empty());
         assert!(later.tmpfs_mounts.is_empty());
     }

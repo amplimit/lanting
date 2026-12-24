@@ -723,7 +723,7 @@ fn check_packs() -> Verdict {
     use lanting_core::pack;
     let read = pack::read_registry(Path::new(pack::REGISTRY_DIR), 0);
     let mut worst = Verdict::Ok;
-    for (v, msg) in packs_lines(read, Path::new("/")) {
+    for (v, msg) in packs_lines(read, Path::new("/"), 0) {
         line(v, "packs", &msg);
         if !matches!(v, Verdict::Ok) {
             worst = v;
@@ -735,6 +735,7 @@ fn check_packs() -> Verdict {
 fn packs_lines(
     read: io::Result<Vec<lanting_core::pack::RecordFile>>,
     root: &Path,
+    owner: u32,
 ) -> Vec<(Verdict, String)> {
     use lanting_core::pack::{self, Signature};
     let files = match read {
@@ -768,29 +769,26 @@ fn packs_lines(
             Signature::Unsigned => "unsigned",
         };
         let shown = format!("{} {} ({signed})", manifest.name, manifest.version);
-        let missing: Vec<String> = manifest
-            .mounts
-            .iter()
-            .filter_map(|mount| match pack::resolve_mount(root, &mount.path) {
-                Ok(_) => None,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    Some(format!("{} does not exist", mount.path))
-                }
-                Err(e) => Some(e.to_string()),
-            })
-            .collect();
-        if missing.is_empty() {
-            good.push(shown);
-        } else {
-            lines.push((
-                Verdict::Warn,
-                format!(
-                    "{shown}: {}; agents start without it (install the pack again: \
-                     `lanting pack install {}`)",
-                    missing.join("; "),
-                    manifest.name
+        let mut fine = true;
+        for mount in &manifest.mounts {
+            let why = match pack::resolve_mount(root, &mount.path, owner) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => format!(
+                    "{}: {} does not exist; agents start without it (install the pack \
+                     again: `lanting pack install {}`)",
+                    shown, mount.path, manifest.name
                 ),
-            ));
+                Err(e) => format!(
+                    "{shown}: {e}; agents start without it (check where the link points, \
+                     and that root owns it and every directory on the way and no one \
+                     else may write in them)"
+                ),
+            };
+            fine = false;
+            lines.push((Verdict::Warn, why));
+        }
+        if fine {
+            good.push(shown);
         }
     }
     if !good.is_empty() {
@@ -1446,16 +1444,30 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("etc/lanting/packs");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::create_dir_all(root.path().join("opt/lanting/node")).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (path, mode) in [
+            ("opt", 0o755),
+            ("opt/lanting", 0o755),
+            ("opt/lanting/node", 0o755),
+            ("opt/lanting/open", 0o777),
+            ("etc/lanting/packs", 0o755),
+        ] {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
         let write = |name: &str, text: &str| {
             let path = dir.join(format!("{name}.toml"));
             std::fs::write(&path, text).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         };
         let owner = std::fs::metadata(&dir).unwrap().uid();
-        let lines =
-            |owner: u32| packs_lines(lanting_core::pack::read_registry(&dir, owner), root.path());
+        let lines = |owner: u32| {
+            packs_lines(
+                lanting_core::pack::read_registry(&dir, owner),
+                root.path(),
+                owner,
+            )
+        };
 
         let none = lines(owner);
         assert!(matches!(none[..], [(Verdict::Ok, _)]), "{none:?}");
@@ -1464,19 +1476,30 @@ mod tests {
         write("browser", &pack_record("browser", &["/opt/lanting/node"]));
         write("video", &pack_record("video", &["/opt/lanting/ffmpeg"]));
         write("semantic", "format = 1\n");
+        write("shared", &pack_record("shared", &["/opt/lanting/open"]));
         let found = lines(owner);
         let shown: Vec<_> = found
             .iter()
             .map(|(v, msg)| (matches!(v, Verdict::Ok), msg.as_str()))
             .collect();
-        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert_eq!(shown.len(), 4, "{shown:?}");
         assert_eq!(shown[0], (true, "installed: browser 0.1.0 (unsigned)"));
         assert!(
             !shown[1].0 && shown[1].1.contains("semantic.toml"),
             "{shown:?}"
         );
+        // Others may write in it: not something installing again mends.
         assert!(
-            !shown[2].0 && shown[2].1.contains("/opt/lanting/ffmpeg does not exist"),
+            !shown[2].0
+                && shown[2].1.contains("may be written by others")
+                && shown[2].1.contains("check where the link points")
+                && !shown[2].1.contains("install the pack again"),
+            "{shown:?}"
+        );
+        assert!(
+            !shown[3].0
+                && shown[3].1.contains("/opt/lanting/ffmpeg does not exist")
+                && shown[3].1.contains("lanting pack install video"),
             "{shown:?}"
         );
 

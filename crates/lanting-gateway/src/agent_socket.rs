@@ -8523,7 +8523,7 @@ mod tests {
         );
         // As `start_agent` does: worked out once, handed to the spawner
         // and kept with the instance.
-        let spawned = mounts.for_agent();
+        let spawned = mounts.for_agent().await;
         let spawn_config = (
             spawned
                 .extra_mounts
@@ -8548,7 +8548,7 @@ mod tests {
         // Removed after the spawn, before the runtime said Hello.
         std::fs::remove_file(host.dir().join("browser.toml")).expect("rm");
         assert!(mounts.packs.reload());
-        assert!(mounts.for_agent().tmpfs_mounts.is_empty());
+        assert!(mounts.for_agent().await.tmpfs_mounts.is_empty());
 
         let (_, reply) = hello(&ctx, agent).await;
 
