@@ -1650,11 +1650,33 @@ mod tests {
         peer: [u8; 4],
         body: Value,
     ) -> Answer {
+        under_at(
+            page,
+            "lanting.example.com",
+            method,
+            path,
+            prefix,
+            peer,
+            body,
+        )
+        .await
+    }
+
+    /// [`under`], from a page at `https://{host}`.
+    async fn under_at(
+        page: &Page,
+        host: &str,
+        method: Method,
+        path: &str,
+        prefix: &str,
+        peer: [u8; 4],
+        body: Value,
+    ) -> Answer {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
-            .header(header::HOST, "lanting.example.com")
-            .header(header::ORIGIN, "https://lanting.example.com")
+            .header(header::HOST, host)
+            .header(header::ORIGIN, format!("https://{host}"))
             .header(header::CONTENT_TYPE, "application/json")
             .header("x-forwarded-prefix", prefix);
         if let Some(cookie) = &page.cookie {
@@ -1855,6 +1877,60 @@ mod tests {
             "{}",
             again.body
         );
+    }
+
+    #[tokio::test]
+    async fn a_link_is_at_the_address_the_proxy_names_the_page_at() {
+        let (state, anyone) = fresh().await;
+        let _ = on(&anyone).await;
+        state.allowed_origins.store(std::sync::Arc::new(vec![
+            "https://example.com".into(),
+            "https://lanting.example.org".into(),
+        ]));
+        state.dashboard_urls.store(std::sync::Arc::new(vec![
+            "https://lanting.example.org".into(),
+            "https://example.com/acme".into(),
+        ]));
+        let right = json!({ "name": "ada", "password": PASSWORD });
+        let at = |page: &Page, path: String, peer: [u8; 4], body: Value| {
+            let page = Page {
+                app: page.app.clone(),
+                cookie: page.cookie.clone(),
+            };
+            async move {
+                under_at(
+                    &page,
+                    "example.com",
+                    Method::POST,
+                    &path,
+                    "/acme",
+                    peer,
+                    body,
+                )
+                .await
+            }
+        };
+        // Through the proxy on this host, which serves it under /acme.
+        let local = [127, 0, 0, 1];
+        let signed = at(&anyone, "/api/login".into(), local, right.clone()).await;
+        assert_eq!(signed.status, StatusCode::NO_CONTENT);
+        let acme = anyone.kept(&signed);
+        let added = at(&acme, "/api/people".into(), local, json!({ "name": "bob" })).await;
+        assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+        assert_eq!(
+            added.body["address"], "https://example.com/acme",
+            "not the first"
+        );
+        // From a peer that may not name the path, the prefix is dropped: the
+        // page is at the root of example.com, none of them, so the first.
+        let far = [10, 0, 0, 1];
+        let signed = at(&anyone, "/api/login".into(), far, right).await;
+        assert_eq!(signed.status, StatusCode::NO_CONTENT);
+        let root = anyone.kept(&signed);
+        let id = added.body["id"].as_str().unwrap();
+        let again = at(&root, format!("/api/people/{id}/link"), far, json!({})).await;
+        assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+        assert_eq!(again.body["address"], "https://lanting.example.org");
     }
 
     #[test]

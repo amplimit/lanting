@@ -1468,6 +1468,12 @@ impl GatewayConfig {
         parsed.validate_search()?;
         parsed.dashboard_urls = lanting_core::dashboard::addresses(&parsed.dashboard_urls)
             .map_err(anyhow::Error::msg)?;
+        if let Some(warning) = lanting_core::dashboard::unlisted_warning(
+            &parsed.dashboard_urls,
+            &parsed.allowed_origins,
+        ) {
+            tracing::warn!("{warning}");
+        }
         lanting_core::backup::check_kept(parsed.backups_kept).map_err(anyhow::Error::msg)?;
         if !matches!(
             parsed.network.default_egress.as_str(),
@@ -1807,6 +1813,9 @@ mod tests {
             "example.com/acme",
             "https://example.com/acme?x=1",
             "https://example.com/#a",
+            "https://example.com/a/b",
+            "https://example.com/a%20b",
+            "https://example.com/acmé",
         ] {
             let raw = format!("dashboard_urls = [{bad:?}]");
             let why = GatewayConfig::from_toml(&raw).unwrap_err().to_string();

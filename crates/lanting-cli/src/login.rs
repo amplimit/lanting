@@ -77,6 +77,11 @@ fn addresses(cfg: &CliConfig) -> anyhow::Result<Addresses> {
     let urls =
         lanting_core::dashboard::addresses(&cfg.dashboard_urls).map_err(anyhow::Error::msg)?;
     if !urls.is_empty() {
+        if let Some(warning) =
+            lanting_core::dashboard::unlisted_warning(&urls, &cfg.allowed_origins)
+        {
+            eprintln!("warning: {warning}");
+        }
         return Ok(Addresses {
             at: urls,
             origins: false,
@@ -117,11 +122,7 @@ fn print_link(at: &Addresses, user: &User, token: &str) {
         println!("  {address}/join#{token}");
     }
     if at.origins {
-        println!(
-            "From allowed_origins, which has no path: if the dashboard is served under one, \
-             such as https://example.com/acme/, put it before /join. With \
-             dashboard_urls = [\"https://example.com/acme\"] in config.toml the link has it."
-        );
+        println!("Served under a path? Put it before /join, or set dashboard_urls in config.toml.");
     }
 }
 
