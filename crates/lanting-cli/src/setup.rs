@@ -44,6 +44,10 @@ workspace_root = {agents_root:?}
 
 # WebChat Origin allowlist (ClawJacked-class mitigation).
 allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
+# The dashboard's public address as people open it, path included, which the
+# sign-in links of `lanting login` and the people page start with; without it
+# they start with an origin above, which has no path.
+# dashboard_urls = ["https://lanting.example.com"]
 
 [reload]
 # Config edits are picked up live: hot-reloadable fields (allowed_origins,

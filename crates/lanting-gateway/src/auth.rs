@@ -482,6 +482,7 @@ pub(crate) mod tests {
             invite_attempt_limiter: crate::api::channel::InviteAttemptLimiter::new(),
             webchat_router,
             allowed_origins: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            dashboard_urls: Arc::new(ArcSwap::from_pointee(Vec::new())),
             admin_rpc: crate::admin_rpc::AdminRpc::new(),
             start_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             keyring: None,

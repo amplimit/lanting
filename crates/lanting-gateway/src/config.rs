@@ -47,6 +47,12 @@ pub struct GatewayConfig {
     /// (ClawJacked-class mitigation). Defaults cover the Next.js
     /// dashboard's dev server. Production deployments add their domain.
     pub allowed_origins: Vec<String>,
+    /// The dashboard's public addresses as people open it, path included
+    /// (issue #518), such as `https://example.com/acme` for one served
+    /// under a path of a shared host: what the sign-in links made outside
+    /// the page start with. Stored without a trailing `/`; empty, links
+    /// start with an origin of `allowed_origins`.
+    pub dashboard_urls: Vec<String>,
     pub reload: ReloadConfig,
     /// Trust-header configuration. When enabled, the
     /// gateway resolves the calling user from the identity header
@@ -1322,6 +1328,7 @@ impl Default for GatewayConfig {
             runtime_binary: None,
             init_binary: None,
             allowed_origins: default_allowed_origins(),
+            dashboard_urls: Vec::new(),
             reload: ReloadConfig::default(),
             trust_header: TrustHeaderConfig::default(),
             embedding: None,
@@ -1459,6 +1466,8 @@ impl GatewayConfig {
                 .map_err(anyhow::Error::msg)?;
         }
         parsed.validate_search()?;
+        parsed.dashboard_urls = lanting_core::dashboard::addresses(&parsed.dashboard_urls)
+            .map_err(anyhow::Error::msg)?;
         lanting_core::backup::check_kept(parsed.backups_kept).map_err(anyhow::Error::msg)?;
         if !matches!(
             parsed.network.default_egress.as_str(),
@@ -1781,6 +1790,28 @@ mod tests {
         let err = GatewayConfig::from_toml("backups_kept = 101").unwrap_err();
         assert!(err.to_string().contains("backups_kept"), "{err}");
         assert!(GatewayConfig::from_toml("backups_kept = -1").is_err());
+    }
+
+    #[test]
+    fn the_dashboard_s_addresses_keep_their_path() {
+        let cfg = GatewayConfig::from_toml(
+            "dashboard_urls = [\"https://example.com/acme/\", \"https://lanting.example.org\"]",
+        )
+        .expect("parse");
+        assert_eq!(
+            cfg.dashboard_urls,
+            ["https://example.com/acme", "https://lanting.example.org"]
+        );
+        assert!(GatewayConfig::default().dashboard_urls.is_empty());
+        for bad in [
+            "example.com/acme",
+            "https://example.com/acme?x=1",
+            "https://example.com/#a",
+        ] {
+            let raw = format!("dashboard_urls = [{bad:?}]");
+            let why = GatewayConfig::from_toml(&raw).unwrap_err().to_string();
+            assert!(why.contains("dashboard_urls"), "{bad}: {why}");
+        }
     }
 
     #[test]

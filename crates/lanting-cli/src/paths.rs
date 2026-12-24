@@ -28,6 +28,8 @@ pub struct CliConfig {
     pub listen: Option<String>,
     pub dashboard_listen: Option<String>,
     pub allowed_origins: Vec<String>,
+    /// The dashboard's public addresses, path included (issue #518).
+    pub dashboard_urls: Vec<String>,
     pub trust_header: CliTrustHeader,
     pub db_path: Option<PathBuf>,
     pub workspace_root: Option<PathBuf>,

@@ -567,10 +567,40 @@ pub struct NewLink {
     pub id: String,
     /// What follows `/join#` of the dashboard's address.
     pub token: String,
-    /// That address, when the dashboard has a public one: who makes the link
-    /// may have opened it under this host's own name.
+    /// That address, path included, when the dashboard has a public one:
+    /// who makes the link may have opened it under this host's own name.
+    /// Without it, the page's own.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub origin: Option<String>,
+    pub address: Option<String>,
+}
+
+/// Where a link is opened (issue #518): the page's own address, `here` and
+/// the path `base` it is under, when it is one of `urls` (`dashboard_urls`),
+/// else the first of them. Without them, the page's when it is public, else
+/// the first public origin of `origins` under the same path.
+fn link_address(
+    urls: &[String],
+    origins: &[String],
+    here: Option<&str>,
+    base: &str,
+) -> Option<String> {
+    let public = |origin: &&str| !crate::dashboard::local_origin(origin);
+    let page = here
+        .map(|origin| origin.trim_end_matches('/'))
+        .filter(public)
+        .map(|origin| format!("{origin}{base}"));
+    if !urls.is_empty() {
+        return page
+            .filter(|page| urls.contains(page))
+            .or_else(|| urls.first().cloned());
+    }
+    page.or_else(|| {
+        origins
+            .iter()
+            .map(|origin| origin.trim_end_matches('/'))
+            .find(public)
+            .map(|origin| format!("{origin}{base}"))
+    })
 }
 
 async fn new_link(
@@ -594,19 +624,18 @@ async fn new_link(
         json!({ "user_id": user.to_string() }),
     )
     .await;
-    let public = |origin: &str| !crate::dashboard::local_origin(origin);
-    let origins = state.allowed_origins.load();
     let here = headers
         .get(header::ORIGIN)
         .and_then(|origin| origin.to_str().ok());
     Ok(NewLink {
         id: user.to_string(),
         token,
-        origin: here
-            .into_iter()
-            .chain(origins.iter().map(|origin| origin.trim_end_matches('/')))
-            .find(|origin| public(origin))
-            .map(str::to_string),
+        address: link_address(
+            &state.dashboard_urls.load(),
+            &state.allowed_origins.load(),
+            here,
+            crate::dashboard::base_path(headers),
+        ),
     })
 }
 
@@ -1809,7 +1838,67 @@ mod tests {
         let added = ada
             .call(Method::POST, "/api/people", json!({ "name": "bob" }))
             .await;
-        assert_eq!(added.body["origin"], public, "where he can open it");
+        assert_eq!(added.body["address"], public, "where he can open it");
+        state
+            .dashboard_urls
+            .store(std::sync::Arc::new(vec![format!("{public}/acme")]));
+        let again = ada
+            .call(
+                Method::POST,
+                &format!("/api/people/{}/link", added.body["id"].as_str().unwrap()),
+                json!({}),
+            )
+            .await;
+        assert_eq!(
+            again.body["address"],
+            format!("{public}/acme"),
+            "{}",
+            again.body
+        );
+    }
+
+    #[test]
+    fn a_link_is_at_the_dashboard_s_address_with_its_path() {
+        let urls = [
+            "https://example.com/acme".to_string(),
+            "https://lanting.example.org".to_string(),
+        ];
+        let origins = [
+            "http://localhost:3000".to_string(),
+            "https://example.com/".to_string(),
+        ];
+        // Opened at one of the addresses: that one.
+        let at = |urls: &[String], here, base| link_address(urls, &origins, here, base);
+        assert_eq!(
+            at(&urls, Some("https://lanting.example.org"), "").as_deref(),
+            Some("https://lanting.example.org")
+        );
+        // Through a tunnel, or at another name: the first.
+        assert_eq!(
+            at(&urls, Some("http://127.0.0.1:3000"), "").as_deref(),
+            Some("https://example.com/acme")
+        );
+        assert_eq!(
+            at(&urls, Some("https://example.com"), "/other").as_deref(),
+            Some("https://example.com/acme")
+        );
+        assert_eq!(
+            at(&urls, None, "").as_deref(),
+            Some("https://example.com/acme")
+        );
+        // Without them, the page's own under its path, else the origin.
+        assert_eq!(
+            at(&[], Some("https://example.com"), "/acme").as_deref(),
+            Some("https://example.com/acme")
+        );
+        assert_eq!(
+            at(&[], Some("http://localhost:3000"), "").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            link_address(&[], &origins[..1], Some("http://localhost:3000"), ""),
+            None
+        );
     }
 
     #[tokio::test]
