@@ -546,7 +546,9 @@ pub(crate) async fn keep_error(state: &AppState, key: &AccountKey, error: Option
 
 /// The forms `secret` may take in what an adapter says: as it is,
 /// percent-encoded (either case of hex digit) and in base64 (standard or
-/// URL-safe, padded or not).
+/// URL-safe, padded or not); and, as base64 of it within more bytes (`id:`
+/// before it, as Basic authorization has), at each of the three places it
+/// may start in a group of three bytes, the characters only it gives.
 fn secret_forms(secret: &str) -> Vec<String> {
     use base64::Engine as _;
     use std::fmt::Write as _;
@@ -568,19 +570,38 @@ fn secret_forms(secret: &str) -> Vec<String> {
     ];
     let mut forms = vec![secret.to_string(), upper, lower];
     forms.extend(engines.iter().map(|engine| engine.encode(secret)));
+    for before in 0..3usize {
+        let mut bytes = vec![0u8; before];
+        bytes.extend_from_slice(secret.as_bytes());
+        // A character stands for 6 bits: those wholly of the secret's bits.
+        let (from, to) = ((8 * before).div_ceil(6), 8 * bytes.len() / 6);
+        for engine in [
+            &base64::engine::general_purpose::STANDARD_NO_PAD,
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        ] {
+            let encoded = engine.encode(&bytes);
+            if let Some(part) = encoded.get(from..to)
+                && part.len() >= SECRET_START_CHARS
+            {
+                forms.push(part.to_string());
+            }
+        }
+    }
     forms.sort();
     forms.dedup();
     forms
 }
 
-/// What looks like a token whatever it is of: a bearer token, a Telegram
-/// bot's token, a Lark tenant access token; and what each is replaced with.
+/// What looks like a token whatever it is of: a bearer token, Basic
+/// credentials, a Telegram bot's token, a Lark tenant access token; and what
+/// each is replaced with.
 fn token_shapes() -> &'static [(regex::Regex, &'static str)] {
     static SHAPES: std::sync::OnceLock<Vec<(regex::Regex, &'static str)>> =
         std::sync::OnceLock::new();
     SHAPES.get_or_init(|| {
         [
             (r"(?i)\bbearer\s+\S+", "Bearer [secret]"),
+            (r"(?i)\bbasic\s+\S+", "Basic [secret]"),
             (r"bot\d+:[\w-]+", "[secret]"),
             (r"\bt-[\w-]{8,}", "[secret]"),
         ]
@@ -600,7 +621,7 @@ const SECRET_START_CHARS: usize = 8;
 /// token, nor a secret's start of at least [`SECRET_START_CHARS`]
 /// characters it ends with, as an error cut short does; and at most
 /// [`MAX_ERROR_CHARS`] characters.
-fn shown_error(text: &str, secrets: &[String]) -> String {
+fn shown_error(text: &str, secrets: &[&str]) -> String {
     let mut shown: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -702,38 +723,39 @@ pub(crate) async fn note_status(
     let name = status.state.as_str();
     match noted {
         channel_router::StatusNoted::Unchanged => {}
+        // At most once a second is it logged at info, as it is written.
         channel_router::StatusNoted::Shown => {
-            tracing::info!(channel = %key.channel, account = %key.account_id, state = name, revision = ?status.revision, "channel adapter's state");
+            tracing::debug!(channel = %key.channel, account = %key.account_id, state = name, revision = ?status.revision, "channel adapter's state");
         }
-        channel_router::StatusNoted::Write => write_status(state, key, tx).await,
+        channel_router::StatusNoted::Write => write_status(state, key).await,
         channel_router::StatusNoted::WriteAfter(wait) => {
-            tracing::info!(channel = %key.channel, account = %key.account_id, state = name, revision = ?status.revision, "channel adapter's state, kept in a moment");
-            let (state, key, tx) = (state.clone(), key.clone(), tx.downgrade());
+            tracing::debug!(channel = %key.channel, account = %key.account_id, state = name, revision = ?status.revision, "channel adapter's state, kept in a moment");
+            // Written whether the session lasts that long or not.
+            let (state, key) = (state.clone(), key.clone());
             tokio::spawn(async move {
-                tokio::time::sleep(wait).await;
-                if let Some(tx) = tx.upgrade() {
-                    write_status(&state, &key, &tx).await;
-                }
+                state.channel_router.wait_to_write(wait).await;
+                write_status(&state, &key).await;
             });
         }
     }
 }
 
-/// Keep, as the last error of the chat app `key`, what the session `tx`
-/// said last that sets or clears it, when the gateway keeps `key` as a chat
-/// app and that is not written yet.
-async fn write_status(
-    state: &AppState,
-    key: &AccountKey,
-    tx: &tokio::sync::mpsc::Sender<lanting_proto::channel::ChannelFrame>,
-) {
-    let Some(((now, error), mut secrets)) = state.channel_router.status_to_write(key, tx).await
-    else {
+/// Keep, as the last error of the chat app `key`, what a session of it said
+/// last that sets or clears it, when the gateway keeps `key` as a chat app
+/// and that is not written yet.
+async fn write_status(state: &AppState, key: &AccountKey) {
+    use secrecy::ExposeSecret as _;
+    let Some(((now, error), said)) = state.channel_router.status_to_write(key).await else {
         return;
     };
     let error = match error {
         Some(text) => {
-            secrets.extend(said_secrets(state, key).await);
+            let now_kept = said_secrets(state, key).await;
+            let secrets: Vec<&str> = said
+                .iter()
+                .map(|s| s.expose_secret())
+                .chain(now_kept.iter().map(String::as_str))
+                .collect();
             Some(shown_error(&text, &secrets))
         }
         None => None,
@@ -2732,7 +2754,7 @@ mod tests {
              end {}...",
             &other[..12]
         );
-        let shown = shown_error(&text, &[secret.clone(), other.clone()]);
+        let shown = shown_error(&text, &[secret.as_str(), other.as_str()]);
         for leak in [
             secret.as_str(),
             "s3cr3t%2F",
@@ -2752,10 +2774,34 @@ mod tests {
         assert!(!shown.contains('\n'), "{shown}");
         // A start shorter than that is taken for a word.
         assert_eq!(
-            shown_error("ends with 0123456", std::slice::from_ref(&other)),
+            shown_error("ends with 0123456", &[other.as_str()]),
             "ends with 0123456"
         );
-        assert_eq!(shown_error("", &[String::new()]), "");
+        assert_eq!(shown_error("", &[""]), "");
+        // Within Basic credentials, and in base64 of more than it, wherever
+        // in a group of three bytes it starts.
+        let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        let basic = shown_error(
+            &format!(
+                "401 for Authorization: Basic {}",
+                b64(&format!("cli_a1:{secret}"))
+            ),
+            &[secret.as_str()],
+        );
+        assert_eq!(basic, "401 for Authorization: Basic [secret]");
+        for id in ["ab:", "abc:", "a:"] {
+            let encoded = b64(&format!("{id}{secret}"));
+            let shown = shown_error(
+                &format!("refused credentials={encoded}; retry"),
+                &[secret.as_str()],
+            );
+            let middle = &encoded[encoded.len() / 2 - 6..encoded.len() / 2 + 6];
+            assert!(!shown.contains(middle), "{id}: {shown}");
+            assert!(
+                shown.contains("[secret]") && shown.ends_with("; retry"),
+                "{id}: {shown}"
+            );
+        }
         let long = "x".repeat(MAX_ERROR_CHARS + 10);
         assert_eq!(
             shown_error(&long, &[]).chars().count(),
@@ -3339,7 +3385,6 @@ mod tests {
 
             // The secret it was sent before, and the one now, encoded.
             let encoded = base64::engine::general_purpose::STANDARD.encode(ROTATED);
-            let written = std::time::Instant::now();
             send(
                 &mut adapter,
                 &status_at(
@@ -3368,7 +3413,10 @@ mod tests {
             assert_eq!(now.adapter_state, Some("auth_failed"));
             assert_eq!(now.last_error, failed.last_error);
 
-            // Within a second of a write, the next waits for it to pass.
+            // Within a second of a write, the next waits for it to pass, and
+            // is written though the adapter is gone by then.
+            let key = AccountKey::new("lark", "sales");
+            let held = f.state.channel_router.hold_writes(&key).await;
             send(
                 &mut adapter,
                 &status_at(ChannelState::Connected, None, Some(second.revision)),
@@ -3377,12 +3425,13 @@ mod tests {
             nothing_more(&mut adapter).await;
             let now = shown(&f).await;
             assert_eq!(now.adapter_state, Some("connected"));
-            if written.elapsed() < Duration::from_millis(800) {
-                assert_eq!(now.last_error, failed.last_error, "not written yet");
-            }
+            assert_eq!(now.last_error, failed.last_error, "not written yet");
+            adapter.close(None).await.expect("close");
+            let gone = shown_when(&f, |v| v.adapter_state.is_none()).await;
+            assert_eq!(gone.last_error, failed.last_error, "not written yet");
+            drop(held);
             let cleared = shown_when(&f, |v| v.last_error.is_none()).await;
             assert_eq!(cleared.last_error_at, None);
-            adapter.close(None).await.expect("close");
         }
 
         #[tokio::test]
