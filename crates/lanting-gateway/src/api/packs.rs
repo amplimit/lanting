@@ -10,6 +10,9 @@
 //! - `PUT /settings/packs/{name}/settings`: set some of a pack's settings,
 //!   in the files its tools read on their next command, while no `lanting
 //!   pack` changes the pack.
+//! - `GET /agents/{id}/packs/{name}`: what enabling the pack would do, or
+//!   why it would be refused, worked out as enabling works it out, for the
+//!   operator to see before confirming.
 //! - `PUT /agents/{id}/packs/{name}`: enable an installed pack for an agent:
 //!   its skills placed in the agent's workspace, the agent's limits raised
 //!   to the pack's least where they are lower, MCP turned on in its own
@@ -47,8 +50,8 @@ use axum::Json;
 use axum::extract::{Path, State};
 use chrono::{DateTime, Utc};
 use lanting_core::pack::{
-    Description, InstalledPack, PackLimits, PackSetting, PackSource, PackTmpfs, SettingValue,
-    Signature,
+    Description, InstalledPack, PackLimits, PackManifest, PackSetting, PackSource, PackTmpfs,
+    SettingValue, Signature,
 };
 use lanting_core::{AgentId, McpServerConfig, Policy, ResourceLimits, UserId};
 use lanting_db::repo::agents::{self as repo, Agent};
@@ -964,46 +967,44 @@ async fn unplace(workspace: std::path::PathBuf, folders: Vec<String>) {
     .await;
 }
 
-/// `PUT /agents/{id}/packs/{name}`.
-pub async fn enable(
-    State(state): State<AppState>,
-    user: AuthedUser,
-    Path((id, name)): Path<(String, String)>,
-) -> Result<Json<EnableView>, ApiError> {
-    user.must_operate("enabling a pack for an agent")?;
-    let agent = agent_of(&state, &id).await?;
-    let _changing = CHANGING.lock().await;
-    // As it is now that no other change is under way.
-    let agent = repo::find_by_id(&state.db, agent.id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if let Some(enabled) = enabled_of(&agent.config).remove(&name) {
-        return Ok(Json(EnableView::unchanged(name, enabled.version)));
-    }
-    // The pack's record as it is now, and its skills, read while a
-    // `lanting pack` updating it is waited for: the two of one version.
-    let host = state.mounts.packs.clone();
-    let wanted = name.clone();
-    let (record, skills) = tokio::task::spawn_blocking(move || host.read_skills(&wanted))
-        .await
-        .map_err(joined)?
-        .map_err(|why| ApiError::Conflict(format!("the pack's skills cannot be placed: {why}")))?
-        .ok_or(ApiError::NotFound)?;
-    let manifest = record.manifest;
+/// What enabling a pack goes by, once nothing refuses it.
+#[derive(Debug)]
+struct Admitted {
+    /// The policy of the agent's owner.
+    owner: Policy,
+    /// Whether the agent is held to its owner's role.
+    clamped: bool,
+    multi_user: bool,
+    installed: std::sync::Arc<packs::Installed>,
+    /// The MCP servers of the other packs enabled for the agent, by pack.
+    others: BTreeMap<String, BTreeMap<String, McpServerConfig>>,
+    servers: Servers,
+}
 
+/// Whether the pack `name` of the manifest `manifest` may be enabled for
+/// `agent`, as it is now: refused (403) for a least above what the owner's
+/// role allows, or above `[agents] memory_total_mb`, or for MCP servers the
+/// role does not let run; refused (409) for an MCP server of the same name
+/// that would run in the place of one of the pack's.
+async fn admit(
+    state: &AppState,
+    agent: &Agent,
+    name: &str,
+    manifest: &PackManifest,
+) -> Result<Admitted, ApiError> {
     let multi_user = state.trusted_proxies.is_some();
     let clamped = policy_resolver::clamps(&state.db, agent.owner_id, multi_user).await;
-    let owner = policy_resolver::for_owner(&state.db, &agent).await;
+    let owner = policy_resolver::for_owner(&state.db, agent).await;
     if clamped {
         let short = below(&owner.resource_limits, &manifest.limits);
         if !short.is_empty() {
-            let (ceiling, kind) = ceiling_of(&state, &agent).await;
-            return Err(ApiError::Forbidden(refusal(&name, &short, &ceiling, kind)));
+            let (ceiling, kind) = ceiling_of(state, agent).await;
+            return Err(ApiError::Forbidden(refusal(name, &short, &ceiling, kind)));
         }
         if let Some(short) = mcp_short(&owner, &manifest.mcp_servers) {
-            let (ceiling, kind) = ceiling_of(&state, &agent).await;
+            let (ceiling, kind) = ceiling_of(state, agent).await;
             return Err(ApiError::Forbidden(mcp_refusal(
-                &name, &short, &ceiling, kind,
+                name, &short, &ceiling, kind,
             )));
         }
     }
@@ -1032,9 +1033,160 @@ pub async fn enable(
         .collect();
     let own = own_servers(&agent.config)?.unwrap_or_default();
     let servers =
-        check_servers(&own, &others, &manifest.mcp_servers, &name).map_err(ApiError::Conflict)?;
-    let before = policy_resolver::resolve(&state.db, &agent, multi_user, Some(&*installed)).await;
-    owner_shadows(&before, &manifest.mcp_servers, &name).map_err(ApiError::Conflict)?;
+        check_servers(&own, &others, &manifest.mcp_servers, name).map_err(ApiError::Conflict)?;
+    let before = policy_resolver::resolve(&state.db, agent, multi_user, Some(&*installed)).await;
+    owner_shadows(&before, &manifest.mcp_servers, name).map_err(ApiError::Conflict)?;
+    Ok(Admitted {
+        owner,
+        clamped,
+        multi_user,
+        installed,
+        others,
+        servers,
+    })
+}
+
+/// Why enabling a pack would be refused, as `PUT` would answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Refused {
+    /// 403: the owner's role, or `[agents] memory_total_mb`, does not allow
+    /// it; 409: an MCP server of the same name would run in the place of
+    /// one of the pack's.
+    pub status: u16,
+    pub error: String,
+}
+
+/// What enabling a pack for an agent would do, worked out as enabling
+/// works it out, without doing it: shown before the operator confirms.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanView {
+    pub pack: String,
+    pub version: String,
+    /// Enabled for the agent already: enabling does nothing.
+    pub enabled: bool,
+    /// The folders of `skills/` its skills would be placed in; one that has
+    /// something in it already is left as it is.
+    pub skills: Vec<String>,
+    /// The agent's limits that would be raised, in its own policy.
+    pub limits: Vec<Limit>,
+    /// MCP, off for the agent, would be turned on in its own policy.
+    pub mcp_turned_on: bool,
+    /// The pack's MCP servers, which the agent would get.
+    pub mcp_servers: Vec<String>,
+    /// Those the agent's own MCP settings define already, which run as
+    /// written there.
+    pub kept_mcp_servers: Vec<String>,
+    /// Those that would like the owner's chats and would not have them.
+    pub chats_off: Vec<String>,
+    /// The agent runs: enabling restarts it.
+    pub restarts: bool,
+    /// Why enabling would be refused; `None` when it would not be.
+    pub refused: Option<Refused>,
+}
+
+/// `GET /agents/{id}/packs/{name}`: what enabling the pack would do.
+pub async fn plan(
+    State(state): State<AppState>,
+    user: AuthedUser,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<PlanView>, ApiError> {
+    user.must_operate("enabling a pack for an agent")?;
+    let agent = agent_of(&state, &id).await?;
+    let manifest = state
+        .mounts
+        .packs
+        .record(&name)
+        .ok_or(ApiError::NotFound)?
+        .manifest;
+    let enabled = enabled_of(&agent.config).contains_key(&name);
+    let mut view = PlanView {
+        pack: name.clone(),
+        version: manifest.version.clone(),
+        enabled,
+        skills: packs::skill_folders(&name, &manifest.skills).unwrap_or_default(),
+        limits: Vec::new(),
+        mcp_turned_on: false,
+        mcp_servers: manifest.mcp_servers.keys().cloned().collect(),
+        kept_mcp_servers: Vec::new(),
+        chats_off: Vec::new(),
+        restarts: state.registry.is_registered(agent.id).await,
+        refused: None,
+    };
+    if enabled {
+        return Ok(Json(view));
+    }
+    let worked = async {
+        let admitted = admit(&state, &agent, &name, &manifest).await?;
+        let enabled = Enabled {
+            version: manifest.version.clone(),
+            enabled_at: Utc::now(),
+            enabled_by: user.id.to_string(),
+            skills: Vec::new(),
+            mcp_turned_on: false,
+        };
+        let (_, raised, turned_on) = enabled_config(
+            &agent.config,
+            &admitted.owner,
+            &name,
+            &manifest.limits,
+            !manifest.mcp_servers.is_empty(),
+            enabled,
+        )?;
+        Ok::<_, ApiError>((admitted.servers, raised, turned_on))
+    }
+    .await;
+    match worked {
+        Ok((servers, raised, turned_on)) => {
+            view.limits = raised;
+            view.mcp_turned_on = turned_on;
+            view.kept_mcp_servers = servers.kept;
+            view.chats_off = servers.chats_off;
+        }
+        Err(ApiError::Forbidden(error)) => {
+            view.refused = Some(Refused { status: 403, error });
+        }
+        Err(ApiError::Conflict(error)) => {
+            view.refused = Some(Refused { status: 409, error });
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(Json(view))
+}
+
+/// `PUT /agents/{id}/packs/{name}`.
+pub async fn enable(
+    State(state): State<AppState>,
+    user: AuthedUser,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<EnableView>, ApiError> {
+    user.must_operate("enabling a pack for an agent")?;
+    let agent = agent_of(&state, &id).await?;
+    let _changing = CHANGING.lock().await;
+    // As it is now that no other change is under way.
+    let agent = repo::find_by_id(&state.db, agent.id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if let Some(enabled) = enabled_of(&agent.config).remove(&name) {
+        return Ok(Json(EnableView::unchanged(name, enabled.version)));
+    }
+    // The pack's record as it is now, and its skills, read while a
+    // `lanting pack` updating it is waited for: the two of one version.
+    let host = state.mounts.packs.clone();
+    let wanted = name.clone();
+    let (record, skills) = tokio::task::spawn_blocking(move || host.read_skills(&wanted))
+        .await
+        .map_err(joined)?
+        .map_err(|why| ApiError::Conflict(format!("the pack's skills cannot be placed: {why}")))?
+        .ok_or(ApiError::NotFound)?;
+    let manifest = record.manifest;
+    let Admitted {
+        owner,
+        clamped,
+        multi_user,
+        installed,
+        others,
+        servers,
+    } = admit(&state, &agent, &name, &manifest).await?;
 
     let workspace = crate::api::agents::workspace_for(&state, agent.id);
     let placed = if skills.is_empty() {
@@ -2419,6 +2571,90 @@ mod tests {
         let session = resolved(&s, &agent, true).await;
         assert_eq!(names(&session), ["demo-chats", "demo-files"]);
         assert!(!session.mcp_servers["demo-chats"].chats);
+    }
+
+    #[tokio::test]
+    async fn what_enabling_would_do_is_said_before_and_nothing_is_done() {
+        let s = setup(true).await;
+        let plan_of = |s: &Setup, agent: &Agent| {
+            let state = s.state.clone();
+            let operator = s.operator.clone();
+            let path = on(agent);
+            async move {
+                let Json(plan) = plan(State(state), operator, path).await.expect("plan");
+                plan
+            }
+        };
+
+        // Held to a role that allows the pack's least, with MCP and its
+        // servers: the limits raised and MCP turned on, as enabling does.
+        let (member, team, _) = in_sales(&s.state, |policy| {
+            policy.permissions.can_use_mcp = true;
+            policy.mcp_servers = listed(&["demo-chats", "demo-files"]);
+        })
+        .await;
+        let agent = agent_of_user(&s.state, member, Some(team)).await;
+        set_config(
+            &s.state,
+            &agent,
+            json!({"policy": {"resource_limits": {"memory_mb": 1024}, "permissions": {"can_use_mcp": false}}}),
+        )
+        .await;
+        let before = plan_of(&s, &agent).await;
+        assert_eq!(before.refused, None);
+        assert!(!before.enabled);
+        assert_eq!(before.skills, ["demo"]);
+        assert_eq!(
+            before.limits,
+            [Limit {
+                limit: "memory_mb",
+                from: 1024,
+                to: 1536
+            }],
+            "pids_max is the role's 512 already"
+        );
+        assert!(before.mcp_turned_on);
+        assert_eq!(before.mcp_servers, ["demo-chats", "demo-files"]);
+        assert_eq!(before.chats_off, ["demo-chats"]);
+        assert!(!before.restarts, "not running");
+        assert!(
+            config_of(&s.state, &agent).await.get(CONFIG_KEY).is_none(),
+            "nothing done"
+        );
+        assert!(!skills_dir(&s.state, &agent).join("demo").exists());
+
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("enabled");
+        assert_eq!(done.limits, before.limits, "as said");
+        assert_eq!(done.mcp_turned_on, before.mcp_turned_on);
+        assert_eq!(done.skills, before.skills);
+        assert!(plan_of(&s, &agent).await.enabled);
+
+        // A least above the owner's role: refused as enabling refuses it.
+        let s = setup(true).await;
+        let (other, team) = in_role(&s.state, "member").await;
+        let agent = agent_of_user(&s.state, other, Some(team)).await;
+        let refused = plan_of(&s, &agent).await.refused.expect("refused");
+        assert_eq!(refused.status, 403);
+        assert!(
+            refused.error.contains("role member in the team Sales"),
+            "{refused:?}"
+        );
+        let e = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect_err("refused");
+        assert!(matches!(e, ApiError::Forbidden(why) if why == refused.error));
+
+        // Only the operator asks.
+        let someone = AuthedUser {
+            operator: false,
+            ..s.operator.clone()
+        };
+        let e = plan(State(s.state.clone()), someone, on(&agent))
+            .await
+            .expect_err("not the operator");
+        assert!(matches!(e, ApiError::Forbidden(_)), "{e:?}");
     }
 
     #[tokio::test]

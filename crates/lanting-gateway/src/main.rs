@@ -1152,7 +1152,9 @@ fn management() -> Router<AppState> {
         .route("/agents/{id}/main", put(api::agents::make_main))
         .route(
             "/agents/{id}/packs/{name}",
-            put(api::packs::enable).delete(api::packs::disable),
+            get(api::packs::plan)
+                .put(api::packs::enable)
+                .delete(api::packs::disable),
         )
         .route(
             "/agents/{id}/cron",
