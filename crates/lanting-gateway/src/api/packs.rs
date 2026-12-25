@@ -1251,11 +1251,15 @@ pub async fn plan(
         .ok_or(ApiError::NotFound)?
         .manifest;
     let enabled = enabled_of(&agent.config).contains_key(&name);
+    let (skills, unplaceable) = match packs::skill_folders(&name, &manifest.skills) {
+        Ok(folders) => (folders, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
     let mut view = PlanView {
         pack: name.clone(),
         version: manifest.version.clone(),
         enabled,
-        skills: packs::skill_folders(&name, &manifest.skills).unwrap_or_default(),
+        skills,
         limits: Vec::new(),
         mcp_turned_on: false,
         mcp_servers: manifest.mcp_servers.keys().cloned().collect(),
@@ -1265,6 +1269,11 @@ pub async fn plan(
         refused: None,
     };
     if enabled {
+        return Ok(Json(view));
+    }
+    // Refused first, as enabling reads the pack's skills first.
+    if let Some(why) = unplaceable {
+        view.refused = Some(skills_unreadable(&name, &why));
         return Ok(Json(view));
     }
     let worked = async {
@@ -1300,6 +1309,20 @@ pub async fn plan(
     Ok(Json(view))
 }
 
+/// The pack's skills cannot be read to be placed, `why`.
+fn skills_unreadable(pack: &str, why: &str) -> Refused {
+    let reason = if why == packs::BUSY {
+        Reason::PackBusy
+    } else {
+        Reason::FilesUnreadable
+    };
+    Refused::conflict(
+        pack,
+        reason,
+        format!("the pack's skills cannot be placed: {why}"),
+    )
+}
+
 /// `PUT /agents/{id}/packs/{name}`.
 pub async fn enable(
     State(state): State<AppState>,
@@ -1323,18 +1346,7 @@ pub async fn enable(
     let (record, skills) = tokio::task::spawn_blocking(move || host.read_skills(&wanted))
         .await
         .map_err(joined)?
-        .map_err(|why| {
-            let reason = if why == packs::BUSY {
-                Reason::PackBusy
-            } else {
-                Reason::FilesUnreadable
-            };
-            Refused::conflict(
-                &name,
-                reason,
-                format!("the pack's skills cannot be placed: {why}"),
-            )
-        })?
+        .map_err(|why| skills_unreadable(&name, &why))?
         .ok_or(ApiError::NotFound)?;
     let manifest = record.manifest;
     let Admitted {
@@ -2929,6 +2941,33 @@ mod tests {
             .await
             .expect_err("not the operator");
         assert!(matches!(e, ApiError::Forbidden(_)), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn skills_that_cannot_be_placed_are_said_before_as_enabling_refuses_them() {
+        let s = setup(false).await;
+        let agent = agent_of_user(&s.state, s.operator.id, None).await;
+        // Two skills that would be placed in the same folder.
+        let record = installed(&manifest("demo", "skills = [\"a/open\", \"b/open\"]\n", ""));
+        s.host.install("demo", &record.text().expect("record"));
+        assert!(s.state.mounts.packs.reload());
+
+        let Json(said) = plan(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("plan");
+        assert!(said.skills.is_empty(), "{said:?}");
+        let refused = said.refused.expect("refused");
+        assert_eq!(refused.status, 409);
+        assert_eq!(refused.reason, Reason::FilesUnreadable);
+        assert!(refused.error.contains("skills/demo-open/"), "{refused:?}");
+        let e = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect_err("refused");
+        assert_eq!(refusal_of(e), refused, "as said");
+        assert!(
+            config_of(&s.state, &agent).await.get(CONFIG_KEY).is_none(),
+            "nothing done"
+        );
     }
 
     #[tokio::test]
