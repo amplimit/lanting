@@ -95,6 +95,9 @@ pub struct ChannelRouter {
     /// writing them to applying them, so a change read before another is
     /// never applied after it.
     dashboard_changes: Arc<Mutex<()>>,
+    /// Told whenever the tables change: the gateway then runs the adapters
+    /// of the chat apps it keeps as they say ([`crate::channel_units`]).
+    changed: Arc<tokio::sync::Notify>,
     /// For tests: held, writes waiting in [`Self::wait_to_write`] wait for
     /// it too ([`Self::hold_writes`]).
     #[cfg(test)]
@@ -411,6 +414,7 @@ impl ChannelRouter {
                 dashboard: Vec::new(),
             })),
             dashboard_changes: Arc::default(),
+            changed: Arc::default(),
             #[cfg(test)]
             writes_held: Arc::default(),
         }
@@ -469,7 +473,15 @@ impl ChannelRouter {
         }
         let next = Arc::new(tables);
         self.tables.store(Arc::clone(&next));
+        self.changed.notify_one();
         Some(next)
+    }
+
+    /// Told once for each change of the tables, or once for several made
+    /// while no one waited.
+    #[must_use]
+    pub fn changes(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.changed)
     }
 
     /// config.toml's accounts and bindings, as the gateway runs with them,

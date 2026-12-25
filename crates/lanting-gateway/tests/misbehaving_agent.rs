@@ -978,7 +978,7 @@ async fn chat_apps_from_the_dashboard_apply_without_a_restart() {
     let made = gw
         .request(
             reqwest::Method::POST,
-            "/settings/chat-apps",
+            "/settings/chat-apps?show_token=true",
             Some(json!({
                 "channel": "telegram",
                 "account_id": "bot",
@@ -1024,7 +1024,7 @@ async fn chat_apps_from_the_dashboard_apply_without_a_restart() {
     let again = gw
         .request(
             reqwest::Method::POST,
-            "/settings/chat-apps/telegram/bot/token",
+            "/settings/chat-apps/telegram/bot/token?show_token=true",
             None,
         )
         .await;
@@ -1092,7 +1092,7 @@ async fn a_managed_adapter_gets_its_settings_and_the_log_keeps_no_secret() {
     let made = gw
         .request(
             reqwest::Method::POST,
-            "/settings/chat-apps",
+            "/settings/chat-apps?show_token=true",
             Some(json!({
                 "channel": "telegram",
                 "account_id": "bot",

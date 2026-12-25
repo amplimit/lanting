@@ -1,0 +1,76 @@
+# Template unit for the adapters of the chat apps the gateway keeps (issue
+# #519): the gateway runs one instance for each chat app of a kind,
+# lanting-channel-<kind>@<account>.service, with the account id escaped as
+# systemd-escape does (`-` becomes \x2d).
+#
+# `sudo lanting channel install <kind>` installs it, once for each kind, as
+# /usr/local/lib/systemd/system/lanting-channel-<kind>@.service, beside the
+# adapter's binary /usr/local/bin/lanting-channel-<kind> (%p below). Do not
+# enable or start its instances by hand: the gateway starts, restarts and
+# stops those of its chat apps, and leaves alone any it did not start. Put
+# local changes in a drop-in (`systemctl edit lanting-channel-<kind>@`).
+#
+# The gateway writes what an instance is given to
+# /run/lanting/channels/<kind>/<account>.env (root's, 0600), which systemd
+# reads as root before it starts the adapter as a user of its own:
+# LANTING_MANAGED, LANTING_CHANNEL_ID, LANTING_ACCOUNT_ID,
+# LANTING_GATEWAY_SOCKET (the socket to connect to), LANTING_GATEWAY (the
+# gateway's TCP address) and LANTING_ADAPTER_TOKEN. The adapter connects
+# over the socket: the gateway sends the chat app's secrets over it, and
+# only to a process of this unit.
+#
+#   journalctl -u 'lanting-channel-<kind>@<account>.service'
+
+[Unit]
+Description=Lanting adapter %p for the chat app %I
+Documentation=https://github.com/amplimit/lanting/blob/main/docs/en/channels.md
+Wants=network-online.target
+After=network-online.target lanting.service
+# Not stopped with the gateway: while it is down, an adapter that exits
+# (failing to connect) is started again every few seconds. To stop them all:
+#   systemctl stop 'lanting-channel-*@*'
+# The gateway looks at its instances every minute; systemd retries in
+# between without giving up.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/%p
+EnvironmentFile=/run/lanting/channels/%j/%I.env
+DynamicUser=yes
+# What the adapter keeps between runs: /var/lib/lanting-channel-<kind>/<account>.
+StateDirectory=%p/%I
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+UMask=0077
+
+# The adapter reaches its platform over the network and the gateway over
+# /run/lanting/channel.sock, which it may connect to though /run is read-only
+# here: connecting needs write permission on the socket only.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=512M
+TasksMax=128

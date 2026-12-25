@@ -315,6 +315,7 @@ pub async fn handler(
     State(state): State<AppState>,
     Query(q): Query<ChannelQuery>,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    unix: Option<axum::Extension<axum::extract::ConnectInfo<crate::channel_units::Peer>>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
@@ -322,6 +323,9 @@ pub async fn handler(
     let token = authenticate(&state, &tables, &q, &headers).await?;
     let account_id = q.account.clone();
     let channel_id = q.channel.clone();
+    let unix = unix.map(|axum::Extension(axum::extract::ConnectInfo(unix))| unix);
+    let key = AccountKey::new(&channel_id, &account_id);
+    let instance = only_its_instance(&state, &tables, &key, unix.as_ref()).await?;
     let managed = if q.managed {
         if !tables
             .from_dashboard
@@ -338,15 +342,27 @@ pub async fn handler(
                  own settings, so it connects without managed=true"
             )));
         }
-        let peer = peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip());
-        Some(
-            crate::auth::private_transport(
-                state.trusted_proxies.as_deref().map(Vec::as_slice),
-                peer,
-                &headers,
-            )
-            .err(),
-        )
+        let withheld = match &unix {
+            // The instance the gateway runs, as checked above.
+            _ if instance => None,
+            // Over the gateway's socket: only to an instance it runs.
+            Some(unix) => state
+                .channel_units
+                .instance_peer(&key, unix)
+                .await
+                .err()
+                .map(|why| why.to_string()),
+            None => {
+                let peer = peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip());
+                crate::auth::private_transport(
+                    state.trusted_proxies.as_deref().map(Vec::as_slice),
+                    peer,
+                    &headers,
+                )
+                .err()
+            }
+        };
+        Some(withheld)
     } else {
         None
     };
@@ -358,6 +374,46 @@ pub async fn handler(
     Ok(ws.on_upgrade(move |socket| {
         handle_session(socket, state, channel_id, account_id, token, session)
     }))
+}
+
+/// Where the gateway runs the adapter of the chat app `key` (issue #519),
+/// that instance alone gets in, on every route of the channel protocol and
+/// managed or not: over the gateway's socket, as a process of its unit
+/// ([`crate::channel_units::Units::instance_peer`]). Refused (403) over TCP,
+/// or from any other process, so a token shown or used before cannot take
+/// the account from it; turned away as for now (503) when systemd does not
+/// say how the instance is. Whether it was checked so.
+pub(crate) async fn only_its_instance(
+    state: &AppState,
+    tables: &ChannelTables,
+    key: &AccountKey,
+    unix: Option<&crate::channel_units::Peer>,
+) -> Result<bool, ApiError> {
+    use crate::channel_units::Refused;
+    if !tables.from_dashboard.contains_key(key) || !state.channel_units.runs(key) {
+        return Ok(false);
+    }
+    let unit = crate::channel_units::unit_name(&key.channel, &key.account_id);
+    let why = match unix {
+        Some(peer) => match state.channel_units.instance_peer(key, peer).await {
+            Ok(()) => return Ok(true),
+            // Logged, at most once a minute, as it was asked.
+            Err(Refused::Unanswered(why)) => return Err(ApiError::Unavailable(why)),
+            Err(Refused::Not(why)) => why,
+        },
+        None => format!(
+            "the gateway runs this chat app's adapter as {unit}: only that instance connects, \
+             over {}",
+            state.channel_units.socket().display()
+        ),
+    };
+    warn!(
+        channel = %key.channel,
+        account = %key.account_id,
+        reason = %why,
+        "refused a connection for a chat app whose adapter the gateway runs"
+    );
+    Err(ApiError::Forbidden(why))
 }
 
 /// For tests: a managed session of an account here, once its first settings
@@ -410,9 +466,14 @@ pub async fn file(
     State(state): State<AppState>,
     Query(q): Query<ChannelQuery>,
     axum::extract::Path((agent, file)): axum::extract::Path<(String, String)>,
+    unix: Option<axum::Extension<axum::extract::ConnectInfo<crate::channel_units::Peer>>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    authenticate(&state, &state.channel_router.tables(), &q, &headers).await?;
+    let tables = state.channel_router.tables();
+    authenticate(&state, &tables, &q, &headers).await?;
+    let unix = unix.map(|axum::Extension(axum::extract::ConnectInfo(unix))| unix);
+    let key = AccountKey::new(&q.channel, &q.account);
+    only_its_instance(&state, &tables, &key, unix.as_ref()).await?;
     let agent = lanting_core::AgentId::from_str(&agent).map_err(|_| ApiError::NotFound)?;
     let outbox = crate::outbox::dir(&state.workspace_root, agent);
     let (channel, account) = (q.channel.clone(), q.account.clone());
@@ -499,6 +560,7 @@ fn received() -> &'static std::sync::Mutex<HashMap<(lanting_core::AgentId, Strin
 pub async fn upload(
     State(state): State<AppState>,
     Query(q): Query<UploadQuery>,
+    unix: Option<axum::Extension<axum::extract::ConnectInfo<crate::channel_units::Peer>>>,
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Result<axum::Json<lanting_core::Attachment>, ApiError> {
@@ -511,6 +573,14 @@ pub async fn upload(
     };
     let tables = state.channel_router.tables();
     authenticate(&state, &tables, &account, &headers).await?;
+    let unix = unix.map(|axum::Extension(axum::extract::ConnectInfo(unix))| unix);
+    only_its_instance(
+        &state,
+        &tables,
+        &AccountKey::new(&q.channel, &q.account),
+        unix.as_ref(),
+    )
+    .await?;
     channel_id_codec::validate_channel_id_part("sender_id", &q.sender)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     if q.sender.len() > MAX_SENDER_BYTES {
