@@ -138,7 +138,14 @@ fn secret_name(account_id: &str, field: &str) -> String {
     format!("{account_id}.{field}")
 }
 
-fn check_id(id: &str) -> Result<(), ApiError> {
+fn check_id(kind: &str, id: &str) -> Result<(), ApiError> {
+    if crate::channel_units::unit_name(kind, id).len() > crate::channel_units::UNIT_NAME_MAX {
+        return Err(ApiError::BadRequest(format!(
+            "with each `-` written as `\\x2d`, the adapter's unit name for this id is longer than \
+             the {} bytes systemd takes: use fewer `-`",
+            crate::channel_units::UNIT_NAME_MAX
+        )));
+    }
     let fits = !id.is_empty()
         && id.chars().count() <= MAX_ID_CHARS
         && id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
@@ -1108,7 +1115,7 @@ pub async fn create(
 ) -> Result<(StatusCode, Json<TokenGiven>), ApiError> {
     user.must_operate(WHAT)?;
     let kind = kind_of(&req.channel)?;
-    check_id(&req.account_id)?;
+    check_id(kind.kind, &req.account_id)?;
     may_show_token(&state, &AccountKey::new(kind.kind, &req.account_id), &show).await?;
     let fields = AccountFields {
         agent_id: check_agent(&state, req.agent_id.as_deref()).await?,
@@ -1624,6 +1631,31 @@ pub async fn set_secret(
     }))
 }
 
+/// A new adapter token for the chat app `channel` / `account_id`, kept in
+/// place of the old one and applied, which closes the session it let in:
+/// the token and the chat app now.
+async fn token_anew(
+    state: &AppState,
+    channel: &str,
+    account_id: &str,
+) -> Result<(String, Kept), ApiError> {
+    keyring(state)?;
+    let _changing = state.channel_router.changing().await;
+    kept(state, channel, account_id).await?;
+    let token = new_token()?;
+    let now = keep_credential(
+        state,
+        channel,
+        account_id,
+        true,
+        (&token_provider(channel), account_id),
+        token.as_bytes(),
+    )
+    .await?;
+    apply_made(state, channel, account_id).await;
+    Ok((token, now))
+}
+
 /// `POST /settings/chat-apps/{channel}/{account}/token`: a new adapter
 /// token, in place of the old one, whose session is closed at once.
 pub async fn regenerate_token(
@@ -1634,20 +1666,7 @@ pub async fn regenerate_token(
 ) -> Result<Json<TokenGiven>, ApiError> {
     user.must_operate(WHAT)?;
     may_show_token(&state, &AccountKey::new(&channel, &account_id), &show).await?;
-    keyring(&state)?;
-    let _changing = state.channel_router.changing().await;
-    kept(&state, &channel, &account_id).await?;
-    let token = new_token()?;
-    let now = keep_credential(
-        &state,
-        &channel,
-        &account_id,
-        true,
-        (&token_provider(&channel), &account_id),
-        token.as_bytes(),
-    )
-    .await?;
-    apply_made(&state, &channel, &account_id).await;
+    let (token, now) = token_anew(&state, &channel, &account_id).await?;
     audit::record(
         &state.db,
         user.id,
@@ -1666,6 +1685,37 @@ pub async fn regenerate_token(
         chat_app: dashboard_view(&state, &config, &now).await?,
         adapter_token: show.show_token.then_some(token),
     }))
+}
+
+/// A new adapter token for the chat app `key`, made as the gateway takes its
+/// adapter on (issue #519): no token shown or used before lets anything in
+/// once the gateway runs it. Audited as the gateway's; `None`, logged, when
+/// it cannot be made.
+pub(crate) async fn renew_token(state: &AppState, key: &AccountKey) -> Option<String> {
+    match token_anew(state, &key.channel, &key.account_id).await {
+        Ok((token, now)) => {
+            audit::record(
+                &state.db,
+                state.bootstrap_user_id,
+                None,
+                None,
+                "chat_app.token.regenerated",
+                json!({
+                    "channel": key.channel,
+                    "account_id": key.account_id,
+                    "token_revision": now.token_revision,
+                    "by": "gateway",
+                    "why": "the gateway starts the chat app's adapter",
+                }),
+            )
+            .await;
+            Some(token)
+        }
+        Err(e) => {
+            tracing::warn!(channel = %key.channel, account = %key.account_id, error = ?e, "could not give a chat app a new adapter token as the gateway takes its adapter on");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3240,6 +3290,75 @@ mod tests {
             }
         }
 
+        /// What the gateway logs from now on, kept, for this thread. Every
+        /// test here that reads the log, or reaches a callsite another reads,
+        /// takes one: with a single scoped subscriber, tracing takes a
+        /// callsite's interest from the default of the thread that reaches it
+        /// first, and a thread without one would keep it from the others.
+        fn logging() -> (Logged, tracing::subscriber::DefaultGuard) {
+            let logged = Logged::default();
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_env_filter(tracing_subscriber::EnvFilter::new(
+                        "lanting_gateway=trace,lanting_db=trace",
+                    ))
+                    .with_writer(logged.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            (logged, guard)
+        }
+
+        /// The next frame of `adapter`, whatever it is connected over.
+        async fn frame_over<S>(adapter: &mut tokio_tungstenite::WebSocketStream<S>) -> ChannelFrame
+        where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(10), adapter.next())
+                    .await
+                    .expect("a frame in time")
+                    .expect("open")
+                    .expect("read");
+                if let tungstenite::Message::Text(text) = message {
+                    return serde_json::from_str(&text).expect("a frame");
+                }
+            }
+        }
+
+        /// The adapters' routes of `state` on a Unix socket at `path`, as the
+        /// gateway serves them.
+        fn served_on_socket(state: AppState, path: &std::path::Path) {
+            let listener = tokio::net::UnixListener::bind(path).expect("bind");
+            let service = crate::adapter_routes()
+                .with_state(state)
+                .into_make_service_with_connect_info::<crate::channel_units::Peer>();
+            tokio::spawn(async move { axum::serve(listener, service).await });
+        }
+
+        /// A connection over the socket at `path` for the chat app `sales`.
+        async fn over_socket(
+            path: &std::path::Path,
+            token: &str,
+            query: &str,
+        ) -> Result<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>, tungstenite::Error>
+        {
+            let stream = tokio::net::UnixStream::connect(path)
+                .await
+                .expect("connect");
+            let mut request =
+                format!("ws://localhost/api/v1/channel?channel=lark&account=sales{query}")
+                    .into_client_request()
+                    .expect("ws request");
+            request.headers_mut().insert(
+                "x-adapter-token",
+                tungstenite::http::HeaderValue::from_str(token).expect("token"),
+            );
+            tokio_tungstenite::client_async(request, stream)
+                .await
+                .map(|(adapter, _)| adapter)
+        }
+
         /// The channel WebSocket of `state`, served on this host; seen as
         /// coming from `peer` when given, as a request from the network.
         async fn served(state: AppState, peer: Option<SocketAddr>) -> SocketAddr {
@@ -3481,16 +3600,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_managed_adapter_is_sent_its_settings_and_secrets_only_over_loopback_or_tls() {
-            let logged = Logged::default();
-            let _logging = tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .with_env_filter(tracing_subscriber::EnvFilter::new(
-                        "lanting_gateway=trace,lanting_db=trace",
-                    ))
-                    .with_writer(logged.clone())
-                    .with_ansi(false)
-                    .finish(),
-            );
+            let (logged, _logging) = logging();
             let f = fixture().await;
             let (_, Json(made)) = create(
                 State(f.state.clone()),
@@ -3886,23 +3996,36 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn over_tcp_an_adapter_the_gateway_runs_is_sent_no_secret() {
-            // A subscriber of this test's own, taking what the gateway logs
-            // here: the first event at a callsite on a thread without one
-            // would have tracing take it as of no interest to the test that
-            // reads the log (one scoped subscriber alone is asked through the
-            // thread's default).
-            let _logging = tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .with_env_filter(tracing_subscriber::EnvFilter::new("lanting_gateway=trace"))
-                    .with_writer(Logged::default())
-                    .finish(),
-            );
+        async fn where_the_gateway_runs_the_adapter_only_its_instance_gets_in() {
+            use crate::channel_units::tests::{
+                Systemd, Told, adapter_binary, me, running, scripted,
+            };
+            use std::sync::{Arc, Mutex};
+            let (logged, _logging) = logging();
             let mut f = fixture().await;
             let dir = tempfile::tempdir().unwrap();
-            f.state.channel_units = std::sync::Arc::new(crate::channel_units::tests::running(
-                std::sync::Arc::new(crate::upgrade::tests::Script::default()),
-                std::sync::Arc::new(crate::channel_units::ProcFs),
+            let unit = "lanting-channel-lark@sales.service";
+            let cgroup = format!("/system.slice/system-lanting\\x2dchannel\\x2dlark.slice/{unit}");
+            let systemd = Arc::new(Mutex::new(Systemd {
+                installed: vec!["lark".into()],
+                binary: adapter_binary(dir.path()),
+                ..Systemd::default()
+            }));
+            systemd
+                .lock()
+                .unwrap()
+                .cgroup
+                .insert(unit.into(), cgroup.clone());
+            let me_pid = i32::try_from(std::process::id()).unwrap();
+            // This process, as /proc would say of a process of `cgroup`.
+            let in_cgroup = |cgroup: &str| {
+                let mut told = Told::default();
+                told.0.insert(me_pid, (format!("0::{cgroup}\n"), me()));
+                Arc::new(told)
+            };
+            f.state.channel_units = Arc::new(running(
+                scripted(Arc::clone(&systemd)),
+                in_cgroup(&cgroup),
                 dir.path(),
             ));
             let (_, Json(made)) = create(
@@ -3915,24 +4038,85 @@ mod tests {
             .expect("create");
             assert_eq!(made.adapter_token, None);
             put_secret(&f, APP_SECRET).await;
+            // As a token shown or used before the gateway ran the adapter.
             let token = adapter_token(&f.state, &AccountKey::new("lark", "sales"))
                 .await
                 .expect("token");
-            // From loopback, as a forwarder on this host would connect.
+
+            // Over TCP, from loopback as a forwarder would connect, managed
+            // or not: refused.
             let local = served(f.state.clone(), None).await;
-            let mut adapter = opened(local, &token, "&managed=true", &[]).await;
-            let sent = settings(&mut adapter).await;
-            assert!(sent.secrets.is_empty());
-            let why = sent.withheld.expect("withheld");
-            assert!(why.contains("lanting-channel-lark@sales.service"), "{why}");
-            let listed = shown_when(&f, |v| v.secrets_withheld.is_some()).await;
+            for query in ["", "&managed=true"] {
+                match connect(local, ("lark", "sales"), &token, query, &[]).await {
+                    Err(tungstenite::Error::Http(refused)) => {
+                        assert_eq!(refused.status(), tungstenite::http::StatusCode::FORBIDDEN);
+                    }
+                    other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+                }
+            }
+            // So are the files.
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("x-adapter-token", token.parse().unwrap());
+            let file = crate::api::channel::file(
+                State(f.state.clone()),
+                Query(crate::api::channel::ChannelQuery {
+                    channel: "lark".into(),
+                    account: "sales".into(),
+                    since: None,
+                    writing: false,
+                    managed: false,
+                }),
+                Path((AgentId::new().to_string(), "x".into())),
+                None,
+                headers,
+            )
+            .await;
             assert!(
-                listed
-                    .last_error
-                    .as_deref()
-                    .is_some_and(|e| e.starts_with("secrets withheld: the gateway runs")),
-                "{listed:?}"
+                matches!(file, Err(ApiError::Forbidden(_))),
+                "{:?}",
+                file.map(|_| ())
             );
+
+            // Over the socket, as a process of the unit: in, with the secret.
+            let socket = dir.path().join("adapters.sock");
+            served_on_socket(f.state.clone(), &socket);
+            let mut adapter = over_socket(&socket, &token, "&managed=true")
+                .await
+                .expect("the instance gets in");
+            let frame = frame_over(&mut adapter).await;
+            assert!(matches!(frame, ChannelFrame::Commands(_)), "{frame:?}");
+            match frame_over(&mut adapter).await {
+                ChannelFrame::Settings(sent) => {
+                    assert_eq!(sent.secrets["app_secret"], APP_SECRET);
+                    assert_eq!(sent.withheld, None);
+                }
+                other => panic!("expected settings, got {other:?}"),
+            }
+            adapter.close(None).await.expect("close");
+
+            // From a process of any other cgroup: refused, managed or not.
+            let mut elsewhere = f.state.clone();
+            elsewhere.channel_units = Arc::new(running(
+                scripted(Arc::clone(&systemd)),
+                in_cgroup("/user.slice/user-1000.slice/session-1.scope"),
+                dir.path(),
+            ));
+            let other_socket = dir.path().join("elsewhere.sock");
+            served_on_socket(elsewhere, &other_socket);
+            for query in ["", "&managed=true"] {
+                match over_socket(&other_socket, &token, query).await {
+                    Err(tungstenite::Error::Http(refused)) => {
+                        assert_eq!(refused.status(), tungstenite::http::StatusCode::FORBIDDEN);
+                    }
+                    other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+                }
+            }
+            let log = logged.text();
+            assert!(
+                log.contains("refused a connection for a chat app whose adapter the gateway runs"),
+                "the refusals are logged: {log}"
+            );
+            assert!(!log.contains(APP_SECRET));
         }
     }
 }

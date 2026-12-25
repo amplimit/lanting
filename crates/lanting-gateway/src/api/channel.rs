@@ -323,6 +323,9 @@ pub async fn handler(
     let token = authenticate(&state, &tables, &q, &headers).await?;
     let account_id = q.account.clone();
     let channel_id = q.channel.clone();
+    let unix = unix.map(|axum::Extension(axum::extract::ConnectInfo(unix))| unix);
+    let key = AccountKey::new(&channel_id, &account_id);
+    let instance = only_its_instance(&state, &tables, &key, unix.as_ref()).await?;
     let managed = if q.managed {
         if !tables
             .from_dashboard
@@ -339,21 +342,11 @@ pub async fn handler(
                  own settings, so it connects without managed=true"
             )));
         }
-        let key = AccountKey::new(&channel_id, &account_id);
-        let withheld = match unix {
-            // Over the gateway's socket: only to the instance it runs.
-            Some(axum::Extension(axum::extract::ConnectInfo(unix))) => {
-                state.channel_units.instance_peer(&key, unix).await.err()
-            }
-            // The gateway runs the adapter: its secrets go to that instance
-            // and over the socket alone, as a forwarder on this host makes
-            // the network look like loopback.
-            None if state.channel_units.runs(&key) => Some(format!(
-                "the gateway runs this chat app's adapter as {}: its secrets go only to that \
-                 instance, over {}",
-                crate::channel_units::unit_name(&channel_id, &account_id),
-                state.channel_units.socket().display()
-            )),
+        let withheld = match &unix {
+            // The instance the gateway runs, as checked above.
+            _ if instance => None,
+            // Over the gateway's socket: only to an instance it runs.
+            Some(unix) => state.channel_units.instance_peer(&key, unix).await.err(),
             None => {
                 let peer = peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip());
                 crate::auth::private_transport(
@@ -376,6 +369,42 @@ pub async fn handler(
     Ok(ws.on_upgrade(move |socket| {
         handle_session(socket, state, channel_id, account_id, token, session)
     }))
+}
+
+/// Where the gateway runs the adapter of the chat app `key` (issue #519),
+/// that instance alone gets in, on every route of the channel protocol and
+/// managed or not: over the gateway's socket, as a process of its unit
+/// ([`crate::channel_units::Units::instance_peer`]). Refused (403) over TCP,
+/// or from any other process, so a token shown or used before cannot take
+/// the account from it. Whether it was checked so.
+pub(crate) async fn only_its_instance(
+    state: &AppState,
+    tables: &ChannelTables,
+    key: &AccountKey,
+    unix: Option<&crate::channel_units::Peer>,
+) -> Result<bool, ApiError> {
+    if !tables.from_dashboard.contains_key(key) || !state.channel_units.runs(key) {
+        return Ok(false);
+    }
+    let unit = crate::channel_units::unit_name(&key.channel, &key.account_id);
+    let why = match unix {
+        Some(peer) => match state.channel_units.instance_peer(key, peer).await {
+            Ok(()) => return Ok(true),
+            Err(why) => why,
+        },
+        None => format!(
+            "the gateway runs this chat app's adapter as {unit}: only that instance connects, \
+             over {}",
+            state.channel_units.socket().display()
+        ),
+    };
+    warn!(
+        channel = %key.channel,
+        account = %key.account_id,
+        reason = %why,
+        "refused a connection for a chat app whose adapter the gateway runs"
+    );
+    Err(ApiError::Forbidden(why))
 }
 
 /// For tests: a managed session of an account here, once its first settings
@@ -428,9 +457,14 @@ pub async fn file(
     State(state): State<AppState>,
     Query(q): Query<ChannelQuery>,
     axum::extract::Path((agent, file)): axum::extract::Path<(String, String)>,
+    unix: Option<axum::Extension<axum::extract::ConnectInfo<crate::channel_units::Peer>>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    authenticate(&state, &state.channel_router.tables(), &q, &headers).await?;
+    let tables = state.channel_router.tables();
+    authenticate(&state, &tables, &q, &headers).await?;
+    let unix = unix.map(|axum::Extension(axum::extract::ConnectInfo(unix))| unix);
+    let key = AccountKey::new(&q.channel, &q.account);
+    only_its_instance(&state, &tables, &key, unix.as_ref()).await?;
     let agent = lanting_core::AgentId::from_str(&agent).map_err(|_| ApiError::NotFound)?;
     let outbox = crate::outbox::dir(&state.workspace_root, agent);
     let (channel, account) = (q.channel.clone(), q.account.clone());
@@ -517,6 +551,7 @@ fn received() -> &'static std::sync::Mutex<HashMap<(lanting_core::AgentId, Strin
 pub async fn upload(
     State(state): State<AppState>,
     Query(q): Query<UploadQuery>,
+    unix: Option<axum::Extension<axum::extract::ConnectInfo<crate::channel_units::Peer>>>,
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Result<axum::Json<lanting_core::Attachment>, ApiError> {
@@ -529,6 +564,14 @@ pub async fn upload(
     };
     let tables = state.channel_router.tables();
     authenticate(&state, &tables, &account, &headers).await?;
+    let unix = unix.map(|axum::Extension(axum::extract::ConnectInfo(unix))| unix);
+    only_its_instance(
+        &state,
+        &tables,
+        &AccountKey::new(&q.channel, &q.account),
+        unix.as_ref(),
+    )
+    .await?;
     channel_id_codec::validate_channel_id_part("sender_id", &q.sender)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     if q.sender.len() > MAX_SENDER_BYTES {
