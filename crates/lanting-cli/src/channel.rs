@@ -108,11 +108,11 @@ pub struct Record {
     pub kind: String,
     /// The version its binary says it is.
     pub version: String,
-    pub source: Source,
     /// SHA-256 of the archive, in lowercase hex.
     pub sha256: String,
-    pub signature: Signature,
     pub installed_at: chrono::DateTime<chrono::Utc>,
+    pub source: Source,
+    pub signature: Signature,
 }
 
 /// An adapter's archive, checked against its checksum, and what its
@@ -580,6 +580,9 @@ impl Machine {
                 return Err(why);
             }
         }
+        if swapped.is_none() && !template_changed {
+            return Ok(Applied::default());
+        }
         let binary = dir.join(&name);
         let binary = binary.canonicalize().unwrap_or(binary);
         let mut restarted = Vec::new();
@@ -631,15 +634,15 @@ impl Machine {
             format: RECORD_FORMAT,
             kind: kind.to_string(),
             version: version.to_string(),
-            source: fetched.source.clone(),
             sha256: fetched.sha256.clone(),
+            installed_at: chrono::Utc::now(),
+            source: fetched.source.clone(),
             signature: match &fetched.checked {
                 Checked::Verified { key_id } => Signature::Verified {
                     key_id: key_id.clone(),
                 },
                 Checked::Unverified(_) => Signature::Unsigned,
             },
-            installed_at: chrono::Utc::now(),
         };
         let text = format!(
             "# {} as `lanting channel` installed it; it rewrites this file.\n\n{}",
