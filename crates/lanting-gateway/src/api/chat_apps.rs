@@ -3887,6 +3887,17 @@ mod tests {
 
         #[tokio::test]
         async fn over_tcp_an_adapter_the_gateway_runs_is_sent_no_secret() {
+            // A subscriber of this test's own, taking what the gateway logs
+            // here: the first event at a callsite on a thread without one
+            // would have tracing take it as of no interest to the test that
+            // reads the log (one scoped subscriber alone is asked through the
+            // thread's default).
+            let _logging = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_env_filter(tracing_subscriber::EnvFilter::new("lanting_gateway=trace"))
+                    .with_writer(Logged::default())
+                    .finish(),
+            );
             let mut f = fixture().await;
             let dir = tempfile::tempdir().unwrap();
             f.state.channel_units = std::sync::Arc::new(crate::channel_units::tests::running(
