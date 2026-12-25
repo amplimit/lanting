@@ -549,6 +549,51 @@ const agentSettings = {
       body409:
         "Another MCP server of the same name would run in place of one of the pack's, or <code>lanting pack</code> is changing packs on the server right now. Do what the gateway says below, then try again.",
       says: "The gateway says: {why}",
+      roleLimit: "The {pack} pack needs {needs}, more than {holder} allows ({allows}).",
+      memory: "memory {value, number} MB",
+      pids: "{value, number} processes",
+      roleMcpOff: "The {pack} pack has MCP servers, and {holder} does not allow MCP.",
+      roleServerMissing:
+        "The {pack} pack's MCP {count, plural, one {server {servers} would not run: {holder} does not list it, on, as the pack has it} other {servers {servers} would not run: {holder} does not list them, on, as the pack has them}}, and an agent held to its owner's role runs only the servers the role lists.",
+      totalMemory:
+        "The {pack} pack needs {needed, number} MB of memory, and the gateway gives all agents together {allowed, number} MB.",
+      ownServersUnreadable: "The agent's own MCP servers cannot be read.",
+      ownServerDiffers:
+        "The agent's MCP settings have a server named <code>{server}</code> that is not the {pack} pack's, which would run in its place.",
+      otherPackServer:
+        "The {other} pack, enabled for this agent, has an MCP server named <code>{server}</code> that is not the {pack} pack's: one of the two would run in the other's place.",
+      ownerServerDiffers:
+        "The owner's role gives the agent an MCP server named <code>{server}</code> that is not the {pack} pack's, which would run in its place.",
+      packBusy: "<code>lanting pack</code> is installing, updating or removing a pack on the server right now.",
+      filesUnreadable: "The {pack} pack's files on the server cannot be read.",
+      skillsNotPlaced: "The {pack} pack's skills could not be placed in the agent's workspace.",
+      holder: {
+        role: "the owner's role {role} in the team {team}",
+        roleNoTeam: "the owner's role {role} in the agent's team",
+        roles: "the owner's roles ({roles})",
+        roleIn: "{role} in {team}",
+        noTeam: "the defaults of an owner in no team",
+        leftTeam: "the policy of an owner no longer in the agent's team",
+        unknown: "the owner's role",
+      },
+      fix: {
+        where: "{kind, select, role {that role} roles {one of those roles} other {the owner's role}}",
+        limits: "Raise the limits in {where} first, then enable the pack again.",
+        mcp: "Turn MCP (can_use_mcp) on in {where} first, then enable the pack again.",
+        servers:
+          "List {count, plural, one {it} other {them}} in {where} first, on, as the pack has {count, plural, one {it} other {them}}, then enable the pack again.",
+        noTeam: "Give the owner a role in a team that allows it first.",
+        leftTeam: "Add the owner to the team again first.",
+        rolesAt: "Roles are changed on the <link>teams page</link>.",
+        totalMemory: "Raise <code>memory_total_mb</code> under <code>[agents]</code> in the server's config.toml first.",
+        ownServersUnreadable: "Fix them in the agent's MCP settings first.",
+        ownServerDiffers: "Rename or remove it in the agent's MCP settings first.",
+        otherPackServer: "Disable the {other} pack for this agent first.",
+        ownerServerDiffers: "Rename or remove it in the owner's role first.",
+        packBusy: "Try again once it is done.",
+        filesUnreadable: "IT looks into it on the server; installing the pack again usually mends it.",
+        skillsNotPlaced: "Look at the agent's workspace, then try again.",
+      },
     },
     done: {
       title: "{pack} enabled",

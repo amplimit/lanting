@@ -58,6 +58,9 @@ import {
   type PackEnabled,
   type PackLimitChange,
   type PackPlan,
+  type PackHolder,
+  type PackRefusal,
+  packRefusal,
   type PacksView,
   packsOf,
   type CronJobView,
@@ -4267,11 +4270,31 @@ function PackServers({ servers, view }: { servers: McpPackServer[]; view: McpVie
   );
 }
 
+/** The reasons of a refusal the dashboard says in its own words. */
+const KNOWN_REASONS: readonly string[] = [
+  "role_limit",
+  "role_mcp_off",
+  "role_server_missing",
+  "total_memory",
+  "own_servers_unreadable",
+  "own_server_differs",
+  "other_pack_server",
+  "owner_server_differs",
+  "pack_busy",
+  "files_unreadable",
+  "skills_not_placed",
+];
+
+/** Whether the dashboard says why `refusal` was made in its own words: a gateway newer than it may give a reason it does not know. */
+function knownReason(refusal: PackRefusal): boolean {
+  return KNOWN_REASONS.includes(refusal.reason?.kind);
+}
+
 /** What enabling or disabling a pack came to, said where the list is. */
 type PackOutcome =
   | { kind: "enabled"; result: PackEnabled }
   | { kind: "disabled"; result: PackDisabled }
-  | { kind: "refused"; status: number; why: string }
+  | { kind: "refused"; status: number; refusal: PackRefusal | null; why: string }
   | { kind: "failed"; why: string };
 
 /** A limit raised, as a person reads it. */
@@ -4358,7 +4381,9 @@ function PacksEditor({
 
   function refusedOrFailed(e: unknown): PackOutcome {
     const why = e instanceof Error ? e.message : String(e);
-    if (e instanceof ApiError && (e.status === 403 || e.status === 409)) return { kind: "refused", status: e.status, why };
+    if (e instanceof ApiError && (e.status === 403 || e.status === 409)) {
+      return { kind: "refused", status: e.status, refusal: packRefusal(e), why };
+    }
     return { kind: "failed", why };
   }
 
@@ -4368,7 +4393,7 @@ function PacksEditor({
     try {
       const plan = await api.packs.plan(agent.id, pack);
       if (plan.refused) {
-        setOutcome({ kind: "refused", status: plan.refused.status, why: plan.refused.error });
+        setOutcome({ kind: "refused", status: plan.refused.status, refusal: plan.refused, why: plan.refused.error });
         return;
       }
       const yes = await confirmed({
@@ -4567,18 +4592,148 @@ function PacksEditor({
   );
 }
 
+/** Who holds the agent to what it may have, as a sentence names it. */
+function holderWords(holder: PackHolder, t: Words): string {
+  switch (holder.kind) {
+    case "role":
+      return holder.team
+        ? t("packs.refused.holder.role", { role: holder.role, team: holder.team })
+        : t("packs.refused.holder.roleNoTeam", { role: holder.role });
+    case "roles":
+      return t("packs.refused.holder.roles", {
+        roles: holder.roles.map((r) => t("packs.refused.holder.roleIn", r)).join(", "),
+      });
+    case "no_team":
+      return t("packs.refused.holder.noTeam");
+    case "left_team":
+      return t("packs.refused.holder.leftTeam");
+    default:
+      return t("packs.refused.holder.unknown");
+  }
+}
+
+/** What to change in the owner's roles for `change` to be allowed. */
+function roleFix(holder: PackHolder, change: "limits" | "mcp" | "servers", count: number, t: Words): string {
+  if (holder.kind === "no_team") return t("packs.refused.fix.noTeam");
+  if (holder.kind === "left_team") return t("packs.refused.fix.leftTeam");
+  const where = t("packs.refused.fix.where", { kind: holder.kind });
+  if (change === "limits") return t("packs.refused.fix.limits", { where });
+  if (change === "mcp") return t("packs.refused.fix.mcp", { where });
+  return t("packs.refused.fix.servers", { where, count });
+}
+
+/**
+ * Why enabling a pack was refused, and what to change first, in the
+ * dashboard's words; `null` for a reason it does not know, which the
+ * gateway's own words then say.
+ */
+function RefusalWords({ refusal }: { refusal: PackRefusal }) {
+  const t = useTranslations("agentSettings");
+  const code = (chunks: React.ReactNode) => <code className="font-mono">{chunks}</code>;
+  const teams = (chunks: React.ReactNode) => (
+    <Link href="/teams" className="underline">
+      {chunks}
+    </Link>
+  );
+  const pack = refusal.pack;
+  const r = refusal.reason;
+  const amount = (limit: "memory_mb" | "pids_max", value: number) =>
+    limit === "memory_mb" ? t("packs.refused.memory", { value }) : t("packs.refused.pids", { value });
+  let why: React.ReactNode;
+  let fix: React.ReactNode;
+  let roles = false;
+  switch (r.kind) {
+    case "role_limit":
+      why = t("packs.refused.roleLimit", {
+        pack,
+        holder: holderWords(r.holder, t),
+        needs: r.limits.map((l) => amount(l.limit, l.needed)).join(", "),
+        allows: r.limits.map((l) => amount(l.limit, l.allowed)).join(", "),
+      });
+      fix = roleFix(r.holder, "limits", 0, t);
+      roles = true;
+      break;
+    case "role_mcp_off":
+      why = t("packs.refused.roleMcpOff", { pack, holder: holderWords(r.holder, t) });
+      fix = roleFix(r.holder, "mcp", 0, t);
+      roles = true;
+      break;
+    case "role_server_missing":
+      why = t("packs.refused.roleServerMissing", {
+        pack,
+        holder: holderWords(r.holder, t),
+        servers: r.servers.join(", "),
+        count: r.servers.length,
+      });
+      fix = roleFix(r.holder, "servers", r.servers.length, t);
+      roles = true;
+      break;
+    case "total_memory":
+      why = t("packs.refused.totalMemory", { pack, needed: r.needed, allowed: r.allowed });
+      fix = t.rich("packs.refused.fix.totalMemory", { code });
+      break;
+    case "own_servers_unreadable":
+      why = t("packs.refused.ownServersUnreadable");
+      fix = t("packs.refused.fix.ownServersUnreadable");
+      break;
+    case "own_server_differs":
+      why = t.rich("packs.refused.ownServerDiffers", { pack, server: r.server, code });
+      fix = t("packs.refused.fix.ownServerDiffers");
+      break;
+    case "other_pack_server":
+      why = t.rich("packs.refused.otherPackServer", { pack, other: r.other, server: r.server, code });
+      fix = t("packs.refused.fix.otherPackServer", { other: r.other });
+      break;
+    case "owner_server_differs":
+      why = t.rich("packs.refused.ownerServerDiffers", { pack, server: r.server, code });
+      fix = t("packs.refused.fix.ownerServerDiffers");
+      roles = true;
+      break;
+    case "pack_busy":
+      why = t.rich("packs.refused.packBusy", { code });
+      fix = t("packs.refused.fix.packBusy");
+      break;
+    case "files_unreadable":
+      why = t("packs.refused.filesUnreadable", { pack });
+      fix = t("packs.refused.fix.filesUnreadable");
+      break;
+    case "skills_not_placed":
+      why = t("packs.refused.skillsNotPlaced", { pack });
+      fix = t("packs.refused.fix.skillsNotPlaced");
+      break;
+    default:
+      return null;
+  }
+  return (
+    <>
+      <p className="m-0 mt-1 wrap-anywhere">{why}</p>
+      <p className="m-0 mt-1">{fix}</p>
+      {roles && <p className="m-0 mt-2 text-xs">{t.rich("packs.refused.fix.rolesAt", { link: teams })}</p>}
+    </>
+  );
+}
+
 /** What enabling or disabling did, or why it was not done. */
 function PackOutcomeNotice({ outcome }: { outcome: PackOutcome }) {
   const t = useTranslations("agentSettings");
   const code = (chunks: React.ReactNode) => <code className="font-mono">{chunks}</code>;
   if (outcome.kind === "refused") {
     const forbidden = outcome.status === 403;
+    const known = outcome.refusal && knownReason(outcome.refusal);
     return (
       <div className="notice notice-danger mb-3" role="alert">
         <p className="m-0 font-medium">{forbidden ? t("packs.refused.title403") : t("packs.refused.title409")}</p>
-        <p className="m-0 mt-1">{forbidden ? t("packs.refused.body403") : t.rich("packs.refused.body409", { code })}</p>
-        <p className="m-0 mt-2 wrap-anywhere">{t("packs.refused.says", { why: outcome.why })}</p>
-        {forbidden && (
+        {known && outcome.refusal ? (
+          <RefusalWords refusal={outcome.refusal} />
+        ) : (
+          <>
+            <p className="m-0 mt-1">
+              {forbidden ? t("packs.refused.body403") : t.rich("packs.refused.body409", { code })}
+            </p>
+            <p className="m-0 mt-2 wrap-anywhere">{t("packs.refused.says", { why: outcome.why })}</p>
+          </>
+        )}
+        {forbidden && !known && (
           <p className="m-0 mt-2 text-xs">
             {t.rich("packs.refused.roles", {
               link: (chunks) => (

@@ -1046,8 +1046,48 @@ export type PackPlan = {
   chats_off: string[];
   /** The agent runs: enabling restarts it. */
   restarts: boolean;
-  refused: { status: number; error: string } | null;
+  refused: PackRefusal | null;
 };
+
+/** What sets the most an agent held to its owner's role may have, as a refusal names it. */
+export type PackHolder =
+  | { kind: "role"; role: string; team: string | null }
+  | { kind: "roles"; roles: { role: string; team: string }[] }
+  | { kind: "no_team" }
+  | { kind: "left_team" }
+  | { kind: "unknown" };
+
+/** Why enabling a pack is refused, for the dashboard to say in its own words. */
+export type PackReason =
+  | {
+      kind: "role_limit";
+      holder: PackHolder;
+      limits: { limit: "memory_mb" | "pids_max"; needed: number; allowed: number }[];
+    }
+  | { kind: "role_mcp_off"; holder: PackHolder }
+  | { kind: "role_server_missing"; holder: PackHolder; servers: string[] }
+  | { kind: "total_memory"; needed: number; allowed: number }
+  | { kind: "own_servers_unreadable" }
+  | { kind: "own_server_differs"; server: string }
+  | { kind: "other_pack_server"; other: string; server: string }
+  | { kind: "owner_server_differs"; server: string }
+  | { kind: "pack_busy" }
+  | { kind: "files_unreadable" }
+  | { kind: "skills_not_placed" };
+
+/** Why enabling a pack is refused (403 or 409): `error` in English, as the API says it. */
+export type PackRefusal = { status: number; error: string; pack: string; reason: PackReason };
+
+/** The refusal an answer to enabling a pack carries (`refusal`, beside `error`), if it does. */
+export function packRefusal(e: unknown): PackRefusal | null {
+  if (!(e instanceof ApiError)) return null;
+  try {
+    const body = JSON.parse(e.body) as { refusal?: PackRefusal };
+    return body.refusal ?? null;
+  } catch {
+    return null;
+  }
+}
 
 /** What enabling a pack for an agent did. */
 export type PackEnabled = {
