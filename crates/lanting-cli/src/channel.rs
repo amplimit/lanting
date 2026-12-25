@@ -2092,7 +2092,7 @@ mod tests {
 
         let archive = archive_of("telegram", "0.4.1");
         let (http, github) = releases_with("telegram", "0.4.1", "", &archive, None).await;
-        let row = step(http, github).await;
+        let row = step(http.clone(), github.clone()).await;
         assert_eq!(row.status, Status::Updated, "{row:?}");
         assert!(row.result.contains("--unsigned-ok"), "{row:?}");
         assert_eq!((row.from.as_str(), row.to.as_str()), ("0.4.0", "v0.4.1"));

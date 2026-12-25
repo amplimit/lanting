@@ -2344,11 +2344,7 @@ pub(crate) async fn restart_watched(
 /// not run the file at `binary` or an older copy of it (the list names them
 /// under it, as v0.2.13 could write it, but they run a binary of their
 /// own), or that could not be looked at, not running: they are left alone.
-pub(crate) fn units_of(
-    adapter: &Adapter,
-    binary: &Path,
-    host: &impl Host,
-) -> (Vec<String>, Vec<String>) {
+fn units_of(adapter: &Adapter, binary: &Path, host: &impl Host) -> (Vec<String>, Vec<String>) {
     let old = binary.with_file_name(format!(
         "{}.old",
         binary

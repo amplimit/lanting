@@ -51,7 +51,7 @@ use crate::AppState;
 use crate::channel_router::AccountKey;
 use crate::upgrade::Launcher;
 
-pub use lanting_core::channel_units::{ENV_DIR, RUNTIME_DIR, escape, template_name, unit_name};
+pub use lanting_core::channel_units::{ENV_DIR, RUNTIME_DIR, template_name, unit_name};
 
 /// Below [`RUNTIME_DIR`]: the socket the adapters connect to.
 const SOCKET_NAME: &str = "channel.sock";
@@ -1247,6 +1247,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::upgrade::tests::Script;
+    use lanting_core::channel_units::escape;
 
     /// systemd as tests see it: the units there, with how each is, changed
     /// by start, restart and stop as systemd would; a template is there for
