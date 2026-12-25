@@ -130,6 +130,13 @@ sudo lanting pack remove video
 
 **设置。** 能力包的 `[[settings]]` 属于整个网关，在能力包页面上编辑：只接受清单声明的设置，每个的值必须符合其类型，`int` 还必须在 `min` 与 `max` 之间；`string` 是一行可打印文本，不能含换行、NUL 或其他控制字符，开头和结尾也不能有空格。设置文件每行一个 `name=value`，名字和值都会去掉两端空白。它不是 shell 文件：能力包的工具应逐行读取，绝不能 `source` 它，因为值按原样取用，引号和 `$` 也不例外。空行和以 `#` 开头的行保持原样，`export name=value` 这样的行也保持原样，它不设置任何东西；文件开头的字节顺序标记（BOM）不算第一个名字的一部分。设置给定值的行会被修改（同一个名字出现多次时每一行都改），其他每一行保持原样；没有任何行设置的设置会添加到末尾，行尾与文件第一行相同（`\r\n` 或 `\n`）。文件写成旁边的一个新文件，属主、属组和权限位与原文件相同（新建的文件归 root 所有，权限 0644），再重命名覆盖原文件，并把这次重命名写入磁盘；沿途每一级目录和文件本身都不跟随链接打开。能力包的工具在下一条命令时读取它。写入时以共享方式持有 `lanting pack` 的锁，与启用时读取能力包文件一样：正在安装、更新或移除能力包的 `lanting pack` 最多等待两秒，它运行期间写入会被拒绝（409）。所以更新（在运行能力包的安装脚本之前读取设置文件，之后再写回）绝不会把它读到的内容写回去、覆盖期间设置的值。能力包的记录在锁内重新读取，设置按此时的清单检查：网关上次读取记录之后能力包被更新或重新安装的，会被拒绝（409，请重新查看它的设置）；已被移除的返回 404。审计为 `pack.settings.changed`，只记下被设置的设置名，绝不记录它们的值。
 
+### 在仪表盘上
+<a id="on-the-dashboard"></a>
+
+运维者的 **能力包** 页面（`/packs`，在侧边栏的 **管理** 列表中）列出每个已安装的能力包：描述、版本、来源以及签名是否通过验证（用 `--unsigned-ok` 安装的标为 **未验证**，因为无法说明它是谁做的）、它放进每个 Agent 沙箱的内容和为 Agent 启用后给它的内容、它的设置（在这里编辑，发送前按类型和范围检查；409 表示宿主机上正在修改能力包，或者本页读取之后它被升级了，并提供重新查看）、为之启用了它的 Agent（标出启用时版本较旧的，以及不为某个 Agent 运行的能力包 MCP 服务器和原因），以及为 Agent 启用了、但已不再安装的能力包。每天检查找到的更新发布版，会连同安装它的命令一起显示。这个页面不安装、不升级也不移除任何东西：它给出由 IT 在服务器上运行的 `sudo lanting pack` 命令。
+
+Agent 的设置页有一个 **能力包** 面板（在 **更多** 下；`#packs`）。运维者在这里启用和停用能力包：启用前，确认框根据 `GET /agents/{id}/packs/{name}` 列出将要发生的变化（技能放入的文件夹、每个被提高的限额从多少到多少、是否打开 MCP、给它的服务器以及得不到所有者聊天的服务器、Agent 是否会重启）；所有者的角色或 `[agents] memory_total_mb` 不允许的能力包，或者被同名 MCP 服务器挡住的能力包，会在询问之前就被拒绝，并显示网关给出的原因和需要先修改什么（角色在团队页上修改）。启用之后，按返回结果显示实际做了什么。其他人在这里只能看到为该 Agent 启用的能力包，以及只有运维者能启用的说明。Agent 的 MCP 设置以只读方式列出它的能力包给它的服务器，每个注明所属能力包，以及不运行时的原因（`GET /agents/{id}/mcp` 以 `packs` 返回它们：`name`、`pack`、`chats`、Agent 自己的同名条目代替它运行时的 `own`，以及 `off`）。
+
 ### API
 <a id="api"></a>
 
@@ -137,7 +144,8 @@ sudo lanting pack remove video
 
 | 请求 | 说明 |
 |------|------|
-| `GET /settings/packs` | `packs`：每个已安装能力包的 `name`、`version`、`description`（`en`、`zh`）、`source`、`signature`、`installed_at`、`installed_by`、`limits`、`skills`、`mounts`、`mcp_servers`（希望获得所有者聊天记录的带有 `chats`）、`settings`（按清单声明，附带 `value`，即能力包工具实际使用的值；文件给出的值合法时 `set` 为真）、`settings_problems`（无法读取的设置文件），以及 `agents`，即为之启用了它的 Agent（附带启用时的 `version`；与已安装版本不同时 `outdated` 为真；`mcp_servers_off`，按此刻解析的策略，不为该 Agent 运行的能力包服务器，附原因，例如有另一个同名服务器顶替它运行）。`missing`：为 Agent 启用了、但已不再安装的能力包，以及这些 Agent。是否有更新的发布版暂不显示：在宿主机上运行 `lanting pack list` 查看。 |
+| `GET /settings/packs` | `packs`：每个已安装能力包的 `name`、`version`、`description`（`en`、`zh`）、`source`、`signature`、`installed_at`、`installed_by`、`limits`、`skills`、`mounts`、`tmpfs`、`mcp_servers`（希望获得所有者聊天记录的带有 `chats`）、`settings`（按清单声明，附带 `value`，即能力包工具实际使用的值；文件给出的值合法时 `set` 为真）、`settings_problems`（无法读取的设置文件），以及 `agents`，即为之启用了它的 Agent（附带启用时的 `version`；与已安装版本不同时 `outdated` 为真；`mcp_servers_off`，按此刻解析的策略，不为该 Agent 运行的能力包服务器，附原因，例如有另一个同名服务器顶替它运行）。`newer`：网关每天检查发布版时找到的、从发布版安装的能力包的更新发布版（tag），没有时为 `null`（`update_check = false` 时以及从文件安装的能力包总是 `null`）；由 `lanting pack update` 在宿主机上安装。`missing`：为 Agent 启用了、但已不再安装的能力包，以及这些 Agent。 |
 | `PUT /settings/packs/{name}/settings` | 一个由设置及其值组成的 JSON 对象，例如 `{"max_browsers": 3}`；其他设置保持不变。返回与 `GET` 相同形式的该能力包。清单未声明的设置或它不能接受的值返回 400；无法写入的文件、`lanting pack` 正在修改能力包，或者网关上次读取记录之后能力包被更新，返回 409。 |
+| `GET /agents/{id}/packs/{name}` | 启用会做什么：按启用时的方式计算，但不写入任何东西。`skills`（技能将放入的 `skills/` 文件夹）、`limits`（`limit`、`from`、`to`）、`mcp_turned_on`、`mcp_servers`（能力包的服务器）、`kept_mcp_servers`、`chats_off`、`restarts`（Agent 正在运行，启用会重启它），以及 `refused`：为 `null`，或者启用此刻会返回的 `status`（403 或 409）和 `error`。能力包已经为该 Agent 启用时 `enabled` 为 `true`。没有安装时返回 404。 |
 | `PUT /agents/{id}/packs/{name}` | 启用。返回所做的事：放入的 `skills`、`kept_skills`、提高的 `limits`（`limit`、`from`、`to`）、`mcp_servers`（为该 Agent 运行的能力包服务器）、`kept_mcp_servers`（Agent 自己的 MCP 设置中已按能力包的方式定义、按那里写的方式运行的服务器）、`mcp_turned_on`（MCP 原先对该 Agent 关闭，现已打开）、`chats_off`（希望获得所有者聊天记录、但没有获得的服务器）、`mcp_servers_off`（不运行的能力包服务器，附原因），以及 `restart`（`restarted`，无法重启时附 `error`）。能力包已经启用时 `changed` 为 `false`，什么都不做；没有安装时返回 404。最低要求超过角色限额或 `memory_total_mb`，或者角色关闭了 MCP、没有按能力包的方式列出它的某个服务器，返回 403；技能无法放入、`lanting pack` 正在修改能力包，或者有同名但不属于该能力包的 MCP 服务器（Agent 自己的、为它启用的另一个能力包的，或者所有者策略中、对该 Agent 生效的），返回 409。 |
 | `DELETE /agents/{id}/packs/{name}` | 停用。返回移出的 `skills`、`skills_gone`（已经不在的）、`mcp_left_on`（启用时打开的 MCP 保持打开）和 `restart`。该能力包没有为这个 Agent 启用时返回 404。 |
