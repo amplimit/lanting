@@ -866,6 +866,9 @@ async fn run_asked(
     held: Option<&Updating>,
 ) -> anyhow::Result<()> {
     let (check, json) = (asked.check, asked.json);
+    // Found before the gateway's step: once this binary is replaced, the
+    // path of the running one is gone.
+    let dir = install_dir()?;
     let http = client()?;
     let releases = releases();
     // The adapters' list is read first: a bad one stops the update before
@@ -899,21 +902,21 @@ async fn run_asked(
     let _updating = match gateway.updating {
         Some(lock) => Some(lock),
         None if check || held.is_some() => None,
-        None => Some(Updating::take(&install_dir()?)?),
+        None => Some(Updating::take(&dir)?),
     };
     let probe = reqwest::Client::builder().no_proxy().build()?;
     let gateway_up = !check && answering(&probe, &gateway.listen).await.is_some();
     if !check {
         progress::step(StepId::Adapters);
     }
-    let channels = crate::channel::Machine::system()?;
+    let channels = crate::channel::Machine::system(dir.clone());
     // The binaries put in place are a release's whose template may be
     // another: the `lanting` among them writes it.
     let templates_done = !check
         && matches!(gateway.row.status, Status::Updated | Status::Installed)
         && !channels.installed().is_empty();
     if templates_done {
-        crate::channel::refresh_by(&install_dir()?.join("lanting"));
+        crate::channel::refresh_by(&dir.join("lanting"));
     }
     let packs = crate::pack::installed(&crate::pack::Machine::system(), &http, &releases)
         .await
@@ -3060,7 +3063,10 @@ mod tests {
         std::fs::write(&path, "4242\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let held = Updating::take(dir.path()).expect("a stale file");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{pid}\n"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{pid} lanting update\n")
+        );
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600

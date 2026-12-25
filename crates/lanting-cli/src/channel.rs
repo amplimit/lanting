@@ -159,18 +159,19 @@ pub struct Machine {
 }
 
 impl Machine {
-    /// This machine.
-    pub fn system() -> anyhow::Result<Self> {
-        Ok(Self {
+    /// This machine, with `lanting update`'s lock in `lock_dir` (where
+    /// this `lanting` is).
+    pub fn system(lock_dir: PathBuf) -> Self {
+        Self {
             root: PathBuf::from("/"),
             as_root: true,
             keys: signature::TRUSTED_KEYS
                 .iter()
                 .map(|key| (*key).to_string())
                 .collect(),
-            lock_dir: update::install_dir()?,
+            lock_dir,
             lanting: env!("CARGO_PKG_VERSION").to_string(),
-        })
+        }
     }
 
     /// A machine in `root`, as whoever runs the tests, verifying with `keys`.
@@ -555,7 +556,9 @@ impl Machine {
             make_dir(&dir, 0o755).map_err(error)?;
         }
         let swapped = match staged {
-            Some(from) => Some(update::swap(&dir, from, &[name.clone()], false).map_err(error)?),
+            Some(from) => {
+                Some(update::swap(&dir, from, std::slice::from_ref(&name), false).map_err(error)?)
+            }
             None => None,
         };
         let put_back_binary = |why: String| -> String {

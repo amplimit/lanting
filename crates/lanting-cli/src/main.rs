@@ -1093,7 +1093,7 @@ async fn run_pack(_action: PackAction) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 async fn run_channel(action: ChannelAction) -> anyhow::Result<()> {
-    let machine = channel::Machine::system()?;
+    let machine = channel::Machine::system(update::install_dir()?);
     let host = update::System;
     let http = download::client()?;
     let github = download::releases();
