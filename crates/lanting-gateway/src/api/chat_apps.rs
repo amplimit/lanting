@@ -4177,7 +4177,7 @@ mod tests {
                 Arc::new(told),
                 dir.path(),
             ));
-            create(
+            let _ = create(
                 State(f.state.clone()),
                 f.operator.clone(),
                 Query(ShowToken::default()),
