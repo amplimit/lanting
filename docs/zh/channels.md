@@ -61,11 +61,12 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 
 以 root 身份、作为 systemd 单元 `lanting` 的主进程运行的网关（install.sh 就是这样安装的）会自己运行它保存的每个聊天应用的适配器：每个聊天应用一个进程，作为 systemd 模板单元的实例 `lanting-channel-<kind>@<id>.service` 运行，其中的 id 按 `systemd-escape` 的方式转义（`-` 写作 `\x2d`：`lanting-channel-lark@eu\x2dsales.service`）。每个实例以自己专属的用户运行（`DynamicUser=yes`），系统目录只读、看不到家目录、没有任何特权，两次运行之间需要保留的数据放在 `/var/lib/lanting-channel-<kind>/<id>`。
 
-- **由 root 在命令行安装。** 模板单元 `lanting-channel-<kind>@.service` 和适配器的程序 `/usr/local/bin/lanting-channel-<kind>` 用 `sudo lanting channel install <kind>` 安装（#519 的后续步骤；模板的参考文件是 `contrib/systemd/lanting-channel@.service`）。网关自己不安装任何东西。某个类型安装之前，它的聊天应用不会运行，并且每个都会说明：`unit.cannot_run.reason` 为 `not_installed`，要运行的命令在 `unit.cannot_run.run` 中。程序不存在，或者不是只有 root 能修改（它本身或所在目录可被他人写入）时，同样不会运行（`no_binary`、`binary_unsafe`）。类型安装之后，网关会在一分钟内或下一次修改时启动其聊天应用的适配器。
-- **何时启动、重启和停止。** 网关在启动时、聊天应用每次变化时以及每分钟检查一次：为每个未暂停、未被 config.toml 遮蔽（`shadowed`）且策略可识别的聊天应用启动适配器；交给它的内容变化时（新的适配器令牌）重启它；聊天应用被暂停、删除或被遮蔽时停止它。应该运行却没有运行的实例（被手动停止、失败）会在下一次检查时重新启动：要停止适配器，请暂停聊天应用。适配器退出后 systemd 会重启它（`Restart=always`）：无法就地应用新 `settings` 的适配器可以直接退出，新会话打开时会收到新的设置。
+- **由 root 在命令行安装。** 模板单元 `lanting-channel-<kind>@.service` 和适配器的程序 `/usr/local/bin/lanting-channel-<kind>` 用 `sudo lanting channel install <kind>` 安装（#519 的后续步骤；模板的参考文件是 `contrib/systemd/lanting-channel@.service`）。网关自己不安装任何东西。某个类型安装之前，它的聊天应用不会运行，并且每个都会说明：`unit.cannot_run.reason` 为 `not_installed`，要运行的命令在 `unit.cannot_run.run` 中。程序不存在，或者不是只有 root 能修改（它本身或所在目录可被他人写入）时，同样不会运行（`no_binary`、`binary_unsafe`），网关已在运行的该类型实例也会被停止：systemd 会运行别人放在那里的东西。类型安装之后，网关会在一分钟内或下一次修改时启动其聊天应用的适配器。
+- **何时启动、重启和停止。** 网关在启动时、聊天应用每次变化时以及每分钟检查一次：为每个未暂停、未被 config.toml 遮蔽（`shadowed`）且策略可识别的聊天应用启动适配器；交给它的内容变化时（新的适配器令牌）重启它；聊天应用被暂停、删除或被遮蔽时停止它。应该运行却没有运行的实例（被手动停止、失败）会在下一次检查时重新启动：要停止适配器，请暂停聊天应用。适配器退出后 systemd 会重启它（`Restart=always`）：无法就地应用新 `settings` 的适配器可以直接退出，新会话打开时会收到新的设置。这些实例不会随网关一起停止：网关停止期间，每个因连不上而退出的适配器每隔几秒就会被重新启动（`RestartSec=5`，不限次数），网关恢复后会启动其中已停止的实例。要连同兰亭一起全部停止：`sudo systemctl stop lanting 'lanting-channel-*@*'`。
+- **接管聊天应用时换新的适配器令牌。** 网关每次重新写入某个实例的文件时（第一次运行该聊天应用的适配器、暂停之后、重启机器之后），都会先给这个聊天应用换一个新的适配器令牌（审计记为 `chat_app.token.regenerated`，带 `"by": "gateway"`），这样之前显示过或用过的令牌就再也接入不了。
 - **只动自己的单元。** 网关写了某个实例的文件（见下文），这个实例才归网关管。网关从不启动、重启或停止其他实例：某个聊天应用的单元实例如果没有这个文件就在运行，即由别人启动，网关不会碰它，并会说明（`cannot_run.reason` 为 `foreign`，并给出让网关接管所需的 `systemctl stop` 命令）；config.toml 账号的单元网关也一概不碰（它们的适配器用自己的单元和配置文件）。
 - **网关写入的文件。** `/run/lanting/channels/<kind>/<id>.env`：属于 root，权限 0600，所在目录只有 root 可读；systemd 以 root 身份读取它，然后才以实例自己的用户启动适配器。其中有 `LANTING_MANAGED=1`、`LANTING_CHANNEL_ID`、`LANTING_ACCOUNT_ID`、`LANTING_GATEWAY_SOCKET`（`/run/lanting/channel.sock`）、`LANTING_GATEWAY`（网关的 `listen`，写成 `ws://` URL；`listen` 是通配地址时用回环地址）和 `LANTING_ADAPTER_TOKEN`；实例停止时文件被删除。其中没有任何平台机密：机密经由套接字发给适配器。`/run` 在开机时清空，网关启动时会重新写入这些文件。
-- **套接字。** 网关在 `/run/lanting/channel.sock` 上提供与 `listen` 相同的渠道协议（`/api/v1/channel` 和 `/api/v1/channel/files`）。主机上任何人都可以连接它：让适配器接入的是它的令牌，而机密只发给实例（见[托管模式的适配器](#managed-adapters)）。
+- **套接字，且只让实例接入。** 网关在 `/run/lanting/channel.sock` 上提供与 `listen` 相同的渠道协议（`/api/v1/channel` 和 `/api/v1/channel/files`）。主机上任何人都可以连接它，但对网关运行其适配器的聊天应用，只有那个实例能接入，无论是否托管模式、走哪条路由：经由 TCP 的连接，或者经由套接字、来自其他任何进程（包括 root 的进程）的连接，都会被拒绝（403），因此别的东西无法从它手里抢走这个账号、读到它的聊天或冒充它发消息。从网关启动、尚未检查单元时起就是如此，直到网关发现该类型未安装、或该实例由别人启动为止。网关如何认出这个实例，见[托管模式的适配器](#managed-adapters)。
 - **日志。** `journalctl -u 'lanting-channel-<kind>@<id>.service'`（聊天应用的 `unit.logs` 给出这条命令），以及同一单元的 `systemctl status`。网关启动、重启和停止了什么，记在它自己的日志里（`journalctl -u lanting`）。
 - **不运行适配器的网关。** 不以 root 身份运行、或不作为单元 `lanting` 运行的网关不启动任何适配器，其聊天应用会说明（`not_root`、`not_systemd_unit`）。这时请自己以托管模式运行适配器，使用上面的环境变量（不含 `LANTING_GATEWAY_SOCKET`）和适配器令牌，令牌用 `POST .../token?show_token=true` 取得。
 
@@ -76,7 +77,7 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 
 **升级请求。** `GET /api/v1/channel?channel=<kind>&account=<id>&managed=true`，带 `X-Adapter-Token`，与其他适配器的接入方式相同（也可以同时给出 `since` 和 `writing=true`）。
 
-**由网关启动的适配器**不带任何参数：`LANTING_MANAGED=1` 时以托管模式运行，从 `LANTING_CHANNEL_ID`、`LANTING_ACCOUNT_ID` 和 `LANTING_ADAPTER_TOKEN` 读取渠道、账号和适配器令牌，并经由 Unix 套接字 `LANTING_GATEWAY_SOCKET` 连接（同样的 HTTP 升级请求，`Host` 随意；文件也经由它发往 `/api/v1/channel/files`）。`LANTING_GATEWAY` 是网关的 TCP 地址，网关运行的适配器经由它收不到任何机密。两次运行之间需要保留的数据放在 systemd 设置的 `STATE_DIRECTORY` 中。
+**由网关启动的适配器**不带任何参数：`LANTING_MANAGED=1` 时以托管模式运行，从 `LANTING_CHANNEL_ID`、`LANTING_ACCOUNT_ID` 和 `LANTING_ADAPTER_TOKEN` 读取渠道、账号和适配器令牌，并经由 Unix 套接字 `LANTING_GATEWAY_SOCKET` 连接（同样的 HTTP 升级请求，`Host` 随意；文件也经由它发往 `/api/v1/channel/files`）。`LANTING_GATEWAY` 是网关的 TCP 地址，网关运行的适配器经由它连接会被拒绝（403）。两次运行之间需要保留的数据放在 systemd 设置的 `STATE_DIRECTORY` 中。
 
 **网关依次发送：**
 
@@ -105,8 +106,7 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 
 **机密只发给适配器的实例，或者只经由回环或 TLS 发送。**
 
-- **经由网关的套接字**，机密只发给网关为该聊天应用运行的实例中的进程：内核会告诉网关是哪个进程连接的（`SO_PEERCRED`），这个进程必须位于 systemd 运行 `lanting-channel-<kind>@<id>.service` 所用的 cgroup（或其下级）中，并且仍属于连接时的那个用户，即它的进程号此后没有被别的进程占用。其他任何连接到这里的进程，包括 root 的进程，都收不到机密。
-- **经由 TCP**，网关运行其适配器的聊天应用永远收不到机密：本机上的转发程序可能让网络连接看起来像回环连接（见下文）。从网关启动、尚未检查单元时起就是如此，直到网关发现该类型未安装、或该实例由别人启动为止。
+- **网关运行该适配器时**，只有它的实例能接入（见[网关运行的适配器](#adapters-the-gateway-runs)），所以机密也只发给它。网关通过经由其套接字的连接认出实例：内核会告诉网关是哪个进程连接的（`SO_PEERCRED`，在 Linux 6.5 及以上还用 `SO_PEERPIDFD` 给出该进程的 pidfd），这个进程必须位于 systemd 运行 `lanting-channel-<kind>@<id>.service` 所用的 cgroup（或其下级）中，并且仍属于连接时的那个用户；该类型的程序必须仍然只有 root 能修改；有 pidfd 时，读完它的 `/proc` 之后这个进程必须仍然存在，这样读到的才是它自己的，而不是此后拿到同一进程号的别的进程的。经由 TCP 则一律拒绝：本机上的转发程序可能让网络连接看起来像回环连接（见下文）。
 
 其他情况下（网关不运行该适配器：网关不是 root、不是单元 `lanting`，或该类型未安装），网关本身提供的是明文 HTTP，因此只有在适配器与网关之间没有人能读到时，才会经由 TCP 发送机密：
 

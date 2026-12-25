@@ -26,8 +26,9 @@ Description=Lanting adapter %p for the chat app %I
 Documentation=https://github.com/amplimit/lanting/blob/main/docs/en/channels.md
 Wants=network-online.target
 After=network-online.target lanting.service
-# Stopped and restarted with the gateway, which starts them again.
-PartOf=lanting.service
+# Not stopped with the gateway: while it is down, an adapter that exits
+# (failing to connect) is started again every few seconds. To stop them all:
+#   systemctl stop 'lanting-channel-*@*'
 # The gateway looks at its instances every minute; systemd retries in
 # between without giving up.
 StartLimitIntervalSec=0
