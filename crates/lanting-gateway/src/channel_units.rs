@@ -1366,7 +1366,10 @@ pub(crate) mod tests {
             .reconcile_with(&[want("telegram", "sales", "shown-before")], &tokens)
             .await;
         assert_eq!(verbs(&script), [format!("start {sales_unit}")]);
-        assert_eq!(*tokens.0.lock().unwrap(), [sales.clone()]);
+        assert_eq!(
+            tokens.0.lock().unwrap().as_slice(),
+            std::slice::from_ref(&sales)
+        );
         let env = units.env_path(&sales);
         assert_eq!(env, dir.path().join("run/channels/telegram/sales.env"));
         let text = std::fs::read_to_string(&env).unwrap();
