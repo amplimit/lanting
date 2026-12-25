@@ -17,7 +17,11 @@
 //! Each time it writes an instance's file anew (the first time, after a
 //! pause, after a reboot) it first gives the chat app a new adapter token,
 //! so no token shown or used before lets anything in once the gateway runs
-//! the adapter.
+//! the adapter. One made so whose file cannot be written yet is kept, and
+//! given at the next try, which waits longer after each that fails. An
+//! instance it stops because it cannot run its kind any more (its binary
+//! gone, or no longer root's alone) has its token made anew too: what ran as
+//! it could have kept the one it had.
 //!
 //! The adapters connect over the Unix socket `/run/lanting/channel.sock`,
 //! which the gateway listens on beside its TCP port. Where the gateway runs
@@ -27,14 +31,18 @@
 //! process it is, its cgroup must be that unit's, as systemd says, its user
 //! the one that connected, and the kind's binary still root's alone. Over
 //! TCP it is refused: a forwarder on this host can make the network look
-//! like loopback there.
+//! like loopback there. While the kind's binary is gone or not root's alone,
+//! nothing gets in for its chat apps. What systemd said of the unit is kept
+//! from the last look, and asked again only when it does not take the peer
+//! in; when systemd does not answer, the connection is turned away as for
+//! now (503), not refused.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tracing::{info, warn};
@@ -54,6 +62,15 @@ const GATEWAY_UNIT: &str = "lanting.service";
 /// How long one `systemctl` call may take: a stop waits for the adapter to
 /// exit (the template gives it 10 seconds).
 const SYSTEMCTL_WITHIN: Duration = Duration::from_secs(30);
+/// How long systemd is waited for as a connection to the socket is checked.
+const PEER_WITHIN: Duration = Duration::from_secs(5);
+/// How often it is logged that systemd did not answer as connections were
+/// checked.
+const UNANSWERED_SAID_EVERY: Duration = Duration::from_secs(60);
+/// How long the gateway waits to write an instance's file again once it
+/// could not; doubled each time it cannot, up to [`RETRY_MOST`].
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MOST: Duration = Duration::from_secs(300);
 /// How often the instances are looked at though nothing changed: a kind
 /// installed since is started within this.
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(60);
@@ -447,6 +464,24 @@ pub fn check_peer(unit: &str, cgroup: &str, peer: &Peer, procs: &dyn Procs) -> R
     Ok(())
 }
 
+/// Why a connection to the gateway's socket is not let in as the instance
+/// of a chat app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// It is not a process of that instance, or the gateway does not run it.
+    Not(String),
+    /// systemd did not say how the instance is, so it could not be told.
+    Unanswered(String),
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Not(why) | Self::Unanswered(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Where the adapter tokens of the chat apps come from.
 #[async_trait::async_trait]
 pub trait Tokens: Send + Sync {
@@ -473,6 +508,32 @@ struct Seen {
     foreign: HashSet<AccountKey>,
     /// What systemctl said, failing, for a chat app's instance.
     errors: HashMap<AccountKey, String>,
+    /// How systemd said each unit is, by name: at the last look, or as a
+    /// connection to the socket was checked since.
+    shown: HashMap<String, Shown>,
+}
+
+/// What one look at the instances leaves to the next.
+#[derive(Debug, Default)]
+struct Held {
+    /// Adapter tokens made anew for instances whose file could not be
+    /// written yet: given at the next try, so none is made for each.
+    tokens: HashMap<AccountKey, String>,
+    /// Instances whose file could not be written: when it is tried again.
+    retry: HashMap<AccountKey, Retry>,
+    /// Chat apps whose instance the gateway stopped as it could not run its
+    /// kind: whether their adapter token was made anew since.
+    retiring: HashMap<AccountKey, bool>,
+}
+
+/// When an instance's file that could not be written is tried again.
+#[derive(Debug, Clone)]
+struct Retry {
+    at: Instant,
+    /// How long was waited for this try; the next waits twice as long.
+    wait: Duration,
+    /// Why it could not be written.
+    error: String,
 }
 
 /// One chat app's instance, as the API shows it.
@@ -508,8 +569,11 @@ pub struct Units {
     gateway: String,
     /// Who must own what the gateway writes and the binaries it runs: root.
     owner: u32,
-    reconciling: tokio::sync::Mutex<()>,
+    reconciling: tokio::sync::Mutex<Held>,
     seen: Mutex<Seen>,
+    /// When it was last logged that systemd did not answer as a connection
+    /// was checked.
+    unanswered_said: Mutex<Option<Instant>>,
 }
 
 impl Units {
@@ -569,8 +633,9 @@ impl Units {
             socket,
             gateway,
             owner,
-            reconciling: tokio::sync::Mutex::new(()),
+            reconciling: tokio::sync::Mutex::default(),
             seen: Mutex::default(),
+            unanswered_said: Mutex::default(),
         }
     }
 
@@ -592,14 +657,20 @@ impl Units {
 
     /// Whether the gateway runs, or is about to run, the adapter of the chat
     /// app `key` (one it keeps and runs now): so its secrets go to nothing
-    /// but that instance. A kind not looked at yet is taken as installed.
+    /// but that instance. A kind not looked at yet is taken as installed;
+    /// one installed whose binary is gone or not root's alone is taken as
+    /// run, so that nothing gets in for it until that is mended.
     #[must_use]
     pub fn runs(&self, key: &AccountKey) -> bool {
         if self.host.is_some() {
             return false;
         }
         let seen = self.seen();
-        !seen.kinds.contains_key(&key.channel) && !seen.foreign.contains(key)
+        let not_installed = seen
+            .kinds
+            .get(&key.channel)
+            .is_some_and(|why| why.reason == Reason::NotInstalled);
+        !not_installed && !seen.foreign.contains(key)
     }
 
     /// Whether the gateway would run the adapter of `key`, as systemd says
@@ -688,10 +759,14 @@ impl Units {
     }
 
     async fn systemctl(&self, args: &[&str]) -> Result<String, String> {
+        self.systemctl_within(args, SYSTEMCTL_WITHIN).await
+    }
+
+    async fn systemctl_within(&self, args: &[&str], within: Duration) -> Result<String, String> {
         let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
         match self
             .launcher
-            .run(Path::new("systemctl"), &args, SYSTEMCTL_WITHIN)
+            .run(Path::new("systemctl"), &args, within)
             .await
         {
             Ok(out) if out.status.success() => {
@@ -709,18 +784,30 @@ impl Units {
         }
     }
 
-    /// How systemd says `units` are; `None` when it cannot be asked.
-    async fn show(&self, units: &[String]) -> Option<HashMap<String, Shown>> {
+    /// How systemd says `units` are, waited for `within`; what went wrong
+    /// when it cannot be asked.
+    async fn ask(
+        &self,
+        units: &[String],
+        within: Duration,
+    ) -> Result<HashMap<String, Shown>, String> {
         if units.is_empty() {
-            return Some(HashMap::new());
+            return Ok(HashMap::new());
         }
         let mut args = vec!["show"];
         for property in SHOWN {
             args.extend(["-p", property]);
         }
         args.extend(units.iter().map(String::as_str));
-        match self.systemctl(&args).await {
-            Ok(printed) => Some(parse_shown(&printed)),
+        self.systemctl_within(&args, within)
+            .await
+            .map(|printed| parse_shown(&printed))
+    }
+
+    /// How systemd says `units` are; `None`, logged, when it cannot be asked.
+    async fn show(&self, units: &[String]) -> Option<HashMap<String, Shown>> {
+        match self.ask(units, SYSTEMCTL_WITHIN).await {
+            Ok(shown) => Some(shown),
             Err(e) => {
                 warn!(error = %e, "could not ask systemd how the chat apps' adapters are");
                 None
@@ -760,16 +847,18 @@ impl Units {
     /// Run the adapters of `wants` and only those: of each, the instance is
     /// given what it needs and started, or restarted when what it is given
     /// changed (a new adapter token). Written anew, it is given a new
-    /// adapter token from `tokens` first. An instance the gateway started
-    /// for a chat app not wanted (paused, removed, config.toml's now), or
-    /// whose kind it cannot run any more (its binary gone, or no longer
-    /// root's alone), is stopped and its file removed. Units the gateway did
-    /// not start are left alone.
+    /// adapter token from `tokens` first: one made so whose file cannot be
+    /// written is given at the next try, which waits twice as long as the
+    /// one before. An instance the gateway started for a chat app not
+    /// wanted (paused, removed, config.toml's now), or whose kind it cannot
+    /// run any more (its binary gone, or no longer root's alone), is stopped
+    /// and its file removed; of the latter, the chat app is given a new
+    /// adapter token, once. Units the gateway did not start are left alone.
     pub async fn reconcile_with(&self, wants: &[Want], tokens: &dyn Tokens) {
         if self.host.is_some() {
             return;
         }
-        let _reconciling = self.reconciling.lock().await;
+        let mut held = self.reconciling.lock().await;
         let ours = self.ours();
         let wanted: HashSet<&AccountKey> = wants.iter().map(|w| &w.key).collect();
         let mut names: Vec<String> = wants
@@ -807,10 +896,20 @@ impl Units {
                 .clone();
             if let Some(why) = cannot {
                 warn!(channel = %key.channel, account = %key.account_id, reason = %why.says, "not running a chat app's adapter");
+                // A token made for a file not written was given to no one.
+                held.tokens.remove(key);
                 // One it started stops: what it would run again is not to be
-                // trusted.
+                // trusted, nor the adapter token it had, which what ran as it
+                // could have kept.
                 if is_ours {
                     stop.push(key);
+                    held.retiring.entry(key.clone()).or_insert(false);
+                }
+                if held.retiring.get(key) == Some(&false) {
+                    info!(channel = %key.channel, account = %key.account_id, %unit, "giving a chat app a new adapter token as the gateway stops its adapter");
+                    if tokens.renew(key).await.is_some() {
+                        held.retiring.insert(key.clone(), true);
+                    }
                 }
                 continue;
             }
@@ -820,11 +919,27 @@ impl Units {
                 foreign.insert(key.clone());
                 continue;
             }
+            if let Some(retry) = held.retry.get(key)
+                && Instant::now() < retry.at
+            {
+                errors.insert(key.clone(), retry.error.clone());
+                continue;
+            }
             let token = if is_ours {
                 want.token.clone()
             } else {
-                info!(channel = %key.channel, account = %key.account_id, %unit, "giving a chat app a new adapter token as the gateway takes its adapter on");
-                tokens.renew(key).await
+                match held.tokens.get(key) {
+                    // Made anew at a try before, and still the chat app's.
+                    Some(made) if want.token.as_ref() == Some(made) => Some(made.clone()),
+                    _ => {
+                        info!(channel = %key.channel, account = %key.account_id, %unit, "giving a chat app a new adapter token as the gateway takes its adapter on");
+                        let made = tokens.renew(key).await;
+                        if let Some(made) = &made {
+                            held.tokens.insert(key.clone(), made.clone());
+                        }
+                        made
+                    }
+                }
             };
             let Some(token) = token else {
                 errors.insert(
@@ -834,10 +949,28 @@ impl Units {
                 continue;
             };
             let changed = match self.write_env(key, &self.env_text(key, &token)) {
-                Ok(changed) => changed,
+                Ok(changed) => {
+                    held.tokens.remove(key);
+                    held.retry.remove(key);
+                    held.retiring.remove(key);
+                    changed
+                }
                 Err(e) => {
-                    warn!(channel = %key.channel, account = %key.account_id, error = %e, "could not write what a chat app's adapter is given");
-                    errors.insert(key.clone(), format!("could not write its environment: {e}"));
+                    let error = format!("could not write its environment: {e}");
+                    let wait = held
+                        .retry
+                        .get(key)
+                        .map_or(RETRY_FIRST, |before| (before.wait * 2).min(RETRY_MOST));
+                    warn!(channel = %key.channel, account = %key.account_id, error = %e, retry_in = ?wait, "could not write what a chat app's adapter is given");
+                    held.retry.insert(
+                        key.clone(),
+                        Retry {
+                            at: Instant::now() + wait,
+                            wait,
+                            error: error.clone(),
+                        },
+                    );
+                    errors.insert(key.clone(), error);
                     continue;
                 }
             };
@@ -882,6 +1015,9 @@ impl Units {
                 }
             }
         }
+        held.tokens.retain(|key, _| wanted.contains(key));
+        held.retry.retain(|key, _| wanted.contains(key));
+        held.retiring.retain(|key, _| wanted.contains(key));
         *self.seen() = Seen {
             kinds: kinds
                 .into_iter()
@@ -889,6 +1025,7 @@ impl Units {
                 .collect(),
             foreign,
             errors,
+            shown,
         };
     }
 
@@ -943,21 +1080,56 @@ impl Units {
     /// Whether `peer`, connected to the gateway's socket, is a process of the
     /// instance the gateway runs for `key`, as [`check_peer`] tells, while
     /// the gateway can run its kind (its binary still root's alone); why
-    /// not, when not.
-    pub async fn instance_peer(&self, key: &AccountKey, peer: &Peer) -> Result<(), String> {
+    /// not, when not. The unit's cgroup is the one systemd said last; it is
+    /// asked again, for at most [`PEER_WITHIN`], only when that does not
+    /// take `peer` in. That systemd did not answer is logged at most once
+    /// every [`UNANSWERED_SAID_EVERY`].
+    pub async fn instance_peer(&self, key: &AccountKey, peer: &Peer) -> Result<(), Refused> {
         let unit = unit_name(&key.channel, &key.account_id);
         if self.host.is_some() {
-            return Err("the gateway runs no adapter here".into());
+            return Err(Refused::Not("the gateway runs no adapter here".into()));
         }
-        let shown = self
-            .show(std::slice::from_ref(&unit))
-            .await
-            .and_then(|mut shown| shown.remove(&unit))
-            .ok_or_else(|| format!("systemd did not say how {unit} is"))?;
-        if let Some(why) = self.kind_check(&key.channel, Some(&shown)) {
-            return Err(format!("the gateway does not run {unit}: {}", why.says));
+        let procs = self.procs.as_ref();
+        let known = self.seen().shown.get(&unit).cloned();
+        if let Some(known) = known
+            && check_peer(&unit, &known.cgroup, peer, procs).is_ok()
+        {
+            return self.kind_runs(key, &unit, &known);
         }
-        check_peer(&unit, &shown.cgroup, peer, self.procs.as_ref())
+        let now = match self.ask(std::slice::from_ref(&unit), PEER_WITHIN).await {
+            Ok(mut shown) => shown.remove(&unit),
+            Err(e) => {
+                let mut said = self
+                    .unanswered_said
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if said.is_none_or(|at| at.elapsed() >= UNANSWERED_SAID_EVERY) {
+                    *said = Some(Instant::now());
+                    warn!(%unit, error = %e, "systemd did not say how a chat app's adapter is, so connections for it over the socket are turned away for now (said at most once a minute)");
+                }
+                None
+            }
+        };
+        let Some(now) = now else {
+            return Err(Refused::Unanswered(format!(
+                "systemd did not say how {unit} is; try again"
+            )));
+        };
+        self.seen().shown.insert(unit.clone(), now.clone());
+        self.kind_runs(key, &unit, &now)?;
+        check_peer(&unit, &now.cgroup, peer, procs).map_err(Refused::Not)
+    }
+
+    /// Whether the gateway can run `key`'s kind as `shown` says of its unit
+    /// `unit`.
+    fn kind_runs(&self, key: &AccountKey, unit: &str, shown: &Shown) -> Result<(), Refused> {
+        match self.kind_check(&key.channel, Some(shown)) {
+            Some(why) => Err(Refused::Not(format!(
+                "the gateway does not run {unit}: {}",
+                why.says
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// The socket the adapters connect to, listened on: made anew, in the
@@ -1803,10 +1975,221 @@ pub(crate) mod tests {
         let key = AccountKey::new("telegram", "sales");
         assert_eq!(units.instance_peer(&key, &peer).await, Ok(()));
         let other = AccountKey::new("telegram", "other");
-        assert!(units.instance_peer(&other, &peer).await.is_err());
+        assert!(matches!(
+            units.instance_peer(&other, &peer).await,
+            Err(Refused::Not(_))
+        ));
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let why = units.instance_peer(&key, &peer).await.unwrap_err();
-        assert!(why.contains("not root's alone"), "{why}");
+        match units.instance_peer(&key, &peer).await {
+            Err(Refused::Not(why)) => assert!(why.contains("not root's alone"), "{why}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn shows(script: &Script) -> usize {
+        script
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, args)| args.first().is_some_and(|a| a == "show"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_checked_against_what_systemd_said_last() {
+        let (ours, _theirs) = tokio::net::UnixStream::pair().unwrap();
+        let peer = Peer::of(&ours);
+        let me_pid = i32::try_from(std::process::id()).unwrap();
+        let unit = unit_name("telegram", "sales");
+        let key = AccountKey::new("telegram", "sales");
+        let dir = tempfile::tempdir().unwrap();
+        let binary = adapter_binary(dir.path());
+        let systemd = Arc::new(Mutex::new(Systemd {
+            installed: vec!["telegram".into()],
+            binary: binary.clone(),
+            ..Systemd::default()
+        }));
+        systemd
+            .lock()
+            .unwrap()
+            .cgroup
+            .insert(unit.clone(), CGROUP.into());
+        let mut told = Told::default();
+        told.0.insert(me_pid, (format!("0::{CGROUP}\n"), me()));
+        let procs: Arc<dyn Procs> = Arc::new(told);
+        let script = scripted(Arc::clone(&systemd));
+        let units = running(Arc::clone(&script), Arc::clone(&procs), dir.path());
+
+        // Asked once; then what it said is enough, though systemd does not
+        // answer any more.
+        assert_eq!(units.instance_peer(&key, &peer).await, Ok(()));
+        assert_eq!(shows(&script), 1);
+        systemd.lock().unwrap().unanswered.insert(unit.clone());
+        assert_eq!(units.instance_peer(&key, &peer).await, Ok(()));
+        assert_eq!(shows(&script), 1);
+        // The binary is still looked at each time.
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            units.instance_peer(&key, &peer).await,
+            Err(Refused::Not(_))
+        ));
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Nothing said of it yet, and systemd does not answer: turned away
+        // for now, not refused.
+        let fresh = running(Arc::clone(&script), procs, dir.path());
+        forget_calls(&script);
+        match fresh.instance_peer(&key, &peer).await {
+            Err(Refused::Unanswered(why)) => assert!(why.contains(&unit), "{why}"),
+            other => panic!("expected no answer, got {other:?}"),
+        }
+        assert_eq!(shows(&script), 1);
+        // What the last look found is used in place of asking.
+        systemd.lock().unwrap().unanswered.clear();
+        fresh
+            .reconcile_with(&[want("telegram", "sales", "t")], &Renewed::default())
+            .await;
+        systemd.lock().unwrap().unanswered.insert(unit.clone());
+        forget_calls(&script);
+        assert_eq!(fresh.instance_peer(&key, &peer).await, Ok(()));
+        assert_eq!(shows(&script), 0);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_written_is_tried_again_later_with_the_token_made_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = Renewed::default();
+        let systemd = Arc::new(Mutex::new(Systemd {
+            installed: vec!["telegram".into()],
+            binary: adapter_binary(dir.path()),
+            ..Systemd::default()
+        }));
+        let script = scripted(Arc::clone(&systemd));
+        let units = running(Arc::clone(&script), Arc::new(ProcFs), dir.path());
+        let key = AccountKey::new("telegram", "sales");
+        let unit = unit_name("telegram", "sales");
+        // Where the kind's directory would be, something else: no file can
+        // be written in it, as when /run is full.
+        let channels = dir.path().join("run/channels");
+        std::fs::create_dir_all(&channels).unwrap();
+        std::fs::set_permissions(
+            dir.path().join("run"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::set_permissions(&channels, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(channels.join("telegram"), "").unwrap();
+        async fn error(units: &Units, key: &AccountKey) -> String {
+            units.views(&[(key.clone(), true)]).await[key]
+                .error
+                .clone()
+                .unwrap_or_default()
+        }
+        async fn due(units: &Units, key: &AccountKey) {
+            units
+                .reconciling
+                .lock()
+                .await
+                .retry
+                .get_mut(key)
+                .expect("to be tried again")
+                .at = Instant::now();
+        }
+
+        units
+            .reconcile_with(&[want("telegram", "sales", "shown-before")], &tokens)
+            .await;
+        assert_eq!(tokens.count(), 1);
+        assert!(verbs(&script).is_empty(), "{:?}", verbs(&script));
+        assert!(
+            error(&units, &key)
+                .await
+                .contains("could not write its environment")
+        );
+        // Looked at again at once (the new token changed the chat apps):
+        // not tried again yet, and no token made.
+        units
+            .reconcile_with(&[want("telegram", "sales", "renewed-1")], &tokens)
+            .await;
+        assert_eq!(tokens.count(), 1);
+        assert!(
+            error(&units, &key)
+                .await
+                .contains("could not write its environment")
+        );
+        let first = units.reconciling.lock().await.retry[&key].wait;
+        assert_eq!(first, RETRY_FIRST);
+
+        // Its time come, it fails again: the token made is kept, the wait
+        // is twice as long.
+        due(&units, &key).await;
+        units
+            .reconcile_with(&[want("telegram", "sales", "renewed-1")], &tokens)
+            .await;
+        assert_eq!(tokens.count(), 1);
+        assert_eq!(
+            units.reconciling.lock().await.retry[&key].wait,
+            RETRY_FIRST * 2
+        );
+
+        // Written at last: with the token made at first, and started.
+        std::fs::remove_file(channels.join("telegram")).unwrap();
+        due(&units, &key).await;
+        units
+            .reconcile_with(&[want("telegram", "sales", "renewed-1")], &tokens)
+            .await;
+        assert_eq!(tokens.count(), 1);
+        assert_eq!(verbs(&script), [format!("start {unit}")]);
+        assert!(
+            std::fs::read_to_string(units.env_path(&key))
+                .unwrap()
+                .contains("LANTING_ADAPTER_TOKEN=\"renewed-1\"")
+        );
+        assert_eq!(error(&units, &key).await, "");
+        let held = units.reconciling.lock().await;
+        assert!(held.tokens.is_empty() && held.retry.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_token_made_for_a_file_not_written_is_not_given_once_another_was_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = Renewed::default();
+        let systemd = Arc::new(Mutex::new(Systemd {
+            installed: vec!["telegram".into()],
+            binary: adapter_binary(dir.path()),
+            ..Systemd::default()
+        }));
+        let script = scripted(Arc::clone(&systemd));
+        let units = running(Arc::clone(&script), Arc::new(ProcFs), dir.path());
+        let key = AccountKey::new("telegram", "sales");
+        let channels = dir.path().join("run/channels");
+        std::fs::create_dir_all(&channels).unwrap();
+        std::fs::set_permissions(
+            dir.path().join("run"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::set_permissions(&channels, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(channels.join("telegram"), "").unwrap();
+        units
+            .reconcile_with(&[want("telegram", "sales", "shown-before")], &tokens)
+            .await;
+        assert_eq!(tokens.count(), 1);
+
+        // Made anew from the dashboard since (and shown): the token kept is
+        // not the chat app's any more, so one is made again as it is written.
+        std::fs::remove_file(channels.join("telegram")).unwrap();
+        units.reconciling.lock().await.retry.clear();
+        units
+            .reconcile_with(&[want("telegram", "sales", "regenerated")], &tokens)
+            .await;
+        assert_eq!(tokens.count(), 2);
+        assert!(
+            std::fs::read_to_string(units.env_path(&key))
+                .unwrap()
+                .contains("LANTING_ADAPTER_TOKEN=\"renewed-2\"")
+        );
     }
 
     #[tokio::test]
@@ -1828,7 +2211,11 @@ pub(crate) mod tests {
             .await;
         assert!(units.env_path(&key).exists());
 
+        assert_eq!(tokens.count(), 1);
+
         // Anyone may change it now: systemd would run what they put there.
+        // Stopped, and the token it had made anew, as what ran as it could
+        // have kept it; nothing gets in for the chat app meanwhile.
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o777)).unwrap();
         forget_calls(&script);
         units
@@ -1837,14 +2224,35 @@ pub(crate) mod tests {
         assert_eq!(verbs(&script), [format!("stop {unit}")]);
         assert!(!units.env_path(&key).exists());
         assert_eq!(systemd.lock().unwrap().units[&unit].0, "inactive");
-        assert!(!units.runs(&key));
-
-        // Its template gone too: nothing to stop, nothing kept.
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(tokens.count(), 2);
+        assert!(units.runs(&key), "nothing else gets in in its place");
+        // Looked at again (the new token changed the chat apps): no token
+        // made again.
         units
-            .reconcile_with(&[want("telegram", "sales", "renewed-1")], &tokens)
+            .reconcile_with(&[want("telegram", "sales", "renewed-2")], &tokens)
+            .await;
+        assert_eq!(tokens.count(), 2);
+        assert!(units.runs(&key));
+
+        // Its binary gone: the same.
+        std::fs::remove_file(&binary).unwrap();
+        units
+            .reconcile_with(&[want("telegram", "sales", "renewed-2")], &tokens)
+            .await;
+        assert_eq!(tokens.count(), 2);
+        assert!(units.runs(&key));
+
+        // Mended: taken on again, with a token made anew.
+        adapter_binary(dir.path());
+        units
+            .reconcile_with(&[want("telegram", "sales", "renewed-2")], &tokens)
             .await;
         assert!(units.env_path(&key).exists());
+        assert_eq!(tokens.count(), 3);
+
+        // Its template gone: nothing to stop, nothing kept, the token made
+        // anew; and as the kind is not installed, the gateway does not run
+        // it.
         systemd.lock().unwrap().installed.clear();
         systemd
             .lock()
@@ -1853,10 +2261,12 @@ pub(crate) mod tests {
             .insert(unit.clone(), ("inactive".into(), 2));
         forget_calls(&script);
         units
-            .reconcile_with(&[want("telegram", "sales", "renewed-2")], &tokens)
+            .reconcile_with(&[want("telegram", "sales", "renewed-3")], &tokens)
             .await;
         assert!(verbs(&script).is_empty(), "{:?}", verbs(&script));
         assert!(!units.env_path(&key).exists());
+        assert_eq!(tokens.count(), 4);
+        assert!(!units.runs(&key));
     }
 
     #[tokio::test]

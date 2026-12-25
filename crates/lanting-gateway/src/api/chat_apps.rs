@@ -4111,12 +4111,132 @@ mod tests {
                     other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
                 }
             }
+
+            // systemd does not answer: the instance, as systemd said last,
+            // still gets in; one systemd would have to be asked of is turned
+            // away for now (503), not refused, and that is logged once.
+            systemd.lock().unwrap().unanswered.insert(unit.into());
+            let mut adapter = over_socket(&socket, &token, "")
+                .await
+                .expect("the instance still gets in");
+            adapter.close(None).await.expect("close");
+            for _ in 0..2 {
+                match over_socket(&other_socket, &token, "").await {
+                    Err(tungstenite::Error::Http(away)) => {
+                        assert_eq!(
+                            away.status(),
+                            tungstenite::http::StatusCode::SERVICE_UNAVAILABLE
+                        );
+                    }
+                    other => panic!("expected to be turned away, got {:?}", other.map(|_| ())),
+                }
+            }
             let log = logged.text();
             assert!(
                 log.contains("refused a connection for a chat app whose adapter the gateway runs"),
                 "the refusals are logged: {log}"
             );
+            assert_eq!(
+                log.matches("systemd did not say how a chat app's adapter is")
+                    .count(),
+                1,
+                "{log}"
+            );
             assert!(!log.contains(APP_SECRET));
+        }
+
+        #[tokio::test]
+        async fn a_token_the_instance_had_lets_nothing_in_once_the_gateway_stops_it_unsafe() {
+            use crate::channel_units::tests::{
+                Systemd, Told, adapter_binary, me, running, scripted,
+            };
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::sync::{Arc, Mutex};
+            let mut f = fixture().await;
+            let dir = tempfile::tempdir().unwrap();
+            let unit = "lanting-channel-lark@sales.service";
+            let cgroup = format!("/system.slice/system-lanting\\x2dchannel\\x2dlark.slice/{unit}");
+            let binary = adapter_binary(dir.path());
+            let systemd = Arc::new(Mutex::new(Systemd {
+                installed: vec!["lark".into()],
+                binary: binary.clone(),
+                ..Systemd::default()
+            }));
+            systemd
+                .lock()
+                .unwrap()
+                .cgroup
+                .insert(unit.into(), cgroup.clone());
+            let mut told = Told::default();
+            told.0.insert(
+                i32::try_from(std::process::id()).unwrap(),
+                (format!("0::{cgroup}\n"), me()),
+            );
+            f.state.channel_units = Arc::new(running(
+                scripted(Arc::clone(&systemd)),
+                Arc::new(told),
+                dir.path(),
+            ));
+            create(
+                State(f.state.clone()),
+                f.operator.clone(),
+                Query(ShowToken::default()),
+                Json(lark(Some(f.agent))),
+            )
+            .await
+            .expect("create");
+            put_secret(&f, APP_SECRET).await;
+            let key = AccountKey::new("lark", "sales");
+
+            // Taken on: the token the instance is given, and so had.
+            crate::channel_units::reconcile(&f.state).await;
+            assert_eq!(systemd.lock().unwrap().units[unit].0, "active");
+            let had = adapter_token(&f.state, &key).await.expect("token");
+
+            // Its binary anyone's to change now: stopped, with a new token.
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o777)).unwrap();
+            crate::channel_units::reconcile(&f.state).await;
+            assert_eq!(systemd.lock().unwrap().units[unit].0, "inactive");
+            let now = adapter_token(&f.state, &key).await.expect("token");
+            assert_ne!(now, had);
+
+            let local = served(f.state.clone(), None).await;
+            let refused = |got: Result<Adapter, tungstenite::Error>| match got {
+                Err(tungstenite::Error::Http(refused)) => refused.status(),
+                other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+            };
+            for query in ["", "&managed=true"] {
+                // What ran as it, with the token it had, over TCP: not let in.
+                assert_eq!(
+                    refused(connect(local, ("lark", "sales"), &had, query, &[]).await),
+                    tungstenite::http::StatusCode::UNAUTHORIZED
+                );
+                // Nor anything else, with the token now, until it is mended.
+                assert_eq!(
+                    refused(connect(local, ("lark", "sales"), &now, query, &[]).await),
+                    tungstenite::http::StatusCode::FORBIDDEN
+                );
+            }
+            let socket = dir.path().join("adapters.sock");
+            served_on_socket(f.state.clone(), &socket);
+            match over_socket(&socket, &now, "&managed=true").await {
+                Err(tungstenite::Error::Http(refused)) => {
+                    assert_eq!(refused.status(), tungstenite::http::StatusCode::FORBIDDEN);
+                }
+                other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+            }
+
+            // Its template removed as well: the gateway runs it no more, and
+            // the token the instance had still lets nothing in.
+            systemd.lock().unwrap().installed.clear();
+            crate::channel_units::reconcile(&f.state).await;
+            assert!(!f.state.channel_units.runs(&key));
+            for query in ["", "&managed=true"] {
+                assert_eq!(
+                    refused(connect(local, ("lark", "sales"), &had, query, &[]).await),
+                    tungstenite::http::StatusCode::UNAUTHORIZED
+                );
+            }
         }
     }
 }

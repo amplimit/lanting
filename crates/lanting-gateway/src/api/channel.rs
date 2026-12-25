@@ -346,7 +346,12 @@ pub async fn handler(
             // The instance the gateway runs, as checked above.
             _ if instance => None,
             // Over the gateway's socket: only to an instance it runs.
-            Some(unix) => state.channel_units.instance_peer(&key, unix).await.err(),
+            Some(unix) => state
+                .channel_units
+                .instance_peer(&key, unix)
+                .await
+                .err()
+                .map(|why| why.to_string()),
             None => {
                 let peer = peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip());
                 crate::auth::private_transport(
@@ -376,13 +381,15 @@ pub async fn handler(
 /// managed or not: over the gateway's socket, as a process of its unit
 /// ([`crate::channel_units::Units::instance_peer`]). Refused (403) over TCP,
 /// or from any other process, so a token shown or used before cannot take
-/// the account from it. Whether it was checked so.
+/// the account from it; turned away as for now (503) when systemd does not
+/// say how the instance is. Whether it was checked so.
 pub(crate) async fn only_its_instance(
     state: &AppState,
     tables: &ChannelTables,
     key: &AccountKey,
     unix: Option<&crate::channel_units::Peer>,
 ) -> Result<bool, ApiError> {
+    use crate::channel_units::Refused;
     if !tables.from_dashboard.contains_key(key) || !state.channel_units.runs(key) {
         return Ok(false);
     }
@@ -390,7 +397,9 @@ pub(crate) async fn only_its_instance(
     let why = match unix {
         Some(peer) => match state.channel_units.instance_peer(key, peer).await {
             Ok(()) => return Ok(true),
-            Err(why) => why,
+            // Logged, at most once a minute, as it was asked.
+            Err(Refused::Unanswered(why)) => return Err(ApiError::Unavailable(why)),
+            Err(Refused::Not(why)) => why,
         },
         None => format!(
             "the gateway runs this chat app's adapter as {unit}: only that instance connects, \
