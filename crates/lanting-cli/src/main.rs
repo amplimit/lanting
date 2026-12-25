@@ -225,7 +225,7 @@ enum Command {
 enum ChannelAction {
     /// Install the adapter of a kind of chat app: its latest release (or
     /// --version), or an archive of it (--file). Its binary goes to
-    /// /usr/local/bin/lanting-channel-<kind> and its template unit beside
+    /// `/usr/local/bin/lanting-channel-<kind>` and its template unit beside
     /// the gateway's; the gateway then runs it for each chat app of that
     /// kind, with the chat app's secrets.
     Install {
@@ -234,7 +234,7 @@ enum ChannelAction {
         /// The release to install, such as v0.4.0.
         #[arg(long, conflicts_with = "file")]
         version: Option<String>,
-        /// An archive of the adapter (lanting-channel-<kind>-<target>.tar.gz),
+        /// An archive of the adapter (`lanting-channel-<kind>-<target>.tar.gz`),
         /// with its .sha256 and .minisig beside it if it has them.
         #[arg(long)]
         file: Option<std::path::PathBuf>,
