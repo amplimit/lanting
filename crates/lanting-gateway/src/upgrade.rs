@@ -1958,11 +1958,17 @@ impl Upgrade {
     /// daily look included): then `true`. Meanwhile start checking what
     /// would become of each component, in the background, unless that was
     /// done a moment ago, runs already, or the dashboard may not start a run.
-    pub async fn check(self: &Arc<Self>, http: &reqwest::Client) -> bool {
+    /// With the look made, the newer releases of `packs`, the installed
+    /// packs where the gateway looks daily, are looked for too.
+    pub async fn check(
+        self: &Arc<Self>,
+        http: &reqwest::Client,
+        packs: Option<&crate::packs::Installed>,
+    ) -> bool {
         if self.settings.dashboard_may_start() {
             self.check_components_soon();
         }
-        self.checks.check_now(http, true).await
+        self.checks.check_now_with_packs(http, true, packs).await
     }
 
     /// Start checking the components, unless they were checked a moment ago
@@ -3704,7 +3710,7 @@ pub(crate) mod tests {
             url: None,
             published_at: None,
         }));
-        upgrade.check(&reqwest::Client::new()).await;
+        upgrade.check(&reqwest::Client::new(), None).await;
         for _ in 0..200 {
             if !upgrade.components().pending {
                 break;
@@ -3751,7 +3757,7 @@ pub(crate) mod tests {
         }));
         let http = reqwest::Client::new();
         assert!(
-            upgrade.check(&http).await,
+            upgrade.check(&http, None).await,
             "the release as the daily look found it"
         );
         assert!(upgrade.components().pending, "the components all the same");
@@ -3767,7 +3773,7 @@ pub(crate) mod tests {
         assert_eq!(components.rows[0].component, "gateway");
         assert!(components.at.is_some());
         assert_eq!(checked(), 1);
-        assert!(upgrade.check(&http).await);
+        assert!(upgrade.check(&http, None).await);
         assert!(!upgrade.components().pending, "checked a moment ago");
         assert_eq!(checked(), 1);
 
@@ -3781,7 +3787,7 @@ pub(crate) mod tests {
             url: None,
             published_at: None,
         }));
-        assert!(off.check(&http).await);
+        assert!(off.check(&http, None).await);
         let components = off.components();
         assert!(!components.pending);
         assert!(components.rows.is_empty());

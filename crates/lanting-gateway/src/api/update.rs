@@ -117,7 +117,10 @@ pub async fn check(
 ) -> Result<Json<Value>, ApiError> {
     user.must_operate(WHAT)?;
     same_site(&headers, &state)?;
-    let cached = state.upgrade.check(&state.http).await;
+    // The packs' newer releases too, where the gateway looks daily.
+    let installed = state.mounts.packs.snapshot();
+    let packs = state.upgrade.settings.auto_check.then_some(&*installed);
+    let cached = state.upgrade.check(&state.http, packs).await;
     Ok(Json(overview(&state, cached).await))
 }
 

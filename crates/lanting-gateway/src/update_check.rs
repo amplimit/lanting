@@ -2,7 +2,13 @@
 //! unless `update_check = false`, and whenever the dashboard's operator asks.
 //! What it found is shown beside the gateway's version in the dashboard and
 //! on its update page, and is the only release the dashboard may install.
+//!
+//! The daily look, and one asked for while the gateway looks daily, asks too
+//! for the latest release of each pack installed from one (issue #520),
+//! which the packs page shows with the command that updates it on the host:
+//! the dashboard never installs a pack.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -64,6 +70,9 @@ pub struct Checks {
     looking: tokio::sync::Mutex<()>,
     /// Where the latest release is asked for.
     api: String,
+    /// The latest release of each repository installed packs came from,
+    /// by its tag: what the last look that reached it found.
+    packs: RwLock<BTreeMap<String, String>>,
 }
 
 impl Default for Checks {
@@ -85,7 +94,65 @@ impl Checks {
             kept: RwLock::default(),
             looking: tokio::sync::Mutex::new(()),
             api,
+            packs: RwLock::default(),
         }
+    }
+
+    /// The newer release of a pack at `version` from the releases of
+    /// `repository` (`owner/name`) that the last look found, as its tag.
+    #[must_use]
+    pub fn pack_newer(&self, repository: &str, version: &str) -> Option<String> {
+        self.packs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(repository)
+            .filter(|tag| lanting_core::release::newer(tag, version))
+            .cloned()
+    }
+
+    /// Look for the latest release of each pack of `installed` that came
+    /// from one.
+    pub async fn check_packs(&self, http: &reqwest::Client, installed: &crate::packs::Installed) {
+        self.check_packs_with(installed, move |repository| async move {
+            latest(http, &pack_api(&repository))
+                .await
+                .map(|found| found.tag)
+        })
+        .await;
+    }
+
+    /// [`Self::check_packs`], asking `fetch` for each repository's latest
+    /// tag. A repository whose look fails keeps what was found before; one
+    /// no installed pack comes from any more is forgotten.
+    async fn check_packs_with<F, Fut>(&self, installed: &crate::packs::Installed, fetch: F)
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = anyhow::Result<String>>,
+    {
+        let repositories: std::collections::BTreeSet<String> = installed
+            .values()
+            .filter_map(|record| match &record.source {
+                lanting_core::pack::PackSource::Release { repository, .. } => {
+                    Some(repository.clone())
+                }
+                lanting_core::pack::PackSource::File { .. } => None,
+            })
+            .filter(|repository| repository_name(repository))
+            .collect();
+        let mut found = BTreeMap::new();
+        for repository in &repositories {
+            match fetch(repository.clone()).await {
+                Ok(tag) => {
+                    found.insert(repository.clone(), tag);
+                }
+                Err(e) => {
+                    debug!(%repository, error = %e, "could not look for a pack's newer release");
+                }
+            }
+        }
+        let mut packs = self.packs.write().unwrap_or_else(PoisonError::into_inner);
+        packs.retain(|repository, _| repositories.contains(repository));
+        packs.extend(found);
     }
 
     /// What the last look found.
@@ -122,6 +189,52 @@ impl Checks {
     /// what there is.
     pub async fn check_now(&self, http: &reqwest::Client, asked: bool) -> bool {
         self.check_with(asked, || latest(http, &self.api)).await
+    }
+
+    /// Look for the latest release now ([`Self::check_now`]), and, when that
+    /// look is made rather than answered with the last, for the newer
+    /// releases of those of `packs` that came from one
+    /// ([`Self::check_packs`]): `None` where the gateway does not look
+    /// (`update_check = false`). What a look that fails found before stays.
+    pub async fn check_now_with_packs(
+        &self,
+        http: &reqwest::Client,
+        asked: bool,
+        packs: Option<&crate::packs::Installed>,
+    ) -> bool {
+        self.check_with_packs(
+            asked,
+            packs,
+            || latest(http, &self.api),
+            move |repository| async move {
+                latest(http, &pack_api(&repository))
+                    .await
+                    .map(|found| found.tag)
+            },
+        )
+        .await
+    }
+
+    /// [`Self::check_now_with_packs`], asking `fetch` for the latest release
+    /// and `fetch_pack` for each pack repository's latest tag.
+    async fn check_with_packs<F, Fut, P, PFut>(
+        &self,
+        asked: bool,
+        packs: Option<&crate::packs::Installed>,
+        fetch: F,
+        fetch_pack: P,
+    ) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<Latest>>,
+        P: Fn(String) -> PFut,
+        PFut: Future<Output = anyhow::Result<String>>,
+    {
+        let cached = self.check_with(asked, fetch).await;
+        if let Some(packs) = packs.filter(|_| !cached) {
+            self.check_packs_with(packs, fetch_pack).await;
+        }
+        cached
     }
 
     /// [`Self::check_now`], asking `fetch`.
@@ -163,6 +276,19 @@ impl Checks {
     }
 }
 
+#[cfg(test)]
+impl Checks {
+    /// [`Self::check_packs`], every repository's latest release `tag`.
+    pub(crate) async fn check_packs_with_found(
+        &self,
+        installed: &crate::packs::Installed,
+        tag: &str,
+    ) {
+        self.check_packs_with(installed, move |_| async move { Ok(tag.to_string()) })
+            .await;
+    }
+}
+
 /// Where the latest release is asked for: GitHub, or in a build with the
 /// `e2e` feature (the end-to-end tests') the server at
 /// `LANTING_TEST_RELEASES`, which answers as GitHub's API would.
@@ -174,6 +300,31 @@ fn latest_api() -> String {
         ),
         None => lanting_core::release::LATEST_RELEASE_API.to_string(),
     }
+}
+
+/// Whether `repository` is `owner/name` of the letters, digits, `-`, `_`
+/// and `.` GitHub allows, and so safe in the address asked.
+fn repository_name(repository: &str) -> bool {
+    let mut parts = repository.split('/');
+    let part = |p: Option<&str>| {
+        p.is_some_and(|p| {
+            !p.is_empty()
+                && !p.starts_with('.')
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+    };
+    part(parts.next()) && part(parts.next()) && parts.next().is_none()
+}
+
+/// Where the latest release of the pack repository `repository` is asked
+/// for, on GitHub or the end-to-end tests' server.
+fn pack_api(repository: &str) -> String {
+    let base = test_releases().map_or_else(
+        || "https://api.github.com".to_string(),
+        |base| base.trim_end_matches('/').to_string(),
+    );
+    format!("{base}/repos/{repository}/releases/latest")
 }
 
 #[cfg(feature = "e2e")]
@@ -237,13 +388,19 @@ async fn latest(http: &reqwest::Client, api: &str) -> anyhow::Result<Latest> {
     })
 }
 
-/// Look for a newer release a minute from now, then every day.
-pub fn spawn(checks: Arc<Checks>, http: reqwest::Client) -> tokio::task::JoinHandle<()> {
+/// Look for a newer release, and for newer releases of the installed
+/// packs, a minute from now, then every day.
+pub fn spawn(
+    checks: Arc<Checks>,
+    http: reqwest::Client,
+    packs: crate::packs::Packs,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         tokio::time::sleep(FIRST_AFTER).await;
         let mut failed_before = false;
         loop {
             checks.check_now(&http, false).await;
+            checks.check_packs(&http, &packs.snapshot()).await;
             match checks.looked().error {
                 None => failed_before = false,
                 // Said once while it keeps failing, then quietly.
@@ -346,6 +503,198 @@ mod tests {
         assert_eq!(cut("abc".into(), 5), "abc");
         assert_eq!(cut("abcdef".into(), 3), "abc");
         assert_eq!(cut("兰亭".into(), 4), "兰", "not inside 亭");
+    }
+
+    /// Installed packs: `browser` and `video` from releases of theirs, and
+    /// `mine` from a file.
+    fn packs() -> crate::packs::Installed {
+        let record = |name: &str, source: lanting_core::pack::PackSource| {
+            let mut record =
+                crate::packs::tests::installed(&crate::packs::tests::manifest(name, "", ""));
+            record.source = source;
+            (name.to_string(), record)
+        };
+        let release = |repository: &str| lanting_core::pack::PackSource::Release {
+            repository: repository.into(),
+            tag: "v0.1.0".into(),
+        };
+        [
+            record("browser", release("amplimit/lanting-pack-browser")),
+            record("video", release("amplimit/lanting-pack-video")),
+            record(
+                "mine",
+                lanting_core::pack::PackSource::File {
+                    path: "/root/mine.tar.gz".into(),
+                },
+            ),
+        ]
+        .into()
+    }
+
+    #[tokio::test]
+    async fn the_packs_installed_from_releases_are_looked_for_and_a_failed_look_keeps_what_was_found()
+     {
+        let checks = Checks::at(String::new());
+        let asked = std::sync::Mutex::new(Vec::new());
+        let installed = packs();
+        checks
+            .check_packs_with(&installed, |repository| {
+                asked.lock().unwrap().push(repository.clone());
+                async move {
+                    Ok(if repository.ends_with("browser") {
+                        "v0.2.0".to_string()
+                    } else {
+                        "v0.1.0".to_string()
+                    })
+                }
+            })
+            .await;
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                "amplimit/lanting-pack-browser",
+                "amplimit/lanting-pack-video"
+            ],
+            "not the pack from a file"
+        );
+        assert_eq!(
+            checks
+                .pack_newer("amplimit/lanting-pack-browser", "0.1.0")
+                .as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(
+            checks.pack_newer("amplimit/lanting-pack-browser", "0.2.0"),
+            None
+        );
+        assert_eq!(
+            checks.pack_newer("amplimit/lanting-pack-video", "0.1.0"),
+            None,
+            "the same"
+        );
+
+        checks
+            .check_packs_with(&installed, |_| async {
+                Err(anyhow::anyhow!("GitHub answered 403"))
+            })
+            .await;
+        assert_eq!(
+            checks
+                .pack_newer("amplimit/lanting-pack-browser", "0.1.0")
+                .as_deref(),
+            Some("v0.2.0"),
+            "what was found stays"
+        );
+
+        // The browser pack removed: its repository is forgotten.
+        let mut fewer = installed.clone();
+        fewer.remove("browser");
+        checks
+            .check_packs_with(&fewer, |_| async { Ok("v0.3.0".to_string()) })
+            .await;
+        assert_eq!(
+            checks.pack_newer("amplimit/lanting-pack-browser", "0.1.0"),
+            None
+        );
+        assert_eq!(
+            checks
+                .pack_newer("amplimit/lanting-pack-video", "0.1.0")
+                .as_deref(),
+            Some("v0.3.0")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_look_asked_for_looks_for_the_packs_too_unless_it_is_answered_with_the_last() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let checks = Checks::at(String::new());
+        let installed = packs();
+        let looked = AtomicUsize::new(0);
+        let fetch_pack = |_repository: String| {
+            looked.fetch_add(1, Relaxed);
+            async { Ok::<_, anyhow::Error>("v0.2.0".to_string()) }
+        };
+        let cached = checks
+            .check_with_packs(
+                true,
+                Some(&installed),
+                || async { Ok::<_, anyhow::Error>(release("v999.0.0", "")) },
+                &fetch_pack,
+            )
+            .await;
+        assert!(!cached);
+        assert_eq!(looked.load(Relaxed), 2, "the packs from releases");
+        assert_eq!(
+            checks
+                .pack_newer("amplimit/lanting-pack-browser", "0.1.0")
+                .as_deref(),
+            Some("v0.2.0")
+        );
+
+        // Asked again a moment later: answered with what was found, and
+        // the packs are not looked for again either.
+        let cached = checks
+            .check_with_packs(
+                true,
+                Some(&installed),
+                || async { Ok::<_, anyhow::Error>(release("v999.0.1", "")) },
+                &fetch_pack,
+            )
+            .await;
+        assert!(cached);
+        assert_eq!(looked.load(Relaxed), 2);
+
+        // Later, a look that fails keeps what was found.
+        tokio::time::advance(ASKED_EVERY).await;
+        let cached = checks
+            .check_with_packs(
+                true,
+                Some(&installed),
+                || async { Ok::<_, anyhow::Error>(release("v999.0.1", "")) },
+                |_| async { Err::<String, _>(anyhow::anyhow!("GitHub answered 403")) },
+            )
+            .await;
+        assert!(!cached);
+        assert_eq!(
+            checks
+                .pack_newer("amplimit/lanting-pack-browser", "0.1.0")
+                .as_deref(),
+            Some("v0.2.0")
+        );
+
+        // With `update_check = false`, the packs are not looked for.
+        let off = Checks::at(String::new());
+        let cached = off
+            .check_with_packs(
+                true,
+                None,
+                || async { Ok::<_, anyhow::Error>(release("v999.0.0", "")) },
+                &fetch_pack,
+            )
+            .await;
+        assert!(!cached);
+        assert_eq!(looked.load(Relaxed), 2);
+        assert_eq!(
+            off.pack_newer("amplimit/lanting-pack-browser", "0.1.0"),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_repository_s_name_is_asked_for() {
+        assert!(repository_name("amplimit/lanting-pack-browser"));
+        assert!(repository_name("some.org/pack_1"));
+        for bad in [
+            "amplimit", "a/b/c", "/b", "a/", "../x", "a/..", "a/b?x=1", "a b/c", "a/b#c",
+        ] {
+            assert!(!repository_name(bad), "{bad}");
+        }
+        if std::env::var_os("LANTING_TEST_RELEASES").is_none() {
+            assert_eq!(
+                pack_api("amplimit/lanting-pack-video"),
+                "https://api.github.com/repos/amplimit/lanting-pack-video/releases/latest"
+            );
+        }
     }
 
     #[test]

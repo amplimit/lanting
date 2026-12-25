@@ -22,6 +22,7 @@ import {
   Inbox,
   ListChecks,
   KeyRound,
+  Package,
   LogOut,
   Menu,
   PanelLeftClose,
@@ -428,6 +429,9 @@ function Bar() {
           <SidebarLink href="/models" pathname={pathname} icon={Boxes} label={t("models")} narrow={narrow} />
           <SidebarLink href="/media" pathname={pathname} icon={ImageIcon} label={t("media")} narrow={narrow} />
           <SidebarLink href="/skills" pathname={pathname} icon={BookOpen} label={t("skills")} narrow={narrow} />
+          {me?.operator && (
+            <SidebarLink href="/packs" pathname={pathname} icon={Package} label={t("packs")} narrow={narrow} />
+          )}
           <SidebarLink href="/credentials" pathname={pathname} icon={KeyRound} label={t("credentials")} narrow={narrow} />
           <SidebarLink href="/usage" pathname={pathname} icon={BarChart3} label={t("usage")} narrow={narrow} />
           <SidebarLink href="/teams" pathname={pathname} icon={Users} label={t("teamsLink")} narrow={narrow} />

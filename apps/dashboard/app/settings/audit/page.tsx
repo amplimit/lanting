@@ -22,6 +22,7 @@ const ACTION_PREFIXES = [
   "dreaming.",
   "workspace.",
   "tasks.",
+  "pack.",
 ];
 
 export default function GatewayAuditPage() {

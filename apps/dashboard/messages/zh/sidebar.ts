@@ -19,6 +19,7 @@ const sidebar = {
   models: "模型",
   media: "媒体",
   skills: "技能",
+  packs: "能力包",
   credentials: "凭据",
   usage: "用量",
   requests: "请求",

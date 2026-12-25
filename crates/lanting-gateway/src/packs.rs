@@ -69,6 +69,10 @@ impl PackSummary {
 /// The records of the installed packs, by name, as read at one time.
 pub type Installed = BTreeMap<String, InstalledPack>;
 
+/// Why the packs could not be read: `lanting pack` holds its lock for an
+/// install, update or removal under way.
+pub const BUSY: &str = "lanting pack is changing the installed packs: try again once it is done";
+
 /// The installed packs: the records that read, by name.
 #[derive(Debug, Clone)]
 pub struct Packs {
@@ -637,12 +641,7 @@ impl Packs {
                 Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(
-                        "lanting pack is changing the installed packs: try again once it is done"
-                            .into(),
-                    );
-                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(BUSY.into()),
                 Err(std::fs::TryLockError::Error(e)) => {
                     return Err(format!("{shown} cannot be locked: {e}"));
                 }

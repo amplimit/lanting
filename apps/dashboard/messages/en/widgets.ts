@@ -114,6 +114,11 @@ const widgets = {
   skeleton: {
     loading: "loading…",
   },
+  copy: {
+    copied: "copied",
+    line: "copy this line",
+    all: "copy all",
+  },
   contents: {
     label: "on this page",
   },

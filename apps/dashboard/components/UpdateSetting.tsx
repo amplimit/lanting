@@ -8,11 +8,11 @@
  */
 
 import { useCallback, useEffect, useEffectEvent, useId, useRef, useState } from "react";
-import { Check, ChevronRight, Copy, ExternalLink, Minus, X } from "lucide-react";
+import { Check, ChevronRight, ExternalLink, Minus, X } from "lucide-react";
 import { useFormatter, useTranslations } from "use-intl";
 import { confirmed } from "@/components/Confirm";
 import { Markdown } from "@/components/Markdown";
-import { useCopy } from "@/components/Widgets";
+import { CopyButton, Commands, Fold } from "@/components/Widgets";
 import {
   ApiError,
   api,
@@ -736,90 +736,6 @@ function Keeping({ backups }: { backups: BackupsView | null }) {
 
 function Spinner() {
   return <span aria-hidden="true" className="spinner" />;
-}
-
-/** A part that opens and closes, under a head that says what it holds. */
-function Fold({
-  head,
-  aside,
-  open: initial = false,
-  children,
-}: {
-  head: React.ReactNode;
-  aside?: React.ReactNode;
-  open?: boolean;
-  children: React.ReactNode;
-}) {
-  const id = useId();
-  const [open, setOpen] = useState(initial);
-  return (
-    <div>
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-        <button
-          type="button"
-          aria-expanded={open}
-          aria-controls={id}
-          onClick={() => setOpen(!open)}
-          className="flex min-w-0 items-center gap-1.5 rounded py-0.5 text-left"
-          style={muted}
-        >
-          <ChevronRight size={14} className="fold-arrow shrink-0" data-open={open} aria-hidden="true" />
-          {head}
-        </button>
-        {aside}
-      </div>
-      <div id={id} className="fold" data-open={open} inert={!open}>
-        <div>{children}</div>
-      </div>
-    </div>
-  );
-}
-
-/** A button that copies `text`, saying so. */
-function CopyButton({ text, label }: { text: string; label: string }) {
-  const t = useTranslations("settings.backups");
-  const [copied, copy] = useCopy();
-  return (
-    <button
-      type="button"
-      className="copy-button"
-      onClick={(e) => void copy(text, e.currentTarget)}
-      aria-label={copied ? t("copied") : label}
-      title={label}
-      data-copied={copied || undefined}
-    >
-      {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-    </button>
-  );
-}
-
-/** Shell commands to run on the server, one a line, each to copy. */
-function Commands({ lines }: { lines: string[] }) {
-  const t = useTranslations("settings.backups");
-  const [copied, copy] = useCopy();
-  return (
-    <div className="commands mt-2">
-      <ol>
-        {lines.map((line, i) => (
-          <li key={i}>
-            <code>{line}</code>
-            <CopyButton text={line} label={t("copyLine")} />
-          </li>
-        ))}
-      </ol>
-      <div className="commands-foot">
-        <button
-          type="button"
-          className="copy-button"
-          data-copied={copied || undefined}
-          onClick={(e) => void copy(lines.join("\n"), e.currentTarget)}
-        >
-          {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-          {copied ? t("copied") : t("copyAll")}
-        </button>
-      </div>
-    </div>
-  );
 }
 
 /** A backup, with how to restore it. */

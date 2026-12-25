@@ -23,6 +23,11 @@
 //! process the installer started outlives it: its cgroup is killed once it
 //! ends, however it ends.
 //!
+//! Each pack installed, updated or removed is recorded in the gateway's
+//! audit log once its record is written or removed: `pack.installed`,
+//! `pack.updated` and `pack.removed`, as done on the host by the gateway's
+//! first user, as `lanting user` records its changes ([`Machine::note`]).
+//!
 //! One `lanting pack` changes packs at a time: it holds a lock on
 //! [`LOCK_FILE`] in [`FILES_DIR`], as `lanting update` holds one beside the
 //! binaries, once it has checked that [`FILES_DIR`] and the directory it is
@@ -136,6 +141,18 @@ pub struct Machine {
     official: Vec<(String, String)>,
     /// The Lanting a pack must run on.
     lanting: String,
+    /// Where what is installed, updated and removed is recorded.
+    audit: AuditLog,
+}
+
+/// The audit log `lanting pack` records what it changed in.
+#[derive(Debug, Clone)]
+enum AuditLog {
+    /// The gateway's, in its database as `lanting user` finds it.
+    Gateway,
+    /// The one of the database at this path.
+    #[cfg(test)]
+    At(PathBuf),
 }
 
 /// An installed pack's record: its name (its file's), and the record, or
@@ -494,6 +511,19 @@ fn signal_name(signal: libc::c_int) -> &'static str {
     }
 }
 
+/// What the audit log says of the pack of `record`: its version, the
+/// archive's sha256, where it came from, its signature and who installed it.
+fn audited(record: &InstalledPack) -> serde_json::Value {
+    serde_json::json!({
+        "pack": record.manifest.name,
+        "version": record.manifest.version,
+        "sha256": record.sha256,
+        "source": record.source,
+        "signature": record.signature,
+        "installed_by": record.installed_by,
+    })
+}
+
 /// Say `text` as a warning on stderr: never a panic where stderr is gone
 /// (a hangup), as it may be said while a pack is put back.
 fn warn(text: &str) {
@@ -551,6 +581,29 @@ impl Machine {
                 .map(|(name, repo)| ((*name).to_string(), (*repo).to_string()))
                 .collect(),
             lanting: env!("CARGO_PKG_VERSION").to_string(),
+            audit: AuditLog::Gateway,
+        }
+    }
+
+    /// Record `action` of a pack in the gateway's audit log ([`AuditLog`]),
+    /// with `details`. A log that cannot be written is said, and nothing is
+    /// undone: the pack is as `action` says.
+    async fn note(&self, action: &str, details: serde_json::Value) {
+        let written: anyhow::Result<()> = async {
+            let pool = match &self.audit {
+                AuditLog::Gateway => crate::user::open_db_pub().await?,
+                #[cfg(test)]
+                AuditLog::At(path) => lanting_db::connect(path).await?,
+            };
+            let noted = crate::login::note_with(&pool, action, None, details).await;
+            pool.close().await;
+            noted
+        }
+        .await;
+        if let Err(e) = written {
+            warn(&format!(
+                "{action} is not in the gateway's audit log: {e:#}"
+            ));
         }
     }
 
@@ -1127,7 +1180,7 @@ impl Machine {
 
     /// Show what `candidate` asks for and, once agreed to (or with `yes`),
     /// install it over `previous`: never one not verified over one that was.
-    fn offer(
+    async fn offer(
         &self,
         candidate: Candidate,
         previous: Option<&InstalledPack>,
@@ -1143,7 +1196,15 @@ impl Machine {
             "Install"
         };
         confirm(&format!("{verb} {name} {version}?"), yes)?;
-        self.apply(candidate, previous)?;
+        let record = self.apply(candidate, previous)?;
+        let mut details = audited(&record);
+        match previous {
+            Some(previous) => {
+                details["from"] = previous.manifest.version.clone().into();
+                self.note("pack.updated", details).await;
+            }
+            None => self.note("pack.installed", details).await,
+        }
         let done = if previous.is_some() {
             "Updated"
         } else {
@@ -2432,7 +2493,7 @@ pub async fn install(
             );
         }
     }
-    machine.offer(candidate, previous.as_ref(), yes)
+    machine.offer(candidate, previous.as_ref(), yes).await
 }
 
 /// `lanting pack update`: install the newer release of the installed pack
@@ -2535,7 +2596,7 @@ impl Machine {
         self.may_install(&fetched, unsigned_ok)?;
         keeps_verified(&fetched.checked, Some(record))?;
         let candidate = self.prepare(fetched)?;
-        self.offer(candidate, Some(record), yes)
+        self.offer(candidate, Some(record), yes).await
     }
 }
 
@@ -2596,7 +2657,7 @@ pub async fn list(
 /// `lanting pack remove`: run the pack's uninstaller, then delete its
 /// record, the mounts it alone installed and its files. Refused while
 /// another pack has a mount this one installed.
-pub fn remove(machine: &Machine, name: &str, yes: bool) -> anyhow::Result<()> {
+pub async fn remove(machine: &Machine, name: &str, yes: bool) -> anyhow::Result<()> {
     machine.need_root("lanting pack remove")?;
     let name = machine.short_name(name)?;
     let _lock = machine.lock()?;
@@ -2681,6 +2742,9 @@ pub fn remove(machine: &Machine, name: &str, yes: bool) -> anyhow::Result<()> {
     }
     let path = machine.record_path(&name);
     std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    let mut details = audited(&record);
+    details["removed_by"] = invoker().into();
+    machine.note("pack.removed", details).await;
     for mount in &mounts {
         machine.delete_mount(mount)?;
     }
@@ -2731,6 +2795,7 @@ mod tests {
             keys: vec![signature::TEST_KEY.to_string()],
             official: vec![("demo".into(), "amplimit/lanting-pack-demo".into())],
             lanting: "0.4.3".into(),
+            audit: AuditLog::At(dir.join("lanting.db")),
         }
     }
 
@@ -3171,6 +3236,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_lanting_pack_changes_is_in_the_gateway_s_audit_log() {
+        let host = tempfile::tempdir().unwrap();
+        let machine = machine_in(host.path());
+        let files = tempfile::tempdir().unwrap();
+        let first = file(files.path(), "demo-0.1.0.tar.gz", &demo("0.1.0", ""));
+        install_file(&machine, &first, true).await.unwrap();
+        let second = file(files.path(), "demo-0.2.0.tar.gz", &demo("0.2.0", ""));
+        install_file(&machine, &second, true).await.unwrap();
+        // Refused, so nothing changed: nothing recorded.
+        install_file(&machine, &second, true).await.unwrap_err();
+        let updated = machine.record("demo").unwrap().unwrap();
+        remove(&machine, "demo", true).await.unwrap();
+
+        let pool = lanting_db::connect(host.path().join("lanting.db"))
+            .await
+            .unwrap();
+        let host_user = lanting_db::repo::users::ensure_default(&pool)
+            .await
+            .unwrap();
+        let events = lanting_db::repo::audit::list(
+            &pool,
+            lanting_db::repo::audit::ListFilter {
+                actions: &["pack."],
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(events.len(), 3, "{events:?}");
+        let of = |action: &str| {
+            events
+                .iter()
+                .find(|event| event.action == action)
+                .unwrap_or_else(|| panic!("{action}: {events:?}"))
+        };
+        for event in &events {
+            assert_eq!(event.user_id, host_user.id, "the host's");
+            assert!(event.team_id.is_none() && event.agent_id.is_none());
+            assert_eq!(event.details["pack"], "demo");
+            assert_eq!(event.details["on_host"], true);
+            assert_eq!(event.details["installed_by"], updated.installed_by.as_str());
+            assert_eq!(event.details["signature"]["kind"], "unsigned");
+            assert_eq!(event.details["source"]["kind"], "file");
+        }
+        let installed = of("pack.installed");
+        assert_eq!(installed.details["version"], "0.1.0");
+        assert!(installed.details.get("from").is_none());
+        let update = of("pack.updated");
+        assert_eq!(update.details["version"], "0.2.0");
+        assert_eq!(update.details["from"], "0.1.0");
+        assert_eq!(update.details["sha256"], updated.sha256.as_str());
+        assert_ne!(installed.details["sha256"], update.details["sha256"]);
+        let removed = of("pack.removed");
+        assert_eq!(removed.details["version"], "0.2.0");
+        assert_eq!(removed.details["sha256"], updated.sha256.as_str());
+        assert_eq!(removed.details["removed_by"], invoker());
+    }
+
+    #[tokio::test]
     async fn an_installer_that_fails_leaves_the_pack_as_it_was() {
         let host = tempfile::tempdir().unwrap();
         let mut machine = machine_in(host.path());
@@ -3233,14 +3358,14 @@ mod tests {
                 .is_empty(),
             "the demo's, not the other's"
         );
-        let err = remove(&machine, "demo", true).unwrap_err();
+        let err = remove(&machine, "demo", true).await.unwrap_err();
         assert!(
             err.to_string().contains("other has /opt/lanting/demo too"),
             "{err}"
         );
         assert!(machine.record("demo").unwrap().is_some());
 
-        remove(&machine, "other", true).unwrap();
+        remove(&machine, "other", true).await.unwrap();
         assert!(
             host.path().join("opt/lanting/demo").is_dir(),
             "not the other's"
@@ -3257,7 +3382,7 @@ mod tests {
             &archive(&[("pack.toml", inner_manifest.as_bytes(), 0o644)]),
         );
         install_file(&machine, &inner, true).await.unwrap();
-        let err = remove(&machine, "demo", true).unwrap_err();
+        let err = remove(&machine, "demo", true).await.unwrap_err();
         assert!(
             err.to_string().contains(
                 "inner has /opt/lanting/demo/inner, within /opt/lanting/demo, which demo installed"
@@ -3265,17 +3390,17 @@ mod tests {
             "{err}"
         );
         std::fs::create_dir(host.path().join("opt/lanting/demo/inner")).unwrap();
-        remove(&machine, "inner", true).unwrap();
+        remove(&machine, "inner", true).await.unwrap();
         assert!(
             host.path().join("opt/lanting/demo/inner").is_dir(),
             "within the demo's: not deleted with the inner pack"
         );
-        remove(&machine, "lanting-pack-demo", true).unwrap();
+        remove(&machine, "lanting-pack-demo", true).await.unwrap();
         assert_eq!(log(host.path()), "installed 0.1.0\nremoved\n");
         assert!(machine.record("demo").unwrap().is_none());
         assert!(!machine.files_of("demo").exists());
         assert!(!host.path().join("opt/lanting/demo").exists());
-        let err = remove(&machine, "demo", true).unwrap_err();
+        let err = remove(&machine, "demo", true).await.unwrap_err();
         assert!(err.to_string().contains("not installed"), "{err}");
     }
 
@@ -3550,7 +3675,7 @@ mod tests {
             "{said}"
         );
         assert!(stage.is_dir(), "kept");
-        let err = remove(&machine, "demo", true).unwrap_err();
+        let err = remove(&machine, "demo", true).await.unwrap_err();
         assert!(err.to_string().contains("an update of demo"), "{err}");
         assert!(machine.record("demo").unwrap().is_some());
 
@@ -3578,7 +3703,7 @@ mod tests {
         std::fs::write(machine.record_path("demo"), record).unwrap();
         drop(machine.lock().unwrap());
         assert!(!stage.exists(), "removed once the record reads");
-        remove(&machine, "demo", true).unwrap();
+        remove(&machine, "demo", true).await.unwrap();
     }
 
     #[test]

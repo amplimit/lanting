@@ -18,6 +18,7 @@ const sidebar = {
   models: "models",
   media: "media",
   skills: "skills",
+  packs: "packs",
   credentials: "credentials",
   usage: "usage",
   requests: "requests",

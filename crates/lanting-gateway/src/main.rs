@@ -806,10 +806,15 @@ async fn serve() -> anyhow::Result<()> {
     });
     drop(db);
 
-    // Background task: a look for a newer release, once a day (issue #236).
-    let update_task = cfg
-        .update_check
-        .then(|| update_check::spawn(Arc::clone(&state.upgrade.checks), state.http.clone()));
+    // Background task: a look for a newer release, and for newer releases
+    // of the installed packs, once a day (issues #236, #520).
+    let update_task = cfg.update_check.then(|| {
+        update_check::spawn(
+            Arc::clone(&state.upgrade.checks),
+            state.http.clone(),
+            state.mounts.packs.clone(),
+        )
+    });
     // A run from the dashboard that ended, or ends, while no gateway
     // watched it (this one restarted on the release it installed) is
     // audited now, or as it ends (issue #501).
@@ -1212,7 +1217,9 @@ fn management() -> Router<AppState> {
         .route("/agents/{id}/main", put(api::agents::make_main))
         .route(
             "/agents/{id}/packs/{name}",
-            put(api::packs::enable).delete(api::packs::disable),
+            get(api::packs::plan)
+                .put(api::packs::enable)
+                .delete(api::packs::disable),
         )
         .route(
             "/agents/{id}/cron",

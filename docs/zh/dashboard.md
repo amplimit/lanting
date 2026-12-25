@@ -65,6 +65,11 @@ browse = true   # 默认 false
 
 Dashboard 的 **settings** 页面可开启或关闭它并写入 config.toml（开启 `trust_header` 时只能通过文件修改）；修改立即生效。开启时，每个 Agent 都有该页面，除非其所有者在 Agent 设置页面关闭（`PUT /agents/{id}/workspace/access`）；关闭时，所有 Agent 都没有该页面，Agent 的设置也无法开启它。只有所有者可以浏览，且不能从其他站点的页面访问。工作区中的链接会列出其指向但从不跟随；Agent 的数据库和 `.lanting` 从不列出或发送（按名称判断：Agent 复制到别处的副本会像普通文件一样显示，因为 Agent 本来就能读取它们）；超过 50 MB 的文件不会发送；图片就地显示，其他内容均作为下载发送。变更记入审计日志 `workspace.browse.changed` 和 `agent.workspace_browse.changed`。
 
+<a id="packs"></a>
+## 能力包
+
+运维者的 **能力包** 页面（`/packs`）列出服务器上已安装的能力包、它们的设置（在这里编辑），以及为之启用了各能力包的 Agent；Agent 的设置页有一个 **能力包** 面板，运维者在这里为该 Agent 启用或停用能力包，并先看到将要发生的变化。能力包在服务器上用 `sudo lanting pack` 安装、升级和移除，从不在 Dashboard 上进行：页面给出这些命令。见[在仪表盘上](packs.md#on-the-dashboard)。
+
 <a id="updating-and-backing-up"></a>
 ## 升级与备份
 
@@ -113,6 +118,6 @@ Dashboard 的 **settings** 页面可开启或关闭它并写入 config.toml（�
 <a id="the-gateways-audit-log"></a>
 ## 网关的审计日志
 
-网关的运维者可以在设置页面链接到的**审计日志**页面（`/settings/audit`；`GET /settings/audit-log`）上查看对整个网关做过的操作，不论是谁做的：升级与备份（`update.*`、`backup.*`，见上文），登录、失败的登录、退出登录和链接（`login.*`），账号（`user.added`、`user.disabled`、`user.enabled`、`user.operator_made`、`user.operator_removed`、`user.line.*`、`user.reach_list.updated`），团队的创建、删除、对所有人开放和指定负责人（`team.created`、`team.deleted`、`team.opened`、`team.lead_set`），以及网关的设置（`llm.models.updated`、`settings.media.changed`、`secrets.protect.changed`、`skill_rules.updated`、`shared_skill.*`、`dreaming.defaults.changed`、`workspace.browse.changed`、`tasks.switched`）。团队里做的事和 Agent 做的事不在其中，个人自己的设置也不在：团队管理员在团队页面上查看本团队的记录，每个人查看自己的记录（`GET /me/audit-log`）。这些事件按名称选出，而不是按“没有团队也没有 Agent”选出，因为团队或 Agent 事后被删除的事件也是这样。每条记录都显示操作者的名字，登录还显示它来自的地址，点击该地址即可找出来自同一地址的其他记录；**地址**框按地址或地址的开头查找。升级部分的上一次运行仍会显示是谁发起的。
+网关的运维者可以在设置页面链接到的**审计日志**页面（`/settings/audit`；`GET /settings/audit-log`）上查看对整个网关做过的操作，不论是谁做的：升级与备份（`update.*`、`backup.*`，见上文），登录、失败的登录、退出登录和链接（`login.*`），账号（`user.added`、`user.disabled`、`user.enabled`、`user.operator_made`、`user.operator_removed`、`user.line.*`、`user.reach_list.updated`），团队的创建、删除、对所有人开放和指定负责人（`team.created`、`team.deleted`、`team.opened`、`team.lead_set`），以及网关的设置（`llm.models.updated`、`settings.media.changed`、`secrets.protect.changed`、`skill_rules.updated`、`shared_skill.*`、`dreaming.defaults.changed`、`workspace.browse.changed`、`tasks.switched`），以及能力包（`pack.*`：用 `lanting pack` 在服务器上安装、升级和移除，修改设置，以及为 Agent 启用和停用能力包）。团队里做的事和 Agent 做的事不在其中，个人自己的设置也不在：团队管理员在团队页面上查看本团队的记录，每个人查看自己的记录（`GET /me/audit-log`）。这些事件按名称选出，而不是按“没有团队也没有 Agent”选出，因为团队或 Agent 事后被删除的事件也是这样。每条记录都显示操作者的名字，登录还显示它来自的地址，点击该地址即可找出来自同一地址的其他记录；**地址**框按地址或地址的开头查找。升级部分的上一次运行仍会显示是谁发起的。
 
 `GET /settings/audit-log` 返回 `{entries: [{id, team_id, user_id, agent_id, action, details, created_at}], next_before, next_before_id}`，最新的在前，每次 100 条（`?limit=`，最多 500）；`?action_prefix=login.` 只保留以此开头的动作，`?user_id=` 只保留某个人的，`?ip=` 只保留来自某个地址或以此开头的地址的登录（`?ip=203.0.113.`；按文本匹配，`?ip=1` 会匹配 1.x、10.x 和 100.x；记录的是哪个地址见[账号](accounts.md#accounts)），`?before=` 和 `?before_id=` 分别加上一页的 `next_before` 和 `next_before_id` 得到下一页（只给 `?before=` 时，得到比那一毫秒更早的记录）。运维者以外的人会被拒绝（403）。启用 `trust_header` 时没有运维者，因此没有人能在 Dashboard 上查看它。

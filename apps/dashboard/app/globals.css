@@ -1611,6 +1611,15 @@
   dialog.sheet.confirm.confirm-wide {
     width: min(560px, calc(100vw - 32px));
   }
+  /* On a phone a question is a sheet from the bottom too, across the
+     screen, whatever its width on a desk. */
+  @media (max-width: 600px) {
+    dialog.sheet.confirm,
+    dialog.sheet.confirm.restore-files,
+    dialog.sheet.confirm.confirm-wide {
+      width: 100vw;
+    }
+  }
   .question-list {
     display: grid;
     gap: 8px;

@@ -96,13 +96,14 @@ sudo lanting pack remove video
 - **更新**：`lanting pack update [name]` 为每个从发布版安装的能力包安装更新的发布版，过程与安装相同。从文件安装的能力包，用 `lanting pack install` 安装更新的文件来更新；相同或更旧的版本会被拒绝。能力包的文件一步与旧文件交换，其设置所在的文件保持原样，无论其安装脚本写入什么。
 - **列出**：`lanting pack list` 显示每个能力包的版本、来源、签名以及是否有更新的发布版。`lanting update` 的表格中也显示这些。
 - **移除**：`lanting pack remove <name>` 以 root 身份运行卸载脚本，然后删除记录、该能力包安装的挂载目录（链接只删除链接本身，绝不删除它指向的内容）和它的文件。当另一个已安装的能力包也有其中某个挂载，或者有位于其中的挂载时，会被拒绝：请先移除那个能力包。它自己的某个挂载若位于另一个能力包的挂载之中，或包含另一个能力包的挂载，则保留不删。安装脚本添加的系统软件包会保留：如果没有其他程序需要，请自行移除。
+- **审计**：`lanting pack` 在写入或删除能力包的记录之后，把它安装、升级或移除的每个能力包记入网关的审计日志：`pack.installed`、`pack.updated`（另一个版本，或同一版本的另一个安装包）和 `pack.removed`。它像 `lanting user` 一样直接写入网关的数据库，找数据库的办法也相同，所以这些是网关自己的事件，不属于任何团队或 Agent，运维者在[审计日志](dashboard.md#the-gateways-audit-log)页面上查看；它们不是哪位登录的人做的，因此记在网关的第一个用户名下，并标注 `on_host`。`details` 中有 `pack`、`version`（以及 `from`，升级前的版本）、安装包的 `sha256`、`source`、`signature` 和 `installed_by`，与记录中的一致；移除时还有 `removed_by`，即运行 `sudo` 的用户。数据库打不开或写不进（比如这台机器上还没有设置网关）时会给出警告，能力包照样安装、升级或移除。不经 `lanting pack` 改动的记录不会记入审计日志。
 
 同一时间只有一个 `lanting pack` 修改能力包：它持有 `/var/lib/lanting/packs/.lanting-pack.flock` 上的锁，另一个最多等待两秒，然后被拒绝。为 Agent 启用能力包时，网关在读取该能力包的记录和技能的那一刻也以共享方式持有同一把锁；`lanting pack` 同样会等它。
 
 ## 已安装的能力包
 <a id="installed-packs"></a>
 
-网关在启动时读取 `/etc/lanting/packs` 中的记录，每当有记录被添加、修改或删除时再次读取：已安装的能力包作用于安装之后启动的 Agent，无需重启网关。正在运行的 Agent 保留它启动时的挂载，直到它被重启。网关会在日志中记下它发现的每个已安装、已更新或已移除的能力包。
+网关在启动时读取 `/etc/lanting/packs` 中的记录，每当有记录被添加、修改或删除时再次读取：已安装的能力包作用于安装之后启动的 Agent，无需重启网关。正在运行的 Agent 保留它启动时的挂载，直到它被重启。网关会在日志中记下它发现的每个已安装、已更新或已移除的能力包；审计日志由 `lanting pack` 记下（见[上文](#installing-a-pack)）。
 
 - 只读取这样的记录：它是 root 所有、其他人不能写入的普通文件，所在目录是 root 所有、其他人不能在其中写入的目录，文件名是它所记录的能力包的名字（`browser` 的记录是 `browser.toml`），并且通过检查；其他记录都会被忽略，并在网关的日志中给出警告。
 - 每个已安装能力包的 `[[mounts]]` 都出现在每个 Agent 的沙箱中，与 `[[extra_mounts]]` 并列，只读，位于清单给出的路径。Agent 启动时，每个挂载都会沿途解析所有符号链接（视频能力包的 `/opt/lanting/ffmpeg` 就是一个），解析结果必须仍是 `/opt/lanting` 或 `/usr/share/lanting` 下的目录。路径（以及符号链接的目标）从 `/` 起经过的每一级目录，以及解析结果本身，都必须归 root 所有且其他人不能写入（组和其他用户都不可写）：能写入其中任何一个目录的其他人都能让挂载指向任意位置。解析到其他地方或未通过这些检查的挂载会被拒绝，不存在的会被略过；Agent 在没有它的情况下启动，网关日志会说明原因，在原因改变之前只说一次。`[[extra_mounts]]` 指定了相同路径时，使用 config.toml 中的那一项。
@@ -130,6 +131,13 @@ sudo lanting pack remove video
 
 **设置。** 能力包的 `[[settings]]` 属于整个网关，在能力包页面上编辑：只接受清单声明的设置，每个的值必须符合其类型，`int` 还必须在 `min` 与 `max` 之间；`string` 是一行可打印文本，不能含换行、NUL 或其他控制字符，开头和结尾也不能有空格。设置文件每行一个 `name=value`，名字和值都会去掉两端空白。它不是 shell 文件：能力包的工具应逐行读取，绝不能 `source` 它，因为值按原样取用，引号和 `$` 也不例外。空行和以 `#` 开头的行保持原样，`export name=value` 这样的行也保持原样，它不设置任何东西；文件开头的字节顺序标记（BOM）不算第一个名字的一部分。设置给定值的行会被修改（同一个名字出现多次时每一行都改），其他每一行保持原样；没有任何行设置的设置会添加到末尾，行尾与文件第一行相同（`\r\n` 或 `\n`）。文件写成旁边的一个新文件，属主、属组和权限位与原文件相同（新建的文件归 root 所有，权限 0644），再重命名覆盖原文件，并把这次重命名写入磁盘；沿途每一级目录和文件本身都不跟随链接打开。能力包的工具在下一条命令时读取它。写入时以共享方式持有 `lanting pack` 的锁，与启用时读取能力包文件一样：正在安装、更新或移除能力包的 `lanting pack` 最多等待两秒，它运行期间写入会被拒绝（409）。所以更新（在运行能力包的安装脚本之前读取设置文件，之后再写回）绝不会把它读到的内容写回去、覆盖期间设置的值。能力包的记录在锁内重新读取，设置按此时的清单检查：网关上次读取记录之后能力包被更新或重新安装的，会被拒绝（409，请重新查看它的设置）；已被移除的返回 404。审计为 `pack.settings.changed`，只记下被设置的设置名，绝不记录它们的值。
 
+### 在仪表盘上
+<a id="on-the-dashboard"></a>
+
+运维者的 **能力包** 页面（`/packs`，在侧边栏的 **管理** 列表中）列出每个已安装的能力包：描述、版本、来源以及签名是否通过验证（用 `--unsigned-ok` 安装的标为 **未验证**，因为无法说明它是谁做的）、它放进每个 Agent 沙箱的内容和为 Agent 启用后给它的内容、它的设置（在这里编辑，发送前按类型和范围检查；409 表示宿主机上正在修改能力包，或者本页读取之后它被升级了，并提供重新查看）、为之启用了它的 Agent（标出启用时版本较旧的，以及不为某个 Agent 运行的能力包 MCP 服务器和原因），以及为 Agent 启用了、但已不再安装的能力包。每天检查找到的更新发布版，会连同安装它的命令一起显示。这个页面不安装、不升级也不移除任何东西：它给出由 IT 在服务器上运行的 `sudo lanting pack` 命令。
+
+Agent 的设置页有一个 **能力包** 面板（在 **更多** 下；`#packs`）。运维者在这里启用和停用能力包：启用前，确认框根据 `GET /agents/{id}/packs/{name}` 列出将要发生的变化（技能放入的文件夹、每个被提高的限额从多少到多少、是否打开 MCP、给它的服务器以及得不到所有者聊天的服务器、Agent 是否会重启）；所有者的角色或 `[agents] memory_total_mb` 不允许的能力包，或者被同名 MCP 服务器挡住的能力包，会在询问之前就被拒绝，并用仪表盘的语言说明原因和需要先修改什么（角色在团队页上修改）。启用之后，按返回结果显示实际做了什么。其他人在这里只能看到为该 Agent 启用的能力包，以及只有运维者能启用的说明。Agent 的 MCP 设置以只读方式列出它的能力包给它的服务器，每个注明所属能力包，以及不运行时的原因（`GET /agents/{id}/mcp` 以 `packs` 返回它们：`name`、`pack`、`chats`、Agent 自己的同名条目代替它运行时的 `own`，以及 `off`）。
+
 ### API
 <a id="api"></a>
 
@@ -137,7 +145,8 @@ sudo lanting pack remove video
 
 | 请求 | 说明 |
 |------|------|
-| `GET /settings/packs` | `packs`：每个已安装能力包的 `name`、`version`、`description`（`en`、`zh`）、`source`、`signature`、`installed_at`、`installed_by`、`limits`、`skills`、`mounts`、`mcp_servers`（希望获得所有者聊天记录的带有 `chats`）、`settings`（按清单声明，附带 `value`，即能力包工具实际使用的值；文件给出的值合法时 `set` 为真）、`settings_problems`（无法读取的设置文件），以及 `agents`，即为之启用了它的 Agent（附带启用时的 `version`；与已安装版本不同时 `outdated` 为真；`mcp_servers_off`，按此刻解析的策略，不为该 Agent 运行的能力包服务器，附原因，例如有另一个同名服务器顶替它运行）。`missing`：为 Agent 启用了、但已不再安装的能力包，以及这些 Agent。是否有更新的发布版暂不显示：在宿主机上运行 `lanting pack list` 查看。 |
+| `GET /settings/packs` | `packs`：每个已安装能力包的 `name`、`version`、`description`（`en`、`zh`）、`source`、`signature`、`installed_at`、`installed_by`、`limits`、`skills`、`mounts`、`tmpfs`、`mcp_servers`（希望获得所有者聊天记录的带有 `chats`）、`settings`（按清单声明，附带 `value`，即能力包工具实际使用的值；文件给出的值合法时 `set` 为真）、`settings_problems`（无法读取的设置文件），以及 `agents`，即为之启用了它的 Agent（附带启用时的 `version`；与已安装版本不同时 `outdated` 为真；`mcp_servers_off`，按此刻解析的策略，不为该 Agent 运行的能力包服务器，附原因，例如有另一个同名服务器顶替它运行）。`newer`：网关最近一次检查发布版时（每天一次，以及运维者在设置页上检查更新时，除非刚刚检查过）找到的、从发布版安装的能力包的更新发布版（tag），没有时为 `null`（`update_check = false` 时以及从文件安装的能力包总是 `null`）；由 `lanting pack update` 在宿主机上安装。`missing`：为 Agent 启用了、但已不再安装的能力包，以及这些 Agent。 |
 | `PUT /settings/packs/{name}/settings` | 一个由设置及其值组成的 JSON 对象，例如 `{"max_browsers": 3}`；其他设置保持不变。返回与 `GET` 相同形式的该能力包。清单未声明的设置或它不能接受的值返回 400；无法写入的文件、`lanting pack` 正在修改能力包，或者网关上次读取记录之后能力包被更新，返回 409。 |
-| `PUT /agents/{id}/packs/{name}` | 启用。返回所做的事：放入的 `skills`、`kept_skills`、提高的 `limits`（`limit`、`from`、`to`）、`mcp_servers`（为该 Agent 运行的能力包服务器）、`kept_mcp_servers`（Agent 自己的 MCP 设置中已按能力包的方式定义、按那里写的方式运行的服务器）、`mcp_turned_on`（MCP 原先对该 Agent 关闭，现已打开）、`chats_off`（希望获得所有者聊天记录、但没有获得的服务器）、`mcp_servers_off`（不运行的能力包服务器，附原因），以及 `restart`（`restarted`，无法重启时附 `error`）。能力包已经启用时 `changed` 为 `false`，什么都不做；没有安装时返回 404。最低要求超过角色限额或 `memory_total_mb`，或者角色关闭了 MCP、没有按能力包的方式列出它的某个服务器，返回 403；技能无法放入、`lanting pack` 正在修改能力包，或者有同名但不属于该能力包的 MCP 服务器（Agent 自己的、为它启用的另一个能力包的，或者所有者策略中、对该 Agent 生效的），返回 409。 |
+| `GET /agents/{id}/packs/{name}` | 启用会做什么：按启用时的方式计算，但不写入任何东西。`skills`（技能将放入的 `skills/` 文件夹）、`limits`（`limit`、`from`、`to`）、`mcp_turned_on`、`mcp_servers`（能力包的服务器）、`kept_mcp_servers`、`chats_off`、`restarts`（Agent 正在运行，启用会重启它），以及 `refused`：为 `null`，或者启用此刻会返回的 `refusal`（见 `PUT`）。能力包已经为该 Agent 启用时 `enabled` 为 `true`。没有安装时返回 404。 |
+| `PUT /agents/{id}/packs/{name}` | 启用。返回所做的事：放入的 `skills`、`kept_skills`、提高的 `limits`（`limit`、`from`、`to`）、`mcp_servers`（为该 Agent 运行的能力包服务器）、`kept_mcp_servers`（Agent 自己的 MCP 设置中已按能力包的方式定义、按那里写的方式运行的服务器）、`mcp_turned_on`（MCP 原先对该 Agent 关闭，现已打开）、`chats_off`（希望获得所有者聊天记录、但没有获得的服务器）、`mcp_servers_off`（不运行的能力包服务器，附原因），以及 `restart`（`restarted`，无法重启时附 `error`）。能力包已经启用时 `changed` 为 `false`，什么都不做；没有安装时返回 404。最低要求超过角色限额或 `memory_total_mb`，或者角色关闭了 MCP、没有按能力包的方式列出它的某个服务器，返回 403；技能无法放入、`lanting pack` 正在修改能力包，或者有同名但不属于该能力包的 MCP 服务器（Agent 自己的、为它启用的另一个能力包的，或者所有者策略中、对该 Agent 生效的），返回 409。被拒绝（403 或 409）时，返回的 `error` 旁还有 `refusal`：`status`、`error`（英文原因，不带 `forbidden: ` 或 `conflict: `）、`pack`，以及 `reason`，其中 `kind` 说明原因，并附有客户端用自己的语言表述所需的内容：`role_limit`（`holder`，以及 `limits`：`limit`、`needed`、`allowed`）、`role_mcp_off`（`holder`）、`role_server_missing`（`holder`、`servers`）、`total_memory`（`needed` 和 `allowed`，单位 MB）、`own_servers_unreadable`、`own_server_differs`（`server`）、`other_pack_server`（`other`、`server`）、`owner_server_differs`（`server`）、`pack_busy`（`lanting pack` 持有锁）、`files_unreadable` 和 `skills_not_placed`。`holder` 是让 Agent 受所有者角色约束的那一方：`role`（`role`，以及 `team`，读不到时为 `null`）、`roles`（`roles`：`role`、`team`；用于不属于任何团队的 Agent，取其中最大者）、`no_team`、`left_team` 或 `unknown`。以后的版本可能增加新的 `kind`，不认识的客户端显示 `error` 即可。 |
 | `DELETE /agents/{id}/packs/{name}` | 停用。返回移出的 `skills`、`skills_gone`（已经不在的）、`mcp_left_on`（启用时打开的 MCP 保持打开）和 `restart`。该能力包没有为这个 Agent 启用时返回 404。 |
