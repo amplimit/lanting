@@ -19,11 +19,14 @@
 #                 its token may be shown then;
 #               - once installed, the gateway runs it as
 #                 lanting-channel-telegram@eu\x2dbot.service, as a user of
-#                 its own, with what it is given in a file only root reads;
-#                 over the socket the adapter gets the bot token, and says it
-#                 is connected; the token is not shown any more;
-#               - the same adapter run by root outside the unit, over the
-#                 socket or over TCP, gets no secret;
+#                 its own, with what it is given in a file only root reads
+#                 and an adapter token made anew; over the socket the adapter
+#                 gets the bot token, says it is connected, and reaches
+#                 /api/v1/channel/files; the token is not shown any more;
+#               - the token shown before is refused (401); with the token now,
+#                 a connection over TCP, or over the socket from root outside
+#                 the unit, managed or not, and the files routes, are refused
+#                 (403);
 #               - a new adapter token restarts the instance with it;
 #               - paused, the instance stops and its file goes; resumed, it
 #                 runs again; removed, it stops;
@@ -126,22 +129,46 @@ wait_healthy() {
         "the gateway did not answer /healthz"
 }
 
-# What a managed adapter is sent first, by root outside any unit, with the
-# instance's environment; over TCP with $1 = --tcp.
-settings_by_hand() {
+# The adapter run by root outside any unit, with the instance's environment
+# and the options given (--tcp, --plain); prints why it was refused.
+adapter_by_hand() {
     (
         set -a
         # shellcheck disable=SC1090
         . "$ENV_FILE"
         set +a
-        timeout 30 python3 "$ADAPTER" --once "$@"
-    )
+        timeout 30 python3 "$ADAPTER" --once "$@" 2>&1 >/dev/null
+    ) || true
+}
+
+# The status of a request for a file to the gateway with token $1: over the
+# socket with $2 = socket, over TCP else; $3 the method (GET by default).
+files_status() {
+    local token=$1 over=$2 method=${3:-GET} url
+    local args=(-s -o /dev/null -w '%{http_code}' --max-time 30 -X "$method" -H "X-Adapter-Token: $token")
+    if [ "$method" = POST ]; then
+        url="/api/v1/channel/files?channel=telegram&account=$ACCOUNT&sender=s1&name=a.txt"
+        args+=(--data x)
+    else
+        url="/api/v1/channel/files/00000000-0000-0000-0000-000000000000/x?channel=telegram&account=$ACCOUNT"
+    fi
+    if [ "$over" = socket ]; then
+        curl "${args[@]}" --unix-socket "$SOCKET" "http://localhost$url" || true
+    else
+        curl "${args[@]}" "$GATEWAY_URL$url" || true
+    fi
+}
+
+token_now() {
+    sed -n 's/^LANTING_ADAPTER_TOKEN="\(.*\)"$/\1/p' "$ENV_FILE"
 }
 
 # The stand-in for a managed adapter: connects as the gateway says (its
-# socket, or its TCP address with --tcp), writes each settings frame it is
-# sent to $STATE_DIRECTORY/settings.json and says it is connected; with
-# --once, prints the first settings frame and exits.
+# socket, or its TCP address with --tcp; not managed with --plain), writes
+# each settings frame it is sent to $STATE_DIRECTORY/settings.json, asks for
+# a file over the socket (the status in $STATE_DIRECTORY/files.status) and
+# says it is connected; with --once, prints the first settings frame and
+# exits.
 write_adapter() {
     cat >"$1" <<'PY'
 #!/usr/bin/python3
@@ -151,8 +178,9 @@ env = os.environ
 
 
 def connect():
-    query = "/api/v1/channel?channel=%s&account=%s&managed=true" % (
-        env["LANTING_CHANNEL_ID"], env["LANTING_ACCOUNT_ID"])
+    query = "/api/v1/channel?channel=%s&account=%s%s" % (
+        env["LANTING_CHANNEL_ID"], env["LANTING_ACCOUNT_ID"],
+        "" if "--plain" in sys.argv else "&managed=true")
     if "--tcp" in sys.argv:
         host = env["LANTING_GATEWAY"].split("://", 1)[1]
         name, port = host.rsplit(":", 1)
@@ -215,6 +243,19 @@ def send(s, op, data):
     s.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
 
+def files_status():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(env["LANTING_GATEWAY_SOCKET"])
+    s.sendall((
+        "GET /api/v1/channel/files/00000000-0000-0000-0000-000000000000/x?channel=%s&account=%s "
+        "HTTP/1.1\r\nHost: localhost\r\nX-Adapter-Token: %s\r\nConnection: close\r\n\r\n"
+        % (env["LANTING_CHANNEL_ID"], env["LANTING_ACCOUNT_ID"],
+           env["LANTING_ADAPTER_TOKEN"])).encode())
+    status = Reader(s).head().split("\r\n", 1)[0].split(" ")[1]
+    s.close()
+    return status
+
+
 def main():
     s = connect()
     r = Reader(s)
@@ -240,6 +281,8 @@ def main():
         with open(os.path.join(state, "settings.next"), "w") as f:
             json.dump(frame, f)
         os.replace(os.path.join(state, "settings.next"), os.path.join(state, "settings.json"))
+        with open(os.path.join(state, "files.status"), "w") as f:
+            f.write(files_status())
         print("settings of revision %d" % frame["revision"], flush=True)
         send(s, 1, json.dumps({
             "kind": "status", "account_id": frame["account_id"],
@@ -334,6 +377,10 @@ run() {
     api POST "/settings/chat-apps/telegram/$ACCOUNT/token?show_token=true"
     expect 200 "POST .../token?show_token=true where the gateway cannot run the adapter"
     holds '.adapter_token | type == "string" and length == 64' "the token asked for is not shown where the adapter is run by hand"
+    local shown_token
+    shown_token="$(jq -r .adapter_token <<<"$BODY")"
+    [ "$(files_status "$shown_token" tcp)" = 404 ] \
+        || die "the token shown does not reach the files where the gateway runs no adapter"
     api PUT "/settings/chat-apps/telegram/$ACCOUNT/secrets/bot_token" "{\"value\": \"$BOT_TOKEN\"}"
     expect 200 "PUT .../secrets/bot_token"
     ok "a chat app whose adapter is not installed is not run, and the command is said"
@@ -381,19 +428,30 @@ run() {
         "the chat app is not shown run, connected and sent its secrets"
     holds ".unit.logs == \"journalctl -u 'lanting-channel-telegram@eu\\\\x2dbot.service'\"" "the command for its log is not said"
     holds '.last_error == null' "a last error is kept"
-    ok "the gateway runs $UNIT as uid $uid, which got the bot token over the socket"
+    [ "$(cat "$STATE/files.status")" = 404 ] \
+        || die "the instance asking for a file over the socket got HTTP $(cat "$STATE/files.status"), not 404"
+    ok "the gateway runs $UNIT as uid $uid, which got the bot token and reached the files over the socket"
 
     # --- the token is the instance's alone -------------------------------------
     api POST "/settings/chat-apps/telegram/$ACCOUNT/token?show_token=true"
     expect 409 "POST .../token?show_token=true where the gateway runs the adapter"
-    local sent
-    sent="$(settings_by_hand)" || die "the adapter run by hand over the socket was not sent settings"
-    jq -e '(.secrets // {}) == {} and (.withheld | contains("is not of lanting-channel-telegram@eu\\x2dbot.service"))' >/dev/null <<<"$sent" \
-        || die "root outside the unit, over the socket, was sent: $(jq -c '{withheld, secrets: (.secrets // {} | keys)}' <<<"$sent")"
-    sent="$(settings_by_hand --tcp)" || die "the adapter run by hand over TCP was not sent settings"
-    jq -e '(.secrets // {}) == {} and (.withheld | contains("the gateway runs this chat app'"'"'s adapter"))' >/dev/null <<<"$sent" \
-        || die "root outside the unit, over TCP, was sent: $(jq -c '{withheld, secrets: (.secrets // {} | keys)}' <<<"$sent")"
-    ok "the adapter run by hand gets no secret, over the socket or over TCP"
+    [ "$shown_token" != "$(token_now)" ] || die "the gateway kept the token shown before it ran the adapter"
+    local over code said
+    for over in tcp socket; do
+        code="$(files_status "$shown_token" "$over")"
+        [ "$code" = 401 ] || die "the token shown before took over: files over $over answered $code, not 401"
+        code="$(files_status "$(token_now)" "$over")"
+        [ "$code" = 403 ] || die "files over $over from outside the unit answered $code, not 403"
+    done
+    code="$(files_status "$(token_now)" tcp POST)"
+    [ "$code" = 403 ] || die "a file sent over TCP answered $code, not 403"
+    for how in "" --plain --tcp "--tcp --plain"; do
+        # shellcheck disable=SC2086
+        said="$(adapter_by_hand $how)"
+        grep -q "refused: HTTP/1.1 403" <<<"$said" \
+            || die "root outside the unit (${how:-over the socket, managed}) was not refused: $said"
+    done
+    ok "the token shown before is refused; outside the unit, over TCP or the socket, managed or not, nothing gets in"
 
     # --- a new adapter token restarts the instance ------------------------------
     until_app "$ACCOUNT" '.connected and .adapter_state == "connected"' 60 \
