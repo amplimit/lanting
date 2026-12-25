@@ -941,7 +941,164 @@ export type McpView = {
   refused: Record<string, string>;
   /** Per remote server: `allowed`, `ask` (the owner is asked when the agent connects), `blocked` or `none`. */
   reach: Record<string, string>;
+  /** The servers of the packs the operator enabled for the agent: not edited here. Absent before 0.4.4. */
+  packs?: McpPackServer[];
 };
+
+/** An MCP server a pack enabled for the agent gives it (issue #520). */
+export type McpPackServer = {
+  name: string;
+  pack: string;
+  /** It would like the owner's chats, which only an entry of its name in the agent's own servers gives it. */
+  chats: boolean;
+  /** The agent's own servers have an entry of its name, which is the one that runs. */
+  own: boolean;
+  /** Why it does not run; absent when it does. */
+  off?: string;
+};
+
+/** A pack's text in English, and in Chinese where it has one. */
+export type PackText = { en: string; zh?: string };
+
+export type PackSettingValue = boolean | number | string;
+
+/** One of a pack's settings, as its manifest declares it, with the value its file gives it. */
+export type PackSetting = {
+  name: string;
+  /** The `name=value` file the pack's tools read it from. */
+  file: string;
+  type: "int" | "bool" | "string";
+  default: PackSettingValue;
+  min?: number;
+  max?: number;
+  description: PackText;
+  /** What the pack's tools take: the file's value, or the default. */
+  value: PackSettingValue;
+  /** The file gives it a value it may hold. */
+  set: boolean;
+};
+
+/** An agent a pack is enabled for. */
+export type PackAgent = {
+  id: string;
+  name: string;
+  owner_id: string;
+  /** The pack's version when it was enabled for the agent. */
+  version: string;
+  enabled_at: string;
+  /** Enabled at another version than the one installed: its skills are that version's. */
+  outdated: boolean;
+  /** The pack's MCP servers that do not run for the agent, and why. */
+  mcp_servers_off: Record<string, string>;
+};
+
+export type PackLimits = { memory_mb?: number; pids_max?: number };
+
+/** A pack installed on the gateway's host with `lanting pack` (issue #520). */
+export type PackView = {
+  name: string;
+  version: string;
+  description: PackText;
+  source: { kind: "release"; repository: string; tag: string } | { kind: "file"; path: string };
+  signature: { kind: "verified"; key_id: string } | { kind: "unsigned" };
+  installed_at: string;
+  /** Who ran `lanting pack` on the host. */
+  installed_by: string;
+  /** The least an agent it is enabled for needs. */
+  limits: PackLimits;
+  skills: string[];
+  /** In every agent's sandbox, read-only. */
+  mounts: string[];
+  /** In every agent's sandbox. Absent before 0.4.4. */
+  tmpfs?: { path: string; size_mb: number }[];
+  mcp_servers: { name: string; chats: boolean }[];
+  settings: PackSetting[];
+  /** Why a settings file could not be read. */
+  settings_problems: string[];
+  agents: PackAgent[];
+  /** A newer release the daily look found, as its tag. Absent before 0.4.4. */
+  newer?: string | null;
+};
+
+/** `/settings/packs`: the installed packs, and those enabled for agents that are not installed any more. */
+export type PacksView = {
+  packs: PackView[];
+  missing: { name: string; agents: PackAgent[] }[];
+};
+
+/** A limit of an agent raised for a pack. */
+export type PackLimitChange = { limit: "memory_mb" | "pids_max"; from: number; to: number };
+
+/** Whether the agent was restarted, and why not when it could not be. */
+export type PackRestart = { restarted: boolean; error?: string };
+
+/** `GET /agents/{id}/packs/{name}`: what enabling would do, or why it would be refused. */
+export type PackPlan = {
+  pack: string;
+  version: string;
+  /** Enabled already: enabling does nothing. */
+  enabled: boolean;
+  skills: string[];
+  limits: PackLimitChange[];
+  mcp_turned_on: boolean;
+  mcp_servers: string[];
+  kept_mcp_servers: string[];
+  chats_off: string[];
+  /** The agent runs: enabling restarts it. */
+  restarts: boolean;
+  refused: { status: number; error: string } | null;
+};
+
+/** What enabling a pack for an agent did. */
+export type PackEnabled = {
+  pack: string;
+  version: string;
+  /** False when it was enabled already: nothing was done. */
+  changed: boolean;
+  skills: string[];
+  /** Folders of `skills/` that had something in them already, left as they were. */
+  kept_skills: string[];
+  limits: PackLimitChange[];
+  /** The pack's MCP servers that run for the agent. */
+  mcp_servers: string[];
+  kept_mcp_servers: string[];
+  mcp_turned_on: boolean;
+  chats_off: string[];
+  mcp_servers_off: Record<string, string>;
+  restart: PackRestart;
+};
+
+/** What disabling a pack for an agent did. */
+export type PackDisabled = {
+  pack: string;
+  /** Folders of `skills/` moved to `.archive/`. */
+  skills: string[];
+  skills_gone: string[];
+  /** MCP, which enabling turned on, is left on. */
+  mcp_left_on: boolean;
+  restart: PackRestart;
+};
+
+/** What enabling wrote in the agent's config, under `packs`, by pack. */
+export type PackEnabledEntry = {
+  version: string;
+  enabled_at: string;
+  enabled_by: string;
+  skills?: string[];
+  mcp_turned_on?: boolean;
+};
+
+/** The packs enabled for the agent of `config`, by name. */
+export function packsOf(config: Record<string, unknown>): Record<string, PackEnabledEntry> {
+  const packs = config.packs;
+  if (!packs || typeof packs !== "object" || Array.isArray(packs)) return {};
+  return Object.fromEntries(
+    Object.entries(packs as Record<string, unknown>).filter(
+      (entry): entry is [string, PackEnabledEntry] =>
+        typeof entry[1] === "object" && entry[1] !== null && typeof (entry[1] as PackEnabledEntry).version === "string",
+    ),
+  );
+}
 
 /** One of an agent's secrets (issue #233): never its value. */
 export type SecretView = {
@@ -1796,6 +1953,22 @@ export const api = {
         method: "PUT",
         body: JSON.stringify({ protect }),
       }),
+  },
+  /** The capability packs installed on the host (issue #520): the operator's. Installed with `lanting pack`, never from here. */
+  packs: {
+    list: () => request<PacksView>("/settings/packs"),
+    /** Only the settings given change; answers the pack as listed. */
+    setSettings: (name: string, values: Record<string, PackSettingValue>) =>
+      request<PackView>(`/settings/packs/${encodeURIComponent(name)}/settings`, {
+        method: "PUT",
+        body: JSON.stringify(values),
+      }),
+    plan: (agentId: string, name: string) =>
+      request<PackPlan>(`/agents/${agentId}/packs/${encodeURIComponent(name)}`),
+    enable: (agentId: string, name: string) =>
+      request<PackEnabled>(`/agents/${agentId}/packs/${encodeURIComponent(name)}`, { method: "PUT" }),
+    disable: (agentId: string, name: string) =>
+      request<PackDisabled>(`/agents/${agentId}/packs/${encodeURIComponent(name)}`, { method: "DELETE" }),
   },
   /** Updating Lanting and backing it up (issue #501): the operator's. */
   // Each with a time limit, as the gateway may be restarting: a request

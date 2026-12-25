@@ -25,12 +25,14 @@ import {
   Layers,
   Lock,
   MessageSquare,
+  Package,
   Shield,
   Zap,
   type LucideIcon,
 } from "lucide-react";
 import { Contents, FEWEST } from "@/components/Contents";
 import { Sheet, Tile } from "@/components/Widgets";
+import { useLanguage } from "@/lib/i18n";
 import Link from "next/link";
 import { useFormatter, useTranslations } from "use-intl";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -49,8 +51,15 @@ import {
   type McpAuth,
   type McpServerConfig,
   type McpTransport,
+  type McpPackServer,
   type McpView,
   type ModelsView,
+  type PackDisabled,
+  type PackEnabled,
+  type PackLimitChange,
+  type PackPlan,
+  type PacksView,
+  packsOf,
   type CronJobView,
   type ApprovalsView,
   type TitlesView,
@@ -128,6 +137,14 @@ function Settings({ id }: { id: string }) {
   useEffect(() => {
     savedAgent.current = agent;
   }, [agent]);
+  // Only the gateway's operator enables packs (issue #520).
+  const [operator, setOperator] = useState(false);
+  useEffect(() => {
+    api.me().then(
+      (me) => setOperator(me.operator === true),
+      () => {},
+    );
+  }, []);
   const linked = [...new Set((summary.links ?? []).map((l) => l.channel))];
   const linksKnown = summary.links !== undefined;
 
@@ -518,6 +535,14 @@ function Settings({ id }: { id: string }) {
           <span className="row-link-value">{summary.webhooks ?? ""}</span>
           <ChevronRight aria-hidden="true" />
         </button>
+        {(operator || Object.keys(packsOf(agent.config)).length > 0) && (
+          <button type="button" className="row-link" aria-haspopup="dialog" onClick={() => open("packs")}>
+            <Package aria-hidden="true" />
+            <span className="row-link-label">{t("sections.packs")}</span>
+            <span className="row-link-value">{t("packs.row", { count: Object.keys(packsOf(agent.config)).length })}</span>
+            <ChevronRight aria-hidden="true" />
+          </button>
+        )}
       </div>
 
       <div
@@ -682,6 +707,17 @@ function Settings({ id }: { id: string }) {
       <SettingsSheet id="webhooks" title={t("sections.webhooks")} icon={Zap} open={sheet === "webhooks"} onClose={close}>
         <Webhooks agentId={id} />
       </SettingsSheet>
+
+      <SettingsSheet id="packs" title={t("sections.packs")} icon={Package} open={sheet === "packs"} onClose={close}>
+        <PacksEditor
+          agent={agent}
+          operator={operator}
+          onChanged={(updated) => {
+            setAgent(updated);
+            setRound((r) => r + 1);
+          }}
+        />
+      </SettingsSheet>
     </div>
   );
 }
@@ -698,6 +734,7 @@ const SHEETS = [
   "tools",
   "secrets",
   "webhooks",
+  "packs",
 ] as const;
 type SheetId = (typeof SHEETS)[number];
 
@@ -877,7 +914,9 @@ function ToolsTile({ summary, onOpen }: { summary: Summary; onOpen: () => void }
   const asking = summary.approvals
     ? new Set([...summary.approvals.tools, ...summary.approvals.inherited]).size
     : undefined;
-  const servers = summary.mcp ? Object.keys(summary.mcp.servers).length : undefined;
+  const servers = summary.mcp
+    ? Object.keys(summary.mcp.servers).length + (summary.mcp.packs ?? []).filter((p) => !p.own).length
+    : undefined;
   const connected = summary.mcp?.status?.filter((s) => s.connected).length;
   const web = summary.web
     ? [summary.web.can_search_web && t("tiles.webSearch"), summary.web.can_fetch_web && t("tiles.webFetch")]
@@ -3880,6 +3919,8 @@ function McpEditor({ agentId }: { agentId: string }) {
             </ul>
           )}
 
+          {(view.packs ?? []).length > 0 && <PackServers servers={view.packs ?? []} view={view} />}
+
           <details className="mt-2" ref={form}>
             <summary
               className="cursor-pointer text-sm"
@@ -4166,6 +4207,451 @@ function McpEditor({ agentId }: { agentId: string }) {
         </>
       )}
     </section>
+  );
+}
+
+/** The MCP servers the packs enabled for the agent give it: read-only here (issue #520). */
+function PackServers({ servers, view }: { servers: McpPackServer[]; view: McpView }) {
+  const t = useTranslations("agentSettings");
+  const muted = { fontSize: 12, color: "var(--color-body)" };
+  const bad = { fontSize: 12, color: "var(--color-danger)" };
+  return (
+    <div className="mb-4">
+      <h4 className="mb-1 text-sm font-medium" style={{ color: "var(--color-label)" }}>
+        {t("mcpPacks.title")}
+      </h4>
+      <p className="mb-2" style={muted}>
+        {t("mcpPacks.about")}
+      </p>
+      <ul className="grid gap-2 text-sm">
+        {servers.map((server) => {
+          const status = view.status?.find((s) => s.name === server.name);
+          return (
+            <li
+              key={`${server.pack}/${server.name}`}
+              className="grid gap-1 py-2"
+              style={{ borderTop: "1px solid var(--color-border-default)" }}
+            >
+              <div className="flex flex-wrap items-center gap-3">
+                <code className="font-mono">{server.name}</code>
+                <span className="pill pill-stopped">{t("mcpPacks.pack", { pack: server.pack })}</span>
+              </div>
+              {server.own && <div style={muted}>{t("mcpPacks.own")}</div>}
+              {server.chats && !server.own && <div style={muted}>{t("mcpPacks.chats")}</div>}
+              {server.off ? (
+                <div style={bad}>{t("mcpPacks.off", { why: server.off })}</div>
+              ) : (
+                !server.own && (
+                  <div style={status?.error ? bad : muted}>
+                    {!view.status
+                      ? t("mcpServer.agentStopped")
+                      : !status
+                        ? t("mcpServer.notRunning")
+                        : status.connected
+                          ? t("mcpServer.up", {
+                              count: status.tools?.length ?? 0,
+                              listed: status.tools?.length ? "yes" : "no",
+                              tools: status.tools?.join(", ") ?? "",
+                              failed: status.error ? "yes" : "no",
+                              error: status.error ?? "",
+                            })
+                          : t("mcpServer.didNotStart", { error: status.error ?? t("mcpServer.unknown") })}
+                  </div>
+                )
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+/** What enabling or disabling a pack came to, said where the list is. */
+type PackOutcome =
+  | { kind: "enabled"; result: PackEnabled }
+  | { kind: "disabled"; result: PackDisabled }
+  | { kind: "refused"; status: number; why: string }
+  | { kind: "failed"; why: string };
+
+/** A limit raised, as a person reads it. */
+function limitWords(limit: PackLimitChange, t: Words, as: "plan" | "done"): string {
+  const values = { from: limit.from, to: limit.to };
+  if (as === "plan") return limit.limit === "memory_mb" ? t("packs.plan.memory", values) : t("packs.plan.pids", values);
+  return limit.limit === "memory_mb" ? t("packs.done.memory", values) : t("packs.done.pids", values);
+}
+
+/** What the operator confirms before a pack is enabled: what will change, as the gateway works it out. */
+function planItems(plan: PackPlan, t: Words): React.ReactNode {
+  const items: string[] = [];
+  if (plan.skills.length > 0) items.push(t("packs.plan.skills", { folders: plan.skills.map((f) => `skills/${f}/`).join(", ") }));
+  if (plan.limits.length > 0) items.push(...plan.limits.map((l) => limitWords(l, t, "plan")));
+  else items.push(t("packs.plan.limitsEnough"));
+  if (plan.mcp_turned_on) items.push(t("packs.plan.mcpOn"));
+  if (plan.mcp_servers.length > 0) items.push(t("packs.plan.servers", { names: plan.mcp_servers.join(", ") }));
+  if (plan.kept_mcp_servers.length > 0) items.push(t("packs.plan.kept", { names: plan.kept_mcp_servers.join(", ") }));
+  if (plan.chats_off.length > 0) items.push(t("packs.plan.chatsOff", { names: plan.chats_off.join(", ") }));
+  items.push(t("packs.plan.installsNothing"));
+  items.push(plan.restarts ? t("packs.plan.restarts") : t("packs.plan.stopped"));
+  return (
+    <ul className="question-list">
+      {items.map((item) => (
+        <li key={item}>{item}</li>
+      ))}
+    </ul>
+  );
+}
+
+/**
+ * The packs of an agent (issue #520): for the gateway's operator, every
+ * installed pack, to enable or disable for it, with what that will change
+ * shown before and what it changed after; for anyone else, the packs
+ * enabled for it, as its config says.
+ */
+function PacksEditor({
+  agent,
+  operator,
+  onChanged,
+}: {
+  agent: AgentView;
+  operator: boolean;
+  onChanged: (agent: AgentView) => void;
+}) {
+  const t = useTranslations("agentSettings");
+  const format = useFormatter();
+  const { language } = useLanguage();
+  const [view, setView] = useState<PacksView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [outcome, setOutcome] = useState<PackOutcome | null>(null);
+  const said = useRef<HTMLDivElement>(null);
+  const enabled = packsOf(agent.config);
+  const when = (iso: string) => format.dateTime(new Date(iso), { dateStyle: "medium" });
+  const muted = { color: "var(--color-body)" };
+
+  useEffect(() => {
+    if (!operator) return;
+    let cancelled = false;
+    api.packs.list().then(
+      (v) => {
+        if (!cancelled) setView(v);
+      },
+      (e: unknown) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [operator]);
+
+  useEffect(() => {
+    if (outcome) said.current?.focus();
+  }, [outcome]);
+
+  /** The agent and the packs as they are now. */
+  async function reread() {
+    const [updated, packs] = await Promise.all([api.agents.get(agent.id), api.packs.list()]);
+    setView(packs);
+    onChanged(updated);
+  }
+
+  function refusedOrFailed(e: unknown): PackOutcome {
+    const why = e instanceof Error ? e.message : String(e);
+    if (e instanceof ApiError && (e.status === 403 || e.status === 409)) return { kind: "refused", status: e.status, why };
+    return { kind: "failed", why };
+  }
+
+  async function enable(pack: string) {
+    setBusy(pack);
+    setOutcome(null);
+    try {
+      const plan = await api.packs.plan(agent.id, pack);
+      if (plan.refused) {
+        setOutcome({ kind: "refused", status: plan.refused.status, why: plan.refused.error });
+        return;
+      }
+      const yes = await confirmed({
+        title: t("packs.enableTitle", { pack, agent: agent.name }),
+        body: planItems(plan, t),
+        action: plan.restarts ? t("packs.enableRestartAction") : t("packs.enableAction"),
+        wide: true,
+      });
+      if (!yes) return;
+      setOutcome({ kind: "enabled", result: await api.packs.enable(agent.id, pack) });
+      await reread();
+    } catch (e) {
+      setOutcome(refusedOrFailed(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function disable(pack: string) {
+    const entry = enabled[pack];
+    const items = [
+      ...((entry?.skills ?? []).length > 0
+        ? [t("packs.disablePlan.skills", { folders: (entry?.skills ?? []).map((f) => `skills/${f}/`).join(", ") })]
+        : []),
+      t("packs.disablePlan.servers"),
+      t("packs.disablePlan.limits"),
+      t("packs.disablePlan.restarts"),
+    ];
+    const yes = await confirmed({
+      title: t("packs.disableTitle", { pack, agent: agent.name }),
+      body: (
+        <ul className="question-list">
+          {items.map((item) => (
+            <li key={item}>{item}</li>
+          ))}
+        </ul>
+      ),
+      action: t("packs.disableAction"),
+      wide: true,
+    });
+    if (!yes) return;
+    setBusy(pack);
+    setOutcome(null);
+    try {
+      setOutcome({ kind: "disabled", result: await api.packs.disable(agent.id, pack) });
+      await reread();
+    } catch (e) {
+      setOutcome(refusedOrFailed(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const installed = view?.packs ?? [];
+  const gone = Object.keys(enabled).filter((name) => view && !installed.some((p) => p.name === name));
+  const description = (text: { en: string; zh?: string }) => (language === "zh" && text.zh ? text.zh : text.en);
+
+  return (
+    <section id="packs-list" className="card px-4 py-4" aria-labelledby="packs-list-title">
+      <h3 id="packs-list-title" className="display-h3 mb-2">
+        {t("packs.title")}
+      </h3>
+      <p className="mb-3 text-sm" style={muted}>
+        {t("packs.about")}
+      </p>
+      {operator ? (
+        <p className="mb-3 text-sm">
+          <Link href="/packs" className="underline">
+            {t("packs.all")}
+          </Link>
+        </p>
+      ) : (
+        <p className="mb-3 text-sm" style={muted}>
+          {t("packs.aboutOwner")}
+        </p>
+      )}
+
+      <div ref={said} tabIndex={-1} className="outline-none">
+        {outcome && <PackOutcomeNotice outcome={outcome} />}
+      </div>
+
+      {operator ? (
+        error ? (
+          <p className="notice notice-danger text-sm" role="alert">
+            {t("packs.loadFailed", { why: error })}
+          </p>
+        ) : !view ? (
+          <p className="text-sm" style={muted} role="status">
+            {t("packs.loading")}
+          </p>
+        ) : installed.length === 0 && gone.length === 0 ? (
+          <p className="text-sm" style={muted}>
+            {t.rich("packs.none", { code: (chunks) => <code className="font-mono">{chunks}</code> })}
+          </p>
+        ) : (
+          <ul className="grid text-sm">
+            {installed.map((pack) => {
+              const entry = enabled[pack.name];
+              return (
+                <li
+                  key={pack.name}
+                  className="grid gap-1 py-3"
+                  style={{ borderTop: "1px solid var(--color-border-default)" }}
+                >
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                    <span className="font-mono font-medium">{pack.name}</span>
+                    <span className="font-mono text-xs tabular" style={muted}>
+                      {t("packs.version", { version: pack.version })}
+                    </span>
+                    {entry && <span className="pill pill-running">{t("packs.enabledPill")}</span>}
+                    <span className="ml-auto">
+                      {entry ? (
+                        <button
+                          type="button"
+                          className="btn-quiet"
+                          disabled={busy !== null}
+                          onClick={() => void disable(pack.name)}
+                          aria-label={`${t("packs.disable")} ${pack.name}`}
+                        >
+                          {busy === pack.name ? t("packs.disabling") : t("packs.disable")}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          disabled={busy !== null}
+                          onClick={() => void enable(pack.name)}
+                          aria-label={`${t("packs.enable")} ${pack.name}`}
+                        >
+                          {busy === pack.name ? t("packs.enabling") : t("packs.enable")}
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                  <p className="m-0" style={muted}>
+                    {description(pack.description)}
+                  </p>
+                  {entry && (
+                    <p className="m-0 text-xs" style={muted}>
+                      {t("packs.enabledAt", { version: entry.version, when: when(entry.enabled_at) })}
+                    </p>
+                  )}
+                  {entry && entry.version !== pack.version && (
+                    <p className="m-0 text-xs" style={{ color: "var(--color-attention-text)" }}>
+                      {t("packs.outdated", { version: entry.version, installed: pack.version })}
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+            {gone.map((name) => (
+              <li
+                key={name}
+                className="grid gap-1 py-3"
+                style={{ borderTop: "1px solid var(--color-border-default)" }}
+              >
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                  <span className="font-mono font-medium">{name}</span>
+                  <span className="pill pill-attention">{t("packs.missing")}</span>
+                  <span className="ml-auto">
+                    <button
+                      type="button"
+                      className="btn-quiet"
+                      disabled={busy !== null}
+                      onClick={() => void disable(name)}
+                      aria-label={`${t("packs.disable")} ${name}`}
+                    >
+                      {busy === name ? t("packs.disabling") : t("packs.disable")}
+                    </button>
+                  </span>
+                </div>
+                <p className="m-0 text-xs" style={muted}>
+                  {t("packs.missingBody")}
+                </p>
+              </li>
+            ))}
+          </ul>
+        )
+      ) : Object.keys(enabled).length === 0 ? (
+        <p className="text-sm" style={muted}>
+          {t("packs.noneEnabled")}
+        </p>
+      ) : (
+        <ul className="grid text-sm">
+          {Object.entries(enabled).map(([name, entry]) => (
+            <li key={name} className="grid gap-0.5 py-2" style={{ borderTop: "1px solid var(--color-border-default)" }}>
+              <span className="font-mono font-medium">{name}</span>
+              <span className="text-xs" style={muted}>
+                {t("packs.enabledAt", { version: entry.version, when: when(entry.enabled_at) })}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/** What enabling or disabling did, or why it was not done. */
+function PackOutcomeNotice({ outcome }: { outcome: PackOutcome }) {
+  const t = useTranslations("agentSettings");
+  const code = (chunks: React.ReactNode) => <code className="font-mono">{chunks}</code>;
+  if (outcome.kind === "refused") {
+    const forbidden = outcome.status === 403;
+    return (
+      <div className="notice notice-danger mb-3" role="alert">
+        <p className="m-0 font-medium">{forbidden ? t("packs.refused.title403") : t("packs.refused.title409")}</p>
+        <p className="m-0 mt-1">{forbidden ? t("packs.refused.body403") : t.rich("packs.refused.body409", { code })}</p>
+        <p className="m-0 mt-2 wrap-anywhere">{t("packs.refused.says", { why: outcome.why })}</p>
+        {forbidden && (
+          <p className="m-0 mt-2 text-xs">
+            {t.rich("packs.refused.roles", {
+              link: (chunks) => (
+                <Link href="/teams" className="underline">
+                  {chunks}
+                </Link>
+              ),
+            })}
+          </p>
+        )}
+      </div>
+    );
+  }
+  if (outcome.kind === "failed") {
+    return (
+      <p className="notice notice-danger mb-3 wrap-anywhere" role="alert">
+        {t("packs.failed", { why: outcome.why })}
+      </p>
+    );
+  }
+  const restart = outcome.result.restart;
+  const restartLine = restart.error ? (
+    <li style={{ color: "var(--color-danger)" }}>{t("packs.done.restartFailed", { why: restart.error })}</li>
+  ) : (
+    <li>{restart.restarted ? t("packs.done.restarted") : t("packs.done.notRunning")}</li>
+  );
+  if (outcome.kind === "disabled") {
+    const r = outcome.result;
+    const folders = (list: string[]) => list.map((f) => `skills/${f}/`).join(", ");
+    return (
+      <div className="notice notice-success mb-3" role="status">
+        <p className="m-0 font-medium">{t("packs.disabled.title", { pack: r.pack })}</p>
+        <ul className="question-list mt-2">
+          {r.skills.length > 0 && <li>{t("packs.disabled.skills", { folders: folders(r.skills) })}</li>}
+          {r.skills_gone.length > 0 && <li>{t("packs.disabled.gone", { folders: folders(r.skills_gone) })}</li>}
+          {r.mcp_left_on && <li>{t("packs.disabled.mcpLeftOn")}</li>}
+          {restartLine}
+        </ul>
+      </div>
+    );
+  }
+  const r = outcome.result;
+  if (!r.changed) {
+    return (
+      <p className="notice notice-success mb-3" role="status">
+        {t("packs.done.unchanged", { pack: r.pack })}
+      </p>
+    );
+  }
+  const folders = (list: string[]) => list.map((f) => `skills/${f}/`).join(", ");
+  const off = Object.entries(r.mcp_servers_off);
+  return (
+    <div className={`notice ${off.length > 0 || restart.error ? "notice-attention" : "notice-success"} mb-3`} role="status">
+      <p className="m-0 font-medium">{t("packs.done.title", { pack: r.pack })}</p>
+      <ul className="question-list mt-2">
+        {r.skills.length > 0 && <li>{t("packs.done.skills", { folders: folders(r.skills) })}</li>}
+        {r.kept_skills.length > 0 && <li>{t("packs.done.keptSkills", { folders: folders(r.kept_skills) })}</li>}
+        <li>
+          {r.limits.length > 0
+            ? t("packs.done.limits", { changes: r.limits.map((l) => limitWords(l, t, "done")).join(", ") })
+            : t("packs.done.noLimits")}
+        </li>
+        {r.mcp_turned_on && <li>{t("packs.done.mcpOn")}</li>}
+        {r.mcp_servers.length > 0 && <li>{t("packs.done.servers", { names: r.mcp_servers.join(", ") })}</li>}
+        {off.map(([name, why]) => (
+          <li key={name} className="wrap-anywhere">
+            {t.rich("packs.done.serverOff", { name, why, code })}
+          </li>
+        ))}
+        {r.chats_off.length > 0 && <li>{t("packs.done.chatsOff", { names: r.chats_off.join(", ") })}</li>}
+        {restartLine}
+      </ul>
+    </div>
   );
 }
 

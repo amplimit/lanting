@@ -6,8 +6,8 @@
  * look is in globals.css (`.tile`, `dialog.sheet`).
  */
 
-import { useEffect, useRef, useState } from "react";
-import { X, type LucideIcon } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { Check, ChevronRight, Copy, X, type LucideIcon } from "lucide-react";
 import { useTranslations } from "use-intl";
 
 /** Copy a text, and whether it was just copied, for the button (`from`)
@@ -48,6 +48,90 @@ export function useCopy(): [boolean, (text: string, from: Element) => Promise<vo
     timer.current = setTimeout(() => setCopied(false), 1200);
   }
   return [copied, copy];
+}
+
+/** A button that copies `text`, saying so. */
+export function CopyButton({ text, label }: { text: string; label: string }) {
+  const t = useTranslations("widgets.copy");
+  const [copied, copy] = useCopy();
+  return (
+    <button
+      type="button"
+      className="copy-button"
+      onClick={(e) => void copy(text, e.currentTarget)}
+      aria-label={copied ? t("copied") : label}
+      title={label}
+      data-copied={copied || undefined}
+    >
+      {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+    </button>
+  );
+}
+
+/** Shell commands to run on the server, one a line, each to copy. */
+export function Commands({ lines, label }: { lines: string[]; label?: string }) {
+  const t = useTranslations("widgets.copy");
+  const [copied, copy] = useCopy();
+  return (
+    <div className="commands mt-2" role="group" aria-label={label}>
+      <ol>
+        {lines.map((line, i) => (
+          <li key={i}>
+            <code>{line}</code>
+            <CopyButton text={line} label={t("line")} />
+          </li>
+        ))}
+      </ol>
+      <div className="commands-foot">
+        <button
+          type="button"
+          className="copy-button"
+          data-copied={copied || undefined}
+          onClick={(e) => void copy(lines.join("\n"), e.currentTarget)}
+        >
+          {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+          {copied ? t("copied") : t("all")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** A part that opens and closes, under a head that says what it holds. */
+export function Fold({
+  head,
+  aside,
+  open: initial = false,
+  children,
+}: {
+  head: React.ReactNode;
+  aside?: React.ReactNode;
+  open?: boolean;
+  children: React.ReactNode;
+}) {
+  const id = useId();
+  const [open, setOpen] = useState(initial);
+  return (
+    <div>
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={id}
+          onClick={() => setOpen(!open)}
+          className="flex min-w-0 items-center gap-1.5 rounded py-0.5 text-left"
+          style={{ color: "var(--color-body)" }}
+        >
+          <ChevronRight size={14} className="fold-arrow shrink-0" data-open={open} aria-hidden="true" />
+          {head}
+        </button>
+        {aside}
+      </div>
+      <div id={id} className="fold" data-open={open} inert={!open}>
+        <div>{children}</div>
+      </div>
+    </div>
+  );
 }
 
 /** One question, answered at a glance, opening the sheet behind it. */

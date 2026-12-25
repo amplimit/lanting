@@ -114,6 +114,11 @@ const widgets = {
   skeleton: {
     loading: "加载中…",
   },
+  copy: {
+    copied: "已复制",
+    line: "复制这一行",
+    all: "全部复制",
+  },
   contents: {
     label: "本页目录",
   },
