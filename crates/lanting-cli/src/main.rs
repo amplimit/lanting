@@ -1011,7 +1011,7 @@ async fn run_pack(action: PackAction) -> anyhow::Result<()> {
             yes,
         } => pack::update(&machine, &http, &github, name.as_deref(), unsigned_ok, yes).await,
         PackAction::List => pack::list(&machine, &http, &github).await,
-        PackAction::Remove { name, yes } => pack::remove(&machine, &name, yes),
+        PackAction::Remove { name, yes } => pack::remove(&machine, &name, yes).await,
     }
 }
 

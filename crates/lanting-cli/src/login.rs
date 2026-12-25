@@ -37,7 +37,10 @@ async fn note(pool: &sqlx::SqlitePool, action: &str, about: Option<&User>) -> an
     note_with(pool, action, about, serde_json::json!({ "on_host": true })).await
 }
 
-async fn note_with(
+/// Record `action` in the audit log, with `details`, as done on the host
+/// (`on_host`) by the gateway's first user, which the host acts as; `about`,
+/// the user it was done to.
+pub(crate) async fn note_with(
     pool: &sqlx::SqlitePool,
     action: &str,
     about: Option<&User>,

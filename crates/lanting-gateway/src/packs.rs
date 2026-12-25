@@ -16,16 +16,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use lanting_core::UserId;
 use lanting_core::pack::{
     self, InstalledPack, PackManifest, PackSetting, PackSource, PackTmpfs, SettingKind,
     SettingValue, Signature,
 };
 use lanting_core::skill;
-use lanting_db::DbError;
 use lanting_spawner::{ExtraMount, MountMode, TmpfsMount};
-use serde_json::{Value, json};
-use sqlx::SqlitePool;
 use tracing::{debug, info, warn};
 
 use crate::agent_files::WorkspaceDir;
@@ -90,8 +86,6 @@ pub struct Packs {
     /// read that changes nothing warns of nothing again.
     refused: Arc<Mutex<BTreeMap<PathBuf, String>>>,
     reads: Arc<std::sync::atomic::AtomicUsize>,
-    /// Told when a read finds the records changed ([`Self::audit`]).
-    changed: Arc<tokio::sync::Notify>,
 }
 
 impl Packs {
@@ -110,7 +104,6 @@ impl Packs {
             installed: Arc::default(),
             refused: Arc::default(),
             reads: Arc::default(),
-            changed: Arc::default(),
         };
         let read = packs.read();
         packs.installed.store(Arc::new(read));
@@ -165,7 +158,6 @@ impl Packs {
         }
         if changed {
             self.installed.store(Arc::new(read));
-            self.changed.notify_one();
         }
         changed
     }
@@ -1218,167 +1210,6 @@ fn merge_tmpfs(
     (merged, overridden)
 }
 
-/// The actions of the audit log that say a pack was installed, updated or
-/// removed on the host, with `lanting pack`, as the gateway saw its record
-/// appear, change or go.
-pub const HOST_ACTIONS: &[&str] = &["pack.installed", "pack.updated", "pack.removed"];
-
-/// What the audit log last said of each pack's record, by pack: the action
-/// ([`HOST_ACTIONS`]) and what was recorded with it.
-pub type Audited = BTreeMap<String, (String, Value)>;
-
-/// A change of the installed packs, to be audited.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HostChange {
-    pub action: &'static str,
-    pub details: Value,
-}
-
-/// What the record `record` of the pack `name` says, as audited: its
-/// version, the archive's sha256, where it came from, its signature, and
-/// who installed it (`by`, its `installed_by`); `from`, the version it was
-/// updated from. Done on the host (`on_host`), as `lanting user` and the
-/// like are.
-fn record_details(name: &str, record: &InstalledPack, from: Option<&str>) -> Value {
-    let mut details = json!({
-        "pack": name,
-        "version": record.manifest.version,
-        "sha256": record.sha256,
-        "source": record.source,
-        "signature": record.signature,
-        "by": record.installed_by,
-        "installed_at": record.installed_at,
-        "on_host": true,
-    });
-    if let Some(from) = from {
-        details["from"] = json!(from);
-    }
-    details
-}
-
-/// The changes of the installed packs `installed` since the audit log last
-/// said of each (`audited`): a pack installed, one updated (to another
-/// version, or another archive of it), one removed. A pack whose record is
-/// as was audited is not said of again, so each change is audited once,
-/// however often the records are read and the gateway started.
-pub fn host_changes(installed: &Installed, audited: &Audited) -> Vec<HostChange> {
-    let mut changes = Vec::new();
-    for (name, record) in installed {
-        let seen = audited
-            .get(name)
-            .filter(|(action, _)| action.as_str() != "pack.removed")
-            .map(|(_, details)| details);
-        match seen {
-            None => changes.push(HostChange {
-                action: "pack.installed",
-                details: record_details(name, record, None),
-            }),
-            Some(details) => {
-                let version = details.get("version").and_then(Value::as_str);
-                let sha256 = details.get("sha256").and_then(Value::as_str);
-                if version != Some(record.manifest.version.as_str())
-                    || sha256 != Some(record.sha256.as_str())
-                {
-                    changes.push(HostChange {
-                        action: "pack.updated",
-                        details: record_details(name, record, version),
-                    });
-                }
-            }
-        }
-    }
-    for (name, (action, details)) in audited {
-        if action.as_str() != "pack.removed" && !installed.contains_key(name) {
-            changes.push(HostChange {
-                action: "pack.removed",
-                details: json!({
-                    "pack": name,
-                    "version": details.get("version"),
-                    "by": "server",
-                    "on_host": true,
-                }),
-            });
-        }
-    }
-    changes
-}
-
-/// What the audit log last said of each pack's record ([`HOST_ACTIONS`]).
-async fn audited(db: &SqlitePool) -> Result<Audited, DbError> {
-    use lanting_db::repo::audit::{self, ListFilter};
-    const PAGE: u32 = 500;
-    let mut said = Audited::new();
-    let mut before: Option<(chrono::DateTime<chrono::Utc>, String)> = None;
-    loop {
-        let page = audit::list(
-            db,
-            ListFilter {
-                actions: HOST_ACTIONS,
-                before: before.as_ref().map(|(at, _)| *at),
-                before_id: before.as_ref().map(|(_, id)| id.clone()),
-                limit: PAGE,
-                ..ListFilter::default()
-            },
-        )
-        .await?;
-        let full = page.len() == PAGE as usize;
-        if let Some(oldest) = page.last() {
-            before = Some((oldest.created_at, oldest.id.clone()));
-        }
-        for entry in page {
-            let Some(pack) = entry
-                .details
-                .get("pack")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            // Newest first: a pack's first is what was last said of it.
-            said.entry(pack).or_insert((entry.action, entry.details));
-        }
-        if !full {
-            return Ok(said);
-        }
-    }
-}
-
-/// Audit, for `user`, what changed of the installed packs `installed` since
-/// the audit log last said ([`host_changes`]). No one signed in to the
-/// gateway did it: `details.by` says who ran `lanting pack`, as its record
-/// says, or `server` when that is not known. How many changes there were.
-pub async fn audit_host_changes(
-    db: &SqlitePool,
-    user: UserId,
-    installed: &Installed,
-) -> Result<usize, DbError> {
-    let changes = host_changes(installed, &audited(db).await?);
-    for change in &changes {
-        crate::audit::record(db, user, None, None, change.action, change.details.clone()).await;
-    }
-    Ok(changes.len())
-}
-
-impl Packs {
-    /// Audit, for `user`, the packs installed, updated and removed on the
-    /// host ([`audit_host_changes`]): now, whenever a read finds the
-    /// records changed, and every [`RESCAN`] in any case.
-    pub fn audit(&self, db: SqlitePool, user: UserId) -> tokio::task::JoinHandle<()> {
-        let packs = self.clone();
-        tokio::spawn(async move {
-            loop {
-                if let Err(e) = audit_host_changes(&db, user, &packs.snapshot()).await {
-                    warn!(error = %e, "could not audit the packs installed, updated or removed");
-                }
-                tokio::select! {
-                    () = packs.changed.notified() => {}
-                    () = tokio::time::sleep(RESCAN) => {}
-                }
-            }
-        })
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -2058,92 +1889,6 @@ pub(crate) mod tests {
             "name = \"{name}\"\nversion = \"0.1.0\"\nlanting = \"0.4.0\"\n{top}\
              description = {{ en = \"A pack.\" }}\n{tables}"
         )
-    }
-
-    /// The packs installed, updated and removed that the audit log holds,
-    /// newest first.
-    async fn host_events(db: &SqlitePool) -> Vec<lanting_db::repo::audit::AuditEntry> {
-        lanting_db::repo::audit::list(
-            db,
-            lanting_db::repo::audit::ListFilter {
-                actions: HOST_ACTIONS,
-                limit: 100,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("list")
-    }
-
-    /// [`audit_host_changes`] a moment after the last, so that each change
-    /// is of its own millisecond.
-    async fn audit_now(db: &SqlitePool, user: UserId, on_host: &Installed) -> usize {
-        tokio::time::sleep(Duration::from_millis(3)).await;
-        audit_host_changes(db, user, on_host).await.expect("audit")
-    }
-
-    #[tokio::test]
-    async fn packs_installed_updated_and_removed_on_the_host_are_audited_once_each() {
-        let db = lanting_db::connect_in_memory().await.expect("db");
-        let user = lanting_db::repo::users::create(
-            &db,
-            lanting_db::repo::users::NewUser { display_name: "op" },
-        )
-        .await
-        .expect("user")
-        .id;
-        let mut on_host = Installed::new();
-        assert_eq!(audit_now(&db, user, &on_host).await, 0, "nothing installed");
-
-        on_host.insert("tool".into(), installed(&manifest("tool", "", "")));
-        assert_eq!(audit_now(&db, user, &on_host).await, 1);
-        let events = host_events(&db).await;
-        assert_eq!(events.len(), 1);
-        let event = &events[0];
-        assert_eq!(event.action, "pack.installed");
-        assert_eq!(event.user_id, user);
-        assert!(event.team_id.is_none() && event.agent_id.is_none());
-        assert_eq!(event.details["pack"], "tool");
-        assert_eq!(event.details["version"], "0.1.0");
-        assert_eq!(event.details["by"], "it-admin");
-        assert_eq!(
-            event.details["source"]["repository"],
-            "amplimit/lanting-pack-tool"
-        );
-        assert_eq!(event.details["signature"]["kind"], "verified");
-        assert!(event.details.get("from").is_none());
-        assert_eq!(event.details["on_host"], true);
-
-        // Read again, or by a gateway started again: said once.
-        assert_eq!(audit_now(&db, user, &on_host).await, 0);
-
-        // Updated, then installed again from another archive of it.
-        let record = on_host.get_mut("tool").expect("tool");
-        record.manifest.version = "0.2.0".into();
-        record.sha256 = "b".repeat(64);
-        assert_eq!(audit_now(&db, user, &on_host).await, 1);
-        let events = host_events(&db).await;
-        assert_eq!(events[0].action, "pack.updated");
-        assert_eq!(events[0].details["from"], "0.1.0");
-        assert_eq!(events[0].details["version"], "0.2.0");
-        on_host.get_mut("tool").expect("tool").sha256 = "c".repeat(64);
-        assert_eq!(audit_now(&db, user, &on_host).await, 1);
-        assert_eq!(host_events(&db).await[0].details["from"], "0.2.0");
-        assert_eq!(audit_now(&db, user, &on_host).await, 0);
-
-        // Removed, once; installed again.
-        on_host.clear();
-        assert_eq!(audit_now(&db, user, &on_host).await, 1);
-        let events = host_events(&db).await;
-        assert_eq!(events[0].action, "pack.removed");
-        assert_eq!(events[0].details["by"], "server");
-        assert_eq!(events[0].details["version"], "0.2.0");
-        assert_eq!(audit_now(&db, user, &on_host).await, 0);
-        on_host.insert("tool".into(), installed(&manifest("tool", "", "")));
-        assert_eq!(audit_now(&db, user, &on_host).await, 1);
-        let events = host_events(&db).await;
-        assert_eq!(events[0].action, "pack.installed");
-        assert_eq!(events.len(), 5);
     }
 
     /// The settings of the pack `tool`, in its mount's `settings.conf`.

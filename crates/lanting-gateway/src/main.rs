@@ -824,12 +824,6 @@ async fn serve() -> anyhow::Result<()> {
         .watch(std::time::Duration::from_millis(u64::from(
             cfg.reload.debounce_ms.max(1),
         )));
-    // Background task: the packs installed, updated and removed on the host,
-    // audited as their records appear, change or go (issue #520).
-    let packs_audit_task = state
-        .mounts
-        .packs
-        .audit(state.db.clone(), state.bootstrap_user_id);
 
     let metrics_state = state.clone();
     let management = management();
@@ -993,8 +987,6 @@ async fn serve() -> anyhow::Result<()> {
     let _ = reload_task.await;
     packs_task.abort();
     let _ = packs_task.await;
-    packs_audit_task.abort();
-    let _ = packs_audit_task.await;
     Ok(())
 }
 
