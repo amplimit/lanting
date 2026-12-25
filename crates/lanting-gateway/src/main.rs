@@ -817,9 +817,8 @@ async fn serve() -> anyhow::Result<()> {
         .upgrade
         .watch(state.db.clone(), state.bootstrap_user_id);
 
-    // Background task: the chat apps' adapters, run as systemd units, and
-    // the socket they connect to (issue #519).
-    let units_task = channel_units::spawn(state.clone());
+    // The chat apps' adapters, run as systemd units, and the socket they
+    // connect to (issue #519): started once the stop signals are counted.
     let adapters_state = state.clone();
 
     // Background task: config watcher.
@@ -869,7 +868,9 @@ async fn serve() -> anyhow::Result<()> {
     let addr: SocketAddr = cfg.listen.parse().context("parsing listen address")?;
     let listener = TcpListener::bind(addr).await.context("binding listener")?;
     let signals = count_stop_signals();
-    let adapters_task = adapter_socket(adapters_state, signals.clone());
+    // The socket first, so the adapters started find it.
+    let adapters_task = adapter_socket(adapters_state.clone(), signals.clone());
+    let units_task = channel_units::spawn(adapters_state);
     let dashboard_task = match dashboard {
         Some(dashboard) => {
             let addr: SocketAddr = cfg
