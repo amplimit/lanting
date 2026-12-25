@@ -61,7 +61,7 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 
 以 root 身份、作为 systemd 单元 `lanting` 的主进程运行的网关（install.sh 就是这样安装的）会自己运行它保存的每个聊天应用的适配器：每个聊天应用一个进程，作为 systemd 模板单元的实例 `lanting-channel-<kind>@<id>.service` 运行，其中的 id 按 `systemd-escape` 的方式转义（`-` 写作 `\x2d`：`lanting-channel-lark@eu\x2dsales.service`）。每个实例以自己专属的用户运行（`DynamicUser=yes`），系统目录只读、看不到家目录、没有任何特权，两次运行之间需要保留的数据放在 `/var/lib/lanting-channel-<kind>/<id>`。
 
-- **由 root 在命令行安装。** 模板单元 `lanting-channel-<kind>@.service` 和适配器的程序 `/usr/local/bin/lanting-channel-<kind>` 用 `sudo lanting channel install <kind>` 安装（#519 的后续步骤；模板的参考文件是 `contrib/systemd/lanting-channel@.service`）。网关自己不安装任何东西。某个类型安装之前，它的聊天应用不会运行，并且每个都会说明：`unit.cannot_run.reason` 为 `not_installed`，要运行的命令在 `unit.cannot_run.run` 中。程序不存在，或者不是只有 root 能修改（它本身或所在目录可被他人写入）时，同样不会运行（`no_binary`、`binary_unsafe`），网关已在运行的该类型实例也会被停止：systemd 会运行别人放在那里的东西。实例因此被停止的每个聊天应用都会换一个新的适配器令牌（审计记为 `chat_app.token.regenerated`，带 `"by": "gateway"`），因为以它的身份运行过的东西可能留下了原来的令牌；在程序修好之前，该类型的聊天应用不论经由套接字还是 TCP 都接入不了（403）。类型安装之后，网关会在一分钟内或下一次修改时启动其聊天应用的适配器。
+- **由 root 在命令行安装。** 模板单元 `lanting-channel-<kind>@.service` 和适配器的程序 `/usr/local/bin/lanting-channel-<kind>` 用 `sudo lanting channel install <kind>` 安装（见[安装适配器](#installing-an-adapter)；模板就是 `contrib/systemd/lanting-channel@.service`）。网关自己不安装任何东西。某个类型安装之前，它的聊天应用不会运行，并且每个都会说明：`unit.cannot_run.reason` 为 `not_installed`，要运行的命令在 `unit.cannot_run.run` 中。程序不存在，或者不是只有 root 能修改（它本身或所在目录可被他人写入）时，同样不会运行（`no_binary`、`binary_unsafe`），网关已在运行的该类型实例也会被停止：systemd 会运行别人放在那里的东西。实例因此被停止的每个聊天应用都会换一个新的适配器令牌（审计记为 `chat_app.token.regenerated`，带 `"by": "gateway"`），因为以它的身份运行过的东西可能留下了原来的令牌；在程序修好之前，该类型的聊天应用不论经由套接字还是 TCP 都接入不了（403）。类型安装之后，网关会在一分钟内或下一次修改时启动其聊天应用的适配器。
 - **何时启动、重启和停止。** 网关在启动时、聊天应用每次变化时以及每分钟检查一次：为每个未暂停、未被 config.toml 遮蔽（`shadowed`）且策略可识别的聊天应用启动适配器；交给它的内容变化时（新的适配器令牌）重启它；聊天应用被暂停、删除或被遮蔽时停止它。应该运行却没有运行的实例（被手动停止、失败）会在下一次检查时重新启动：要停止适配器，请暂停聊天应用。适配器退出后 systemd 会重启它（`Restart=always`）：无法就地应用新 `settings` 的适配器可以直接退出，新会话打开时会收到新的设置。这些实例不会随网关一起停止：网关停止期间，每个因连不上而退出的适配器每隔几秒就会被重新启动（`RestartSec=5`，不限次数），网关恢复后会启动其中已停止的实例。要连同兰亭一起全部停止：`sudo systemctl stop lanting 'lanting-channel-*@*'`。
 - **接管聊天应用时换新的适配器令牌。** 网关每次重新写入某个实例的文件时（第一次运行该聊天应用的适配器、暂停之后、重启机器之后），都会先给这个聊天应用换一个新的适配器令牌（审计记为 `chat_app.token.regenerated`，带 `"by": "gateway"`），这样之前显示过或用过的令牌就再也接入不了。如果文件写不进去（比如 `/run` 满了），为它换的令牌会保留下来，下次重试时使用；第一次失败后等 5 秒重试，此后每次失败等待时间加倍，最长 5 分钟；在此期间聊天应用的 `unit.error` 会说明原因。
 - **只动自己的单元。** 网关写了某个实例的文件（见下文），这个实例才归网关管。网关从不启动、重启或停止其他实例：某个聊天应用的单元实例如果没有这个文件就在运行，即由别人启动，网关不会碰它，并会说明（`cannot_run.reason` 为 `foreign`，并给出让网关接管所需的 `systemctl stop` 命令）；config.toml 账号的单元网关也一概不碰（它们的适配器用自己的单元和配置文件）。
@@ -69,6 +69,26 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 - **套接字，且只让实例接入。** 网关在 `/run/lanting/channel.sock` 上提供与 `listen` 相同的渠道协议（`/api/v1/channel` 和 `/api/v1/channel/files`）。主机上任何人都可以连接它，但对网关运行其适配器的聊天应用，只有那个实例能接入，无论是否托管模式、走哪条路由：经由 TCP 的连接，或者经由套接字、来自其他任何进程（包括 root 的进程）的连接，都会被拒绝（403），因此别的东西无法从它手里抢走这个账号、读到它的聊天或冒充它发消息。从网关启动、尚未检查单元时起就是如此；该类型的程序不存在或不是只有 root 能修改时也是如此（这时谁都接入不了）；只有网关发现该类型未安装、或该实例由别人启动时才不再如此。检查连接时如果 systemd 没有回答该实例的状态，连接会被暂时拒绝（503）而不是禁止，网关最多每分钟记一次日志。网关如何认出这个实例，见[托管模式的适配器](#managed-adapters)。
 - **日志。** `journalctl -u 'lanting-channel-<kind>@<id>.service'`（聊天应用的 `unit.logs` 给出这条命令），以及同一单元的 `systemctl status`。网关启动、重启和停止了什么，记在它自己的日志里（`journalctl -u lanting`）。
 - **不运行适配器的网关。** 不以 root 身份运行、或不作为单元 `lanting` 运行的网关不启动任何适配器，其聊天应用会说明（`not_root`、`not_systemd_unit`）。这时请自己以托管模式运行适配器，使用上面的环境变量（不含 `LANTING_GATEWAY_SOCKET`）和适配器令牌，令牌用 `POST .../token?show_token=true` 取得。
+
+<a id="installing-an-adapter"></a>
+### 安装适配器
+
+网关拿着聊天应用的机密去运行的东西，由 root 在服务器上安装，而不是在控制台上安装，这样安装它的人是能先看清它是什么的人。类型有 `telegram`、`lark` 和 `discord`：
+
+```bash
+sudo lanting channel install telegram            # 最新发布版
+sudo lanting channel install lark --version v0.4.0
+sudo lanting channel install discord --file ./lanting-channel-discord-x86_64-unknown-linux-musl.tar.gz
+sudo lanting channel update telegram             # 有更新的发布版就安装
+sudo lanting channel remove telegram
+```
+
+- **它接受什么。** `amplimit/lanting-channel-<kind>` 的发布版：适合本机的 `lanting-channel-<kind>-<arch>-unknown-linux-musl.tar.gz`，以及它的 `.sha256` 和 minisign 签名 `.minisig`；或者用 `--file` 指定你带来的这样一个压缩包，如果有的话旁边放上这两个文件。压缩包必须与校验和一致，签名用兰亭自带的密钥验证，与[能力包](packs.md#installing-a-pack)相同。签名验证不通过或者没有签名的，只有加上 `--unsigned-ok` 才会安装：对文件可以；对官方发布版，只在兰亭还没有自带发布密钥期间可以（目前还没有发布版签名：从自带密钥的那个兰亭版本起，验证不通过的官方发布版一律拒绝，不论是否加 `--unsigned-ok`）；永远不会装在一个验证通过的版本之上。签名来自兰亭信任的密钥却验证不通过的，永远不会安装。发布说明可以写明所需的兰亭版本（`Requires Lanting >= X.Y.Z`，按 `lanting update` 的方式读取）；需要更新兰亭的会被拒绝。它的程序必须能在本机运行，并以 `nobody` 身份输出 `lanting-channel-<kind> <version>`（`--version`），版本与发布版一致，而且这个版本必须支持托管模式：每个类型的 0.4.0 或更新版本。更旧的版本会被网关启动，却永远拿不到设置，所以在下载之前就会被拒绝，并说明该怎么做。
+- **它做什么。** 它先说明要安装什么（版本、来源、校验和、签名是否验证通过、会重启什么）并询问；`--yes` 表示同意。然后把程序放到 `/usr/local/bin/lanting-channel-<kind>`（属于 root，权限 0755，一次重命名完成；原来的保留为 `lanting-channel-<kind>.old`），把兰亭自带的模板单元（编译在 `lanting` 里，所以随兰亭的发布版而来，不来自任何别的地方）写为 `/usr/local/lib/systemd/system/lanting-channel-<kind>@.service`，让 systemd 重新读取（`systemctl daemon-reload`），并把安装的内容记录在 `/etc/lanting/channels/<kind>.toml`（版本、发布版或文件、压缩包的 sha256、签名）。网关会在一分钟内启动该类型聊天应用的适配器。对模板的本地修改请写在 drop-in 里（`systemctl edit lanting-channel-<kind>@`）：模板变化时会被覆盖。
+- **它重启什么。** `update` 只在最新发布版比已安装的新时才安装它（用 `--version` 或 `--file` 时安装指定的那个）；没有更新的版本时，它把模板更新为当前兰亭自带的版本。之后，运行这个程序且处于运行中的每个单元都会被重启并观察，方式与 `lanting update` 观察适配器相同：网关运行的该类型实例（文件在 `/run/lanting/channels/<kind>/` 中的那些），以及 config.toml 的账号运行同一个程序的单元（按 `lanting update` 的方式查找）；别人启动的实例从不重启。在新程序上起不来的，会恢复原来的程序和模板，并在其上重新启动。
+- **删除。** 网关数据库中还有该类型未暂停的聊天应用时（会列出它们：请先暂停或删除），网关还在运行它的实例时，或者另有单元（config.toml 的账号的单元）在运行这个程序时，`remove` 会被拒绝。否则它删除模板，让 systemd 重新读取单元，再删除程序、之前保留的那份和记录。该类型已暂停的聊天应用保持不变；恢复后会显示适配器未安装。
+- **与 `lanting update` 一起。** `sudo lanting update` 在更新网关之后，用同样的步骤把这样安装的每个类型更新到该类型的最新发布版（见[升级](install.md#upgrading)）；它不接受 `--unsigned-ok`，所以验证不通过的官方发布版，只会装在一个用 `--unsigned-ok` 安装的版本之上，而且只在兰亭还没有自带发布密钥期间（表格中会注明）；从文件安装的，留给 `lanting channel update --file`。如果它装上了新的兰亭发布版，由新的 `lanting` 更新模板。
+- **一次一个。** `lanting channel` 持有 `lanting update` 持有的锁（程序旁边的 `.lanting-update.flock`），因为两者都会替换适配器的程序；被挡住的一方会说明是哪个命令持有它。
 
 <a id="managed-adapters"></a>
 ### 托管模式的适配器

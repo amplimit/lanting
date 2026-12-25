@@ -59,17 +59,17 @@ const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 
 /// The channel adapters and packs on this machine, kept by `lanting update`
 /// and by their setup.
-const COMPONENTS: &str = "/etc/lanting/components.toml";
+pub(crate) const COMPONENTS: &str = "/etc/lanting/components.toml";
 
 /// Where unit files are looked for, in the order systemd prefers them.
-const UNIT_DIRS: [&str; 3] = [
+pub(crate) const UNIT_DIRS: [&str; 3] = [
     "/etc/systemd/system",
     "/usr/local/lib/systemd/system",
     "/lib/systemd/system",
 ];
 
 /// Where packs install themselves, one directory each.
-const PACKS: &str = "/opt/lanting";
+pub(crate) const PACKS: &str = "/opt/lanting";
 
 /// The channel adapters whose repository is known, by their binary's name
 /// (the repository's name under amplimit).
@@ -87,7 +87,7 @@ const KNOWN_PACKS: [(&str, &str); 2] = [
 ];
 
 /// What an adapter logs when it has connected to the gateway.
-const CONNECTED: &str = "lanting WS connected";
+pub(crate) const CONNECTED: &str = "lanting WS connected";
 
 /// The words with which a release's notes say what it needs, as in
 /// `Requires Lanting >= 0.2.12` (the form the releases write), read in lower
@@ -127,13 +127,13 @@ const RELEASE_DIR: &str = "/usr/local/bin";
 /// `settle`, and, if the one before it had connected to the gateway, have
 /// connected within `within`.
 #[derive(Debug, Clone, Copy)]
-struct Watch {
-    settle: Duration,
-    within: Duration,
-    poll: Duration,
+pub(crate) struct Watch {
+    pub(crate) settle: Duration,
+    pub(crate) within: Duration,
+    pub(crate) poll: Duration,
 }
 
-const WATCH: Watch = Watch {
+pub(crate) const WATCH: Watch = Watch {
     settle: Duration::from_secs(5),
     within: Duration::from_secs(60),
     poll: Duration::from_secs(1),
@@ -151,7 +151,7 @@ fn a_binary(name: &str) -> bool {
 /// regular files named as [`a_binary`] or as one of `required`, by their
 /// base name, at most [`MAX_BINARY_BYTES`] each. Their names, sorted; an
 /// error when one of `required` is missing.
-fn unpack(archive: &[u8], to: &Path, required: &[&str]) -> anyhow::Result<Vec<String>> {
+pub(crate) fn unpack(archive: &[u8], to: &Path, required: &[&str]) -> anyhow::Result<Vec<String>> {
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
     let mut names = Vec::new();
     for entry in tar.entries().context("reading the archive")? {
@@ -198,11 +198,11 @@ fn unpack(archive: &[u8], to: &Path, required: &[&str]) -> anyhow::Result<Vec<St
 /// `.lanting-update.lock` of 0.4.1 and before, whose being there was the
 /// lock and which those removed as they ended: a release of either kind
 /// leaves the other's file alone.
-const LOCK_FILE: &str = ".lanting-update.flock";
+pub(crate) const LOCK_FILE: &str = ".lanting-update.flock";
 
 /// How long an update waits for the lock: another process may hold it a
 /// moment only, to see whether an update runs.
-const LOCK_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// The lock an update holds on `dir`: [`Lock`] on its [`LOCK_FILE`].
 #[derive(Debug)]
@@ -227,7 +227,7 @@ impl Updating {
 /// What [`swap`] did: the binaries it replaced (the old kept as
 /// `<name>.old`) and those it added.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Swapped {
+pub(crate) struct Swapped {
     replaced: Vec<String>,
     added: Vec<String>,
 }
@@ -237,7 +237,12 @@ struct Swapped {
 /// it is never missing. A new binary is mode 755, or with `keep` (an
 /// adapter's) has the old one's owner, mode and file capabilities. All or
 /// none.
-fn swap(dir: &Path, from: &Path, names: &[String], keep: bool) -> anyhow::Result<Swapped> {
+pub(crate) fn swap(
+    dir: &Path,
+    from: &Path,
+    names: &[String],
+    keep: bool,
+) -> anyhow::Result<Swapped> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
     let mut done = Swapped::default();
     let result = (|| -> anyhow::Result<()> {
@@ -344,7 +349,7 @@ fn copy_capabilities(_from: &Path, _to: &Path) -> anyhow::Result<()> {
 /// Undo [`swap`] in `dir`: the binaries it replaced get their old ones
 /// back, and those it added are removed. Every one is tried; the errors
 /// together.
-fn restore(dir: &Path, swapped: &Swapped) -> anyhow::Result<()> {
+pub(crate) fn restore(dir: &Path, swapped: &Swapped) -> anyhow::Result<()> {
     let mut failed = Vec::new();
     for name in &swapped.replaced {
         if let Err(e) = std::fs::rename(dir.join(format!("{name}.old")), dir.join(name)) {
@@ -376,7 +381,7 @@ fn systemctl(args: &[&str]) -> Option<String> {
 }
 
 /// Whether the unit's `state` is one the gateway runs, or is starting, in.
-fn unit_up(state: &str) -> bool {
+pub(crate) fn unit_up(state: &str) -> bool {
     matches!(state, "active" | "activating" | "reloading")
 }
 
@@ -524,7 +529,7 @@ async fn comes_up_as(listen: &str, version: &str, restarts: u64) -> anyhow::Resu
 }
 
 /// The directory of this `lanting`, where the gateway's binaries are put.
-fn install_dir() -> anyhow::Result<PathBuf> {
+pub(crate) fn install_dir() -> anyhow::Result<PathBuf> {
     Ok(std::env::current_exe()
         .context("finding this lanting")?
         .canonicalize()
@@ -537,12 +542,12 @@ fn install_dir() -> anyhow::Result<PathBuf> {
 /// One line of the report: a component, the version it was, the release
 /// looked at, what became of it and what was done.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Row {
-    name: String,
-    from: String,
-    to: String,
-    status: Status,
-    result: String,
+pub(crate) struct Row {
+    pub(crate) name: String,
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) status: Status,
+    pub(crate) result: String,
 }
 
 /// The format of what `lanting update --check --json` prints.
@@ -586,7 +591,7 @@ fn checked_json(rows: &[Row]) -> anyhow::Result<String> {
 }
 
 impl Row {
-    fn new(name: &str, from: &str, to: &str, status: Status, result: &str) -> Self {
+    pub(crate) fn new(name: &str, from: &str, to: &str, status: Status, result: &str) -> Self {
         Self {
             name: name.to_string(),
             from: from.to_string(),
@@ -612,7 +617,7 @@ impl Row {
     }
 
     /// This row, become `status` with `result`.
-    fn now(mut self, status: Status, result: impl Into<String>) -> Self {
+    pub(crate) fn now(mut self, status: Status, result: impl Into<String>) -> Self {
         self.status = status;
         self.result = result.into();
         self
@@ -725,6 +730,12 @@ impl Service {
             anyhow!("the gateway does not answer at {listen}: run lanting update once it does")
         })
     }
+}
+
+/// The database of the gateway as the systemd unit runs it (with none, as
+/// this process's environment says it would run).
+pub(crate) fn gateway_db() -> anyhow::Result<PathBuf> {
+    Ok(Service::read()?.install.db)
 }
 
 /// Where a run from the dashboard backs up to, the `HOME` of the gateway's
@@ -895,6 +906,15 @@ async fn run_asked(
     if !check {
         progress::step(StepId::Adapters);
     }
+    let channels = crate::channel::Machine::system()?;
+    // The binaries put in place are a release's whose template may be
+    // another: the `lanting` among them writes it.
+    let templates_done = !check
+        && matches!(gateway.row.status, Status::Updated | Status::Installed)
+        && !channels.installed().is_empty();
+    if templates_done {
+        crate::channel::refresh_by(&install_dir()?.join("lanting"));
+    }
     let packs = crate::pack::installed(&crate::pack::Machine::system(), &http, &releases)
         .await
         .unwrap_or_else(|e| {
@@ -913,6 +933,8 @@ async fn run_asked(
             &System,
             WATCH,
             &packs,
+            &channels,
+            templates_done,
         )
         .await,
     );
@@ -1626,10 +1648,10 @@ impl Components {
 /// the binaries of its `ExecStart=` and, when it runs them inside another
 /// root, its `RootDirectory=` or `RootImage=` line.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Exec {
-    id: String,
-    binaries: Vec<PathBuf>,
-    root: Option<String>,
+pub(crate) struct Exec {
+    pub(crate) id: String,
+    pub(crate) binaries: Vec<PathBuf>,
+    pub(crate) root: Option<String>,
 }
 
 /// What a unit runs, from `systemctl show -p Id -p ExecStart -p
@@ -1938,7 +1960,7 @@ fn list_item(line: &str) -> Option<&str> {
 /// `:` that says what is required; one naming Lanting that ends in `:` takes
 /// its version from the items. What a line asks for is the version right
 /// after `Lanting`; others on it are not looked at.
-fn requires(notes: &str) -> Option<Result<String, String>> {
+pub(crate) fn requires(notes: &str) -> Option<Result<String, String>> {
     // The list a heading (until the next) or a line (until a blank or other
     // line after its items) opened: whether it had items yet, or other
     // lines before them, whether it named Lanting, and it, while no version
@@ -2044,13 +2066,13 @@ fn requires(notes: &str) -> Option<Result<String, String>> {
 /// What to do with a component at `installed`, given its latest release
 /// `tag` with `notes`, beside a gateway at `gateway`.
 #[derive(Debug, PartialEq, Eq)]
-enum Plan {
+pub(crate) enum Plan {
     Current,
     Skip(String),
     Install,
 }
 
-fn plan(installed: Option<&str>, tag: &str, notes: &str, gateway: &str) -> Plan {
+pub(crate) fn plan(installed: Option<&str>, tag: &str, notes: &str, gateway: &str) -> Plan {
     if installed.is_some_and(|v| release::parse_version(v).is_some() && !release::newer(tag, v)) {
         return Plan::Current;
     }
@@ -2067,16 +2089,16 @@ fn plan(installed: Option<&str>, tag: &str, notes: &str, gateway: &str) -> Plan 
 
 /// A unit as `systemctl show` gives it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Shown {
-    state: String,
-    restarts: u64,
-    invocation: String,
-    pid: u32,
+pub(crate) struct Shown {
+    pub(crate) state: String,
+    pub(crate) restarts: u64,
+    pub(crate) invocation: String,
+    pub(crate) pid: u32,
 }
 
 /// What updating a component asks of the machine, apart so tests can
 /// stand in for systemd.
-trait Host {
+pub(crate) trait Host {
     /// The version `binary --version` says it is; as nobody, when
     /// `unprivileged`.
     fn version(&self, binary: &Path, unprivileged: bool) -> Option<String>;
@@ -2092,6 +2114,8 @@ trait Host {
     /// `binary` (seen from another root, its path is not that); `None`
     /// when the file it runs cannot be looked at.
     fn exe(&self, pid: u32, binary: &Path) -> Option<(PathBuf, bool)>;
+    /// Have systemd read its unit files again.
+    fn daemon_reload(&self) -> anyhow::Result<()>;
 }
 
 /// The user `--version` runs as, unprivileged.
@@ -2099,7 +2123,7 @@ const NOBODY: u32 = 65534;
 
 /// This machine, through systemd.
 #[derive(Debug)]
-struct System;
+pub(crate) struct System;
 
 impl Host for System {
     fn version(&self, binary: &Path, unprivileged: bool) -> Option<String> {
@@ -2199,10 +2223,21 @@ impl Host for System {
             .is_ok_and(|is| runs.dev() == is.dev() && runs.ino() == is.ino());
         Some((path, same))
     }
+
+    fn daemon_reload(&self) -> anyhow::Result<()> {
+        let status = std::process::Command::new("systemctl")
+            .arg("daemon-reload")
+            .status()
+            .context("running systemctl daemon-reload")?;
+        if !status.success() {
+            bail!("systemctl daemon-reload failed");
+        }
+        Ok(())
+    }
 }
 
 /// The version in `--version` output such as `lanting-channel-telegram 0.2.11`.
-fn version_in(out: &str) -> Option<String> {
+pub(crate) fn version_in(out: &str) -> Option<String> {
     let version = out.lines().next()?.split_whitespace().last()?;
     release::parse_version(version)?;
     Some(version.trim_start_matches('v').to_string())
@@ -2211,9 +2246,9 @@ fn version_in(out: &str) -> Option<String> {
 /// Why a restarted unit is not taken as up; `another` when it runs another
 /// file of the binary's name (one of its own root's).
 #[derive(Debug)]
-struct Down {
-    why: String,
-    another: bool,
+pub(crate) struct Down {
+    pub(crate) why: String,
+    pub(crate) another: bool,
 }
 
 impl From<String> for Down {
@@ -2229,7 +2264,7 @@ impl From<String> for Down {
 /// running `binary`, without systemd having restarted it, and with
 /// `connect`, have logged that it connected to the gateway, within
 /// `watch.within`.
-async fn restart_watched(
+pub(crate) async fn restart_watched(
     host: &impl Host,
     unit: &str,
     binary: &Path,
@@ -2309,7 +2344,11 @@ async fn restart_watched(
 /// not run the file at `binary` or an older copy of it (the list names them
 /// under it, as v0.2.13 could write it, but they run a binary of their
 /// own), or that could not be looked at, not running: they are left alone.
-fn units_of(adapter: &Adapter, binary: &Path, host: &impl Host) -> (Vec<String>, Vec<String>) {
+pub(crate) fn units_of(
+    adapter: &Adapter,
+    binary: &Path,
+    host: &impl Host,
+) -> (Vec<String>, Vec<String>) {
     let old = binary.with_file_name(format!(
         "{}.old",
         binary
@@ -2509,7 +2548,7 @@ async fn install(
 }
 
 /// Whether `repo` is `owner/name` as GitHub has them; its name.
-fn repo_name(repo: &str) -> Option<&str> {
+pub(crate) fn repo_name(repo: &str) -> Option<&str> {
     let (owner, name) = repo.split_once('/')?;
     let fine = |s: &str| {
         !s.is_empty()
@@ -2661,7 +2700,7 @@ fn table(head: [&str; 4], rows: &[Row]) -> String {
 /// adapters found but not managed with why, and why the list could not be
 /// read.
 #[derive(Debug)]
-struct Gathered {
+pub(crate) struct Gathered {
     path: PathBuf,
     read: Components,
     list: Components,
@@ -2671,7 +2710,7 @@ struct Gathered {
 
 /// Read the list at `path` and add what units in `unit_dirs` and `packs`
 /// show; with `check`, a list that cannot be read is said, not an error.
-fn gather(
+pub(crate) fn gather(
     path: &Path,
     unit_dirs: &[&Path],
     packs: &Path,
@@ -2707,10 +2746,39 @@ fn gather(
     })
 }
 
+/// The units, not a template's instances, that run the adapter's binary at
+/// `binary`, as `lanting update` finds them: listed under it in the list at
+/// `components`, or found in `unit_dirs`, by their own name; not those that
+/// run a binary of their own inside another root.
+pub(crate) fn units_running(
+    components: &Path,
+    unit_dirs: &[&Path],
+    binary: &Path,
+    host: &impl Host,
+) -> Vec<String> {
+    let Ok(gathered) = gather(components, unit_dirs, Path::new(""), host, true) else {
+        return Vec::new();
+    };
+    let real = binary
+        .canonicalize()
+        .unwrap_or_else(|_| binary.to_path_buf());
+    gathered
+        .list
+        .adapters
+        .iter()
+        .chain(gathered.unmanaged.iter().map(|(a, _)| a))
+        .filter(|a| !a.skip && (a.binary == binary || a.binary == real))
+        .flat_map(|a| units_of(a, &real, host).0)
+        .collect()
+}
+
 /// The adapters' and packs' step of [`run`], after the gateway's (which
 /// runs `gateway` now): a row for each, `packs` (those `lanting pack`
-/// installed) in place of the packs of the list they are. The list is
-/// written back when it changed, unless `check`.
+/// installed) in place of the packs of the list they are. The kinds of
+/// adapter `lanting channel` installed on `channels` are updated as it
+/// would, with the units of the list that run their binary; their template
+/// too unless `templates_done` (by the `lanting` just put in place). The
+/// list is written back when it changed, unless `check`.
 async fn update_components(
     http: &reqwest::Client,
     github: &Github,
@@ -2721,6 +2789,8 @@ async fn update_components(
     host: &impl Host,
     watch: Watch,
     packs: &[crate::pack::Looked],
+    channels: &crate::channel::Machine,
+    templates_done: bool,
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     if let Some(why) = &gathered.unread {
@@ -2732,7 +2802,28 @@ async fn update_components(
             &format!("not read: {why}"),
         ));
     }
+    let kinds = channels.installed();
+    // The units of the list that run a kind's binary, and whether the list
+    // says to leave it alone.
+    let mut of_kinds: Vec<(&str, Vec<String>, bool)> = kinds
+        .iter()
+        .map(|kind| (*kind, Vec::new(), false))
+        .collect();
     for adapter in &mut gathered.list.adapters {
+        if let Some((_, units, skip)) = of_kinds
+            .iter_mut()
+            .find(|(kind, ..)| channels.binary(kind) == adapter.binary)
+        {
+            *skip |= adapter.skip;
+            if !adapter.skip && adapter.binary.exists() {
+                let binary = adapter
+                    .binary
+                    .canonicalize()
+                    .unwrap_or_else(|_| adapter.binary.clone());
+                units.extend(units_of(adapter, &binary, host).0);
+            }
+            continue;
+        }
         let (units, mut apart) = if adapter.skip || !adapter.binary.exists() {
             (Vec::new(), Vec::new())
         } else {
@@ -2757,6 +2848,34 @@ async fn update_components(
                 &result,
             ));
         }
+    }
+    for (kind, units, skip) in &of_kinds {
+        let row = crate::channel::update_step(
+            channels,
+            http,
+            github,
+            kind,
+            units,
+            *skip,
+            !templates_done,
+            gateway,
+            check,
+            gateway_up,
+            host,
+            watch,
+        )
+        .await;
+        if !check
+            && matches!(row.status, Status::Updated | Status::Installed)
+            && let Some(listed) = gathered
+                .list
+                .adapters
+                .iter_mut()
+                .find(|a| a.binary == channels.binary(kind))
+        {
+            listed.version = Some(row.to.trim_start_matches('v').to_string());
+        }
+        rows.push(row);
     }
     for (adapter, why) in &gathered.unmanaged {
         rows.push(Row::new(
@@ -3917,6 +4036,8 @@ mod tests {
             &fake,
             QUICK,
             &packs,
+            &crate::channel::Machine::in_dir(Path::new("/nonexistent"), &[]),
+            false,
         )
         .await;
         let got: Vec<(&str, &str, &str, Status, &str)> = rows
@@ -4152,6 +4273,10 @@ mod tests {
                     binary == self.binary,
                 ),
             })
+        }
+
+        fn daemon_reload(&self) -> anyhow::Result<()> {
+            Ok(())
         }
     }
 
@@ -4767,6 +4892,8 @@ mod tests {
             &fake,
             QUICK,
             &[],
+            &crate::channel::Machine::in_dir(Path::new("/nonexistent"), &[]),
+            false,
         )
         .await;
         let got: Vec<(&str, &str, &str, &str, bool)> = rows
@@ -4893,6 +5020,8 @@ mod tests {
             &fake,
             QUICK,
             &[],
+            &crate::channel::Machine::in_dir(Path::new("/nonexistent"), &[]),
+            false,
         )
         .await;
         assert_eq!(rows[0].result, "current");
@@ -4913,6 +5042,8 @@ mod tests {
             &fake,
             QUICK,
             &[],
+            &crate::channel::Machine::in_dir(Path::new("/nonexistent"), &[]),
+            false,
         )
         .await;
         assert!(rows[0].result.starts_with("not read: reading"), "{rows:?}");

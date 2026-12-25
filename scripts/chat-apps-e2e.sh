@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
 # scripts/chat-apps-e2e.sh - the gateway runs the adapters of the chat apps it
-# keeps as systemd units (issue #519, step 4), end to end, on a machine that
-# runs the gateway as the systemd unit `lanting`.
+# keeps as systemd units (issue #519, step 4), installed with `lanting channel`
+# (step 5), end to end, on a machine that runs the gateway as the systemd unit
+# `lanting`.
 #
 #   run <dir>   as root, on a machine to throw away: only with CI=true or
 #               LANTING_E2E_THROWAWAY=1, and never where
 #               /etc/lanting/lanting.env is or the unit lanting is loaded, as
 #               it overwrites Lanting's key, binaries, config and data. <dir>
 #               holds the binaries built (target/debug). Installs them with
-#               the reference unit and, as `lanting channel install telegram`
-#               will, the template unit contrib/systemd/lanting-channel@.service
-#               as lanting-channel-telegram@.service, with a stand-in for the
-#               adapter (a Python script that speaks the managed protocol)
-#               as /usr/local/bin/lanting-channel-telegram. Then, through the
-#               gateway's `listen` (where loopback is the operator):
+#               the reference unit. The adapter is a stand-in: a Python script
+#               that speaks the managed protocol, run by a small binary built
+#               here (the binary the unit runs must be the one installed),
+#               packed as a release of lanting-channel-telegram is. Then,
+#               through the gateway's `listen` (where loopback is the
+#               operator):
 #               - a chat app made before the adapter is installed is not run,
 #                 and the answer says `sudo lanting channel install telegram`;
 #                 its token may be shown then;
+#               - `lanting channel install telegram --file` refuses a release
+#                 older than managed mode, and one not signed without
+#                 --unsigned-ok; with it, puts the binary (root's, 0755) and
+#                 the template unit in place and records them;
 #               - once installed, the gateway runs it as
 #                 lanting-channel-telegram@eu\x2dbot.service, as a user of
 #                 its own, with what it is given in a file only root reads
@@ -28,11 +33,17 @@
 #                 the unit, managed or not, and the files routes, are refused
 #                 (403);
 #               - a new adapter token restarts the instance with it;
+#               - `lanting channel update telegram --file` installs a newer
+#                 release, keeps the one before, and restarts the gateway's
+#                 instance, not someone else's;
 #               - paused, the instance stops and its file goes; resumed, it
 #                 runs again; removed, it stops;
 #               - an instance someone else started, of a chat app the gateway
 #                 keeps, is left running, said to be foreign, and not
-#                 stopped when that chat app is removed.
+#                 stopped when that chat app is removed;
+#               - `lanting channel remove telegram` is refused while the chat
+#                 app is there; once it is gone, removes the binary and the
+#                 template.
 #
 # Exit codes: 0 ok; 2 a step or an assertion failed.
 
@@ -44,6 +55,10 @@ readonly AGE_KEY="chat-apps-e2e-passphrase"
 readonly CONFIG="/root/.config/lanting/config.toml"
 readonly UNITS=/usr/local/lib/systemd/system
 readonly ADAPTER=/usr/local/bin/lanting-channel-telegram
+readonly TEMPLATE="$UNITS/lanting-channel-telegram@.service"
+readonly RECORD=/etc/lanting/channels/telegram.toml
+# What the stand-in's binary runs: root's, outside the release.
+readonly SCRIPT=/usr/local/lib/lanting-e2e/adapter.py
 readonly ENV_DIR=/run/lanting/channels
 readonly SOCKET=/run/lanting/channel.sock
 readonly BOT_TOKEN="e2e-bot-token-0123456789abcdef"
@@ -137,7 +152,7 @@ adapter_by_hand() {
         # shellcheck disable=SC1090
         . "$ENV_FILE"
         set +a
-        timeout 30 python3 "$ADAPTER" --once "$@" 2>&1 >/dev/null
+        timeout 30 python3 "$SCRIPT" --once "$@" 2>&1 >/dev/null
     ) || true
 }
 
@@ -161,6 +176,53 @@ files_status() {
 
 token_now() {
     sed -n 's/^LANTING_ADAPTER_TOKEN="\(.*\)"$/\1/p' "$ENV_FILE"
+}
+
+# A release of the stand-in at version $1 in directory $2, as the adapter's
+# releases are: lanting-channel-telegram-<target>.tar.gz and its .sha256,
+# unsigned. Its binary says the version and runs $SCRIPT as a child, so that
+# the unit's process is the binary installed. Prints the archive's path.
+release_of() {
+    local version=$1 dir=$2 archive
+    mkdir -p "$dir/bin"
+    cat >"$dir/stub.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--version") == 0) {
+        printf("lanting-channel-telegram %s\n", VERSION);
+        return 0;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        char *args[argc + 2];
+        args[0] = "python3";
+        args[1] = SCRIPT;
+        for (int i = 1; i < argc; i++) {
+            args[i + 1] = argv[i];
+        }
+        args[argc + 1] = NULL;
+        execv("/usr/bin/python3", args);
+        return 127;
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        return 1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+C
+    cc -O2 -DVERSION="\"$version\"" -DSCRIPT="\"$SCRIPT\"" -o "$dir/bin/lanting-channel-telegram" "$dir/stub.c"
+    archive="$dir/lanting-channel-telegram-$(uname -m)-unknown-linux-musl.tar.gz"
+    tar -czf "$archive" -C "$dir/bin" lanting-channel-telegram
+    (cd "$dir" && sha256sum "$(basename "$archive")" >"$(basename "$archive").sha256")
+    printf '%s\n' "$archive"
 }
 
 # The stand-in for a managed adapter: connects as the gateway says (its
@@ -339,6 +401,7 @@ run() {
     [ -d /run/systemd/system ] || die "systemd does not run here"
     command -v jq >/dev/null 2>&1 || die "jq is required"
     command -v python3 >/dev/null 2>&1 || die "python3 is required"
+    command -v cc >/dev/null 2>&1 || die "cc is required"
     WORK="$(mktemp -d)"
     trap on_exit EXIT
 
@@ -385,11 +448,32 @@ run() {
     expect 200 "PUT .../secrets/bot_token"
     ok "a chat app whose adapter is not installed is not run, and the command is said"
 
-    # --- installed, as `lanting channel install telegram` will ----------------
-    install -m 0644 "$ROOT_DIR/contrib/systemd/lanting-channel@.service" \
-        "$UNITS/lanting-channel-telegram@.service"
-    write_adapter "$WORK/adapter"
-    install -m 0755 -o root -g root "$WORK/adapter" "$ADAPTER"
+    # --- installed with lanting channel install ---------------------------------
+    write_adapter "$WORK/adapter.py"
+    install -D -m 0755 -o root -g root "$WORK/adapter.py" "$SCRIPT"
+    local old_release release said
+    old_release="$(release_of 0.3.0 "$WORK/r030")"
+    release="$(release_of 0.4.0 "$WORK/r040")"
+    said="$(lanting channel install telegram --file "$old_release" --unsigned-ok --yes 2>&1)" \
+        && die "a release older than managed mode was installed: $said"
+    grep -q "does not run in managed mode" <<<"$said" \
+        || die "a release older than managed mode was not refused as such: $said"
+    said="$(lanting channel install telegram --file "$release" --yes 2>&1)" \
+        && die "a release not signed was installed without --unsigned-ok: $said"
+    grep -q -- "--unsigned-ok" <<<"$said" || die "the refusal does not say --unsigned-ok: $said"
+    [ ! -e "$ADAPTER" ] && [ ! -e "$TEMPLATE" ] && [ ! -e "$RECORD" ] \
+        || die "a release refused left something in place"
+    lanting channel install telegram --file "$release" --unsigned-ok --yes \
+        || die "lanting channel install telegram --file --unsigned-ok failed"
+    [ "$(stat -c '%a %U %G' "$ADAPTER")" = "755 root root" ] \
+        || die "$ADAPTER is $(stat -c '%a %U %G' "$ADAPTER"), not 755 root root"
+    cmp -s "$TEMPLATE" "$ROOT_DIR/contrib/systemd/lanting-channel@.service" \
+        || die "$TEMPLATE is not contrib/systemd/lanting-channel@.service"
+    grep -qx 'version = "0.4.0"' "$RECORD" || die "$RECORD does not record 0.4.0: $(cat "$RECORD")"
+    grep -q 'kind = "unsigned"' "$RECORD" || die "$RECORD does not say it is unsigned: $(cat "$RECORD")"
+    [ "$("$ADAPTER" --version)" = "lanting-channel-telegram 0.4.0" ] \
+        || die "$ADAPTER does not say 0.4.0"
+    ok "lanting channel install refused what it should, then installed the adapter and its template"
     # An instance someone else runs: its own command, not the gateway's file.
     mkdir -p "$UNITS/$FOREIGN.d"
     printf '[Service]\nEnvironmentFile=\nExecStart=\nExecStart=/bin/sleep infinity\n' \
@@ -471,6 +555,27 @@ run() {
         "the restarted adapter did not get its settings with the new token"
     ok "a new adapter token restarted $UNIT with it"
 
+    # --- updated with lanting channel update -------------------------------------
+    until_app "$ACCOUNT" '.connected and .adapter_state == "connected"' 60 \
+        "the instance did not connect again after its new token"
+    run_before="$(invocation "$UNIT")"
+    rm -f "$STATE/settings.json"
+    local newer
+    newer="$(release_of 0.4.1 "$WORK/r041")"
+    lanting channel update telegram --file "$newer" --unsigned-ok --yes \
+        || die "lanting channel update telegram --file failed"
+    [ "$("$ADAPTER" --version)" = "lanting-channel-telegram 0.4.1" ] || die "$ADAPTER is not 0.4.1"
+    [ "$("$ADAPTER.old" --version)" = "lanting-channel-telegram 0.4.0" ] \
+        || die "$ADAPTER.old is not the 0.4.0 before it"
+    [ "$(invocation "$UNIT")" != "$run_before" ] || die "$UNIT was not restarted on the update"
+    [ "$(invocation "$FOREIGN")" = "$foreign_run" ] || die "$FOREIGN was restarted on the update"
+    grep -qx 'version = "0.4.1"' "$RECORD" || die "$RECORD does not record 0.4.1: $(cat "$RECORD")"
+    until_so "jq -e '.secrets.bot_token == \"$BOT_TOKEN\"' $STATE/settings.json" 60 \
+        "the updated adapter did not get its settings"
+    until_app "$ACCOUNT" '.unit.runs and .adapter_state == "connected"' 60 \
+        "updated, it is not shown connected"
+    ok "lanting channel update installed 0.4.1 and restarted $UNIT, not $FOREIGN"
+
     # --- paused, resumed ---------------------------------------------------------
     api POST "/settings/chat-apps/telegram/$ACCOUNT/pause"
     expect 200 "pause"
@@ -502,6 +607,10 @@ run() {
     # --- removed -----------------------------------------------------------------
     journalctl --no-pager -u "$UNIT" | grep -q 'settings of revision' \
         || die "journalctl -u '$UNIT' does not show the adapter's log"
+    said="$(lanting channel remove telegram --yes 2>&1)" \
+        && die "the adapter was removed while its chat app was there: $said"
+    grep -q "not paused: $ACCOUNT" <<<"$said" || die "the refusal does not name $ACCOUNT: $said"
+    [ -e "$ADAPTER" ] && [ -e "$TEMPLATE" ] || die "a refused removal removed something"
     api DELETE "/settings/chat-apps/telegram/$ACCOUNT"
     expect 204 "DELETE"
     until_so "[ \"\$(systemctl show -p ActiveState --value '$UNIT')\" = inactive ]" 60 \
@@ -509,6 +618,13 @@ run() {
     until_so "[ ! -e '$ENV_FILE' ]" 30 "$ENV_FILE was not removed with its chat app"
     systemctl stop "$FOREIGN"
     ok "removed, $UNIT stopped and its file went"
+
+    lanting channel remove telegram --yes || die "lanting channel remove telegram failed"
+    [ ! -e "$ADAPTER" ] && [ ! -e "$ADAPTER.old" ] && [ ! -e "$TEMPLATE" ] && [ ! -e "$RECORD" ] \
+        || die "lanting channel remove left the binary, the template or the record"
+    [ "$(systemctl show -p LoadState --value "$UNIT")" = not-found ] \
+        || die "systemd still has the template: $UNIT is $(systemctl show -p LoadState --value "$UNIT")"
+    ok "lanting channel remove removed the adapter and its template"
 }
 
 case "${1:-}" in

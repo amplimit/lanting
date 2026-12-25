@@ -4,8 +4,9 @@
 //!
 //! It is `flock` on a file, so it goes with the process however that ends
 //! (killed, or the machine stopped), and no file left behind stops the next
-//! run. The file holds the pid of the run that took it, for the one turned
-//! away to name. It stays when the lock goes: removed, a run that opened it
+//! run. The file holds the pid of the run that took it and its command, for
+//! the one turned away to name: `lanting update` and `lanting channel` lock
+//! the same file, as both replace the adapters' binaries. It stays when the lock goes: removed, a run that opened it
 //! just before could lock it while another locks a new file in its place.
 
 use std::io::Read as _;
@@ -55,7 +56,7 @@ impl Lock {
             }
             file.set_len(0)?;
             file.rewind()?;
-            writeln!(file, "{}", std::process::id())?;
+            writeln!(file, "{} {command}", std::process::id())?;
             return Ok(Self { _file: file });
         }
     }
@@ -129,22 +130,31 @@ fn is_at(file: &std::fs::File, path: &Path) -> anyhow::Result<bool> {
 }
 
 /// What a run turned away says of lock file `file` at `path`: the pid of
-/// the `command` in it, when that process is there still.
+/// the run in it and its command, when that process is there still.
 fn held_by(file: &mut std::fs::File, path: &Path, command: &str) -> String {
     let mut text = String::new();
     let _ = file.read_to_string(&mut text);
+    let (pid, holder) = holder_in(&text, command);
     // Named only while it is a lanting: a pid left in the file may be
     // another process's by now.
-    match text.trim().parse::<u32>() {
-        Ok(pid) if pid > 0 && is_lanting(pid) => {
-            format!("another {command} runs (pid {pid})")
-        }
+    match pid {
+        Some(pid) if is_lanting(pid) => format!("another {holder} runs (pid {pid})"),
         _ => format!(
-            "another process holds {}: {command} runs, or something looks whether it does; \
+            "another process holds {}: {holder} runs, or something looks whether it does; \
              try again",
             path.display()
         ),
     }
+}
+
+/// The pid and the command a lock file's `text` names: `command` when it
+/// names none, as those of 0.4.1 and before wrote it.
+fn holder_in<'a>(text: &'a str, command: &'a str) -> (Option<u32>, &'a str) {
+    let text = text.trim();
+    let (pid, holder) = text
+        .split_once(' ')
+        .map_or((text, command), |(pid, holder)| (pid, holder.trim()));
+    (pid.parse().ok().filter(|pid| *pid > 0), holder)
 }
 
 /// Whether the process `pid` is there and is a `lanting`.
@@ -215,6 +225,15 @@ mod tests {
         );
         drop(held);
         drop(Lock::take(&path, "lanting pack", Duration::ZERO).expect("let go"));
+        assert_eq!(
+            holder_in("12 lanting channel\n", "lanting update"),
+            (Some(12), "lanting channel")
+        );
+        assert_eq!(
+            holder_in("12\n", "lanting update"),
+            (Some(12), "lanting update")
+        );
+        assert_eq!(holder_in("", "lanting update"), (None, "lanting update"));
         assert!(runs_lanting("lanting\n"));
         assert!(!runs_lanting("lanting-gateway\n"));
         assert!(!runs_lanting("lanting-cli-1a2b\n"));
