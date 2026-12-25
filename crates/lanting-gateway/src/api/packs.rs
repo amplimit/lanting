@@ -481,14 +481,17 @@ pub fn below(limits: &ResourceLimits, needs: &PackLimits) -> Vec<Limit> {
     .collect()
 }
 
-/// What sets the most an agent held to its owner's role may have, by what
-/// is to be changed for it to have more.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ceiling {
-    /// The owner's role in the agent's team.
-    Role,
-    /// The owner's roles, the most of them applying, for an agent of no team.
-    Roles,
+/// What sets the most an agent held to its owner's role may have, as a
+/// refusal names it: what is to be changed for it to have more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Holder {
+    /// The owner's role `role` in the agent's team, `team` (`None` when the
+    /// team could not be read).
+    Role { role: String, team: Option<String> },
+    /// The owner's roles, the most of them applying, for an agent of no
+    /// team.
+    Roles { roles: Vec<RoleIn> },
     /// The defaults of an owner in no team.
     NoTeam,
     /// The policy of an owner no longer in the agent's team.
@@ -497,24 +500,54 @@ enum Ceiling {
     Unknown,
 }
 
-impl Ceiling {
+/// A role, in a team.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RoleIn {
+    pub role: String,
+    pub team: String,
+}
+
+impl Holder {
+    /// As a sentence names it.
+    fn text(&self) -> String {
+        match self {
+            Holder::Role {
+                role,
+                team: Some(team),
+            } => format!("the owner's role {role} in the team {team}"),
+            Holder::Role { role, team: None } => {
+                format!("the owner's role {role} in the agent's team")
+            }
+            Holder::Roles { roles } => {
+                let roles: Vec<String> = roles
+                    .iter()
+                    .map(|r| format!("{} in {}", r.role, r.team))
+                    .collect();
+                format!("the owner's roles ({})", roles.join(", "))
+            }
+            Holder::NoTeam => "the defaults of an owner in no team".into(),
+            Holder::LeftTeam => "the policy of an owner no longer in the agent's team".into(),
+            Holder::Unknown => "the owner's role".into(),
+        }
+    }
+
     /// What to do first for `change` (such as "raise the limits") to be
     /// made.
-    fn fix(self, change: &str) -> String {
+    fn fix(&self, change: &str) -> String {
         match self {
-            Ceiling::Role => format!("{change} in that role first"),
-            Ceiling::Roles => format!("{change} in one of those roles first"),
-            Ceiling::NoTeam => "give the owner a role in a team that allows it first".into(),
-            Ceiling::LeftTeam => "add the owner to the team again first".into(),
-            Ceiling::Unknown => format!("{change} in the owner's role first"),
+            Holder::Role { .. } => format!("{change} in that role first"),
+            Holder::Roles { .. } => format!("{change} in one of those roles first"),
+            Holder::NoTeam => "give the owner a role in a team that allows it first".into(),
+            Holder::LeftTeam => "add the owner to the team again first".into(),
+            Holder::Unknown => format!("{change} in the owner's role first"),
         }
     }
 }
 
-/// What sets the most the agent may have, said, and which it is: the
-/// owner's role in the agent's team, or the owner's roles (the most of them
-/// applies), or the defaults of an owner in no team.
-async fn ceiling_of(state: &AppState, agent: &Agent) -> (String, Ceiling) {
+/// What sets the most the agent may have: the owner's role in the agent's
+/// team, or the owner's roles (the most of them applies), or the defaults
+/// of an owner in no team.
+async fn holder_of(state: &AppState, agent: &Agent) -> Holder {
     use lanting_db::repo::{roles, team_memberships, teams};
     let db = &state.db;
     if let Some(team_id) = agent.team_id {
@@ -526,43 +559,31 @@ async fn ceiling_of(state: &AppState, agent: &Agent) -> (String, Ceiling) {
                 .flatten(),
             _ => None,
         };
-        return match (role, team) {
-            (Some(role), Some(team)) => (
-                format!("the owner's role {} in the team {}", role.name, team.name),
-                Ceiling::Role,
-            ),
-            (Some(role), None) => (
-                format!("the owner's role {} in the agent's team", role.name),
-                Ceiling::Role,
-            ),
-            (None, _) => (
-                "the policy of an owner no longer in the agent's team".into(),
-                Ceiling::LeftTeam,
-            ),
+        return match role {
+            Some(role) => Holder::Role {
+                role: role.name,
+                team: team.map(|team| team.name),
+            },
+            None => Holder::LeftTeam,
         };
     }
     match team_memberships::list_for_user(db, agent.owner_id).await {
-        Ok(teams) if teams.is_empty() => (
-            "the defaults of an owner in no team".into(),
-            Ceiling::NoTeam,
-        ),
-        Ok(teams) => {
-            let roles: Vec<String> = teams
-                .iter()
-                .map(|t| format!("{} in {}", t.role_name, t.team_name))
-                .collect();
-            (
-                format!("the owner's roles ({})", roles.join(", ")),
-                Ceiling::Roles,
-            )
-        }
-        Err(_) => ("the owner's role".into(), Ceiling::Unknown),
+        Ok(teams) if teams.is_empty() => Holder::NoTeam,
+        Ok(teams) => Holder::Roles {
+            roles: teams
+                .into_iter()
+                .map(|t| RoleIn {
+                    role: t.role_name,
+                    team: t.team_name,
+                })
+                .collect(),
+        },
+        Err(_) => Holder::Unknown,
     }
 }
 
-/// Why the pack `pack` is refused for the limits `short`, which `ceiling`
-/// sets.
-fn refusal(pack: &str, short: &[Limit], ceiling: &str, kind: Ceiling) -> String {
+/// The pack `pack` refused for the limits `short`, which `holder` sets.
+fn limits_refused(pack: &str, short: &[Limit], holder: Holder) -> Refused {
     let needs: Vec<String> = short
         .iter()
         .map(|l| format!("{} {}", l.limit, l.to))
@@ -571,12 +592,22 @@ fn refusal(pack: &str, short: &[Limit], ceiling: &str, kind: Ceiling) -> String 
         .iter()
         .map(|l| format!("{} {}", l.limit, l.from))
         .collect();
-    format!(
-        "the {pack} pack needs {}, more than {ceiling} allows ({}): {}",
+    let error = format!(
+        "the {pack} pack needs {}, more than {} allows ({}): {}",
         needs.join(" and "),
+        holder.text(),
         allows.join(" and "),
-        kind.fix("raise the limits")
-    )
+        holder.fix("raise the limits")
+    );
+    let limits = short
+        .iter()
+        .map(|l| Needed {
+            limit: l.limit,
+            needed: l.to,
+            allowed: l.from,
+        })
+        .collect();
+    Refused::forbidden(pack, Reason::RoleLimit { holder, limits }, error)
 }
 
 /// What of the owner's policy `owner`, which holds the agent, keeps the MCP
@@ -615,40 +646,60 @@ pub fn mcp_short(owner: &Policy, servers: &BTreeMap<String, McpServerConfig>) ->
     (!unlisted.is_empty()).then_some(McpShort::Unlisted(unlisted))
 }
 
-/// Why the pack `pack` is refused for `short`, which `ceiling` sets.
-fn mcp_refusal(pack: &str, short: &McpShort, ceiling: &str, kind: Ceiling) -> String {
+/// The pack `pack` refused for `short`, which `holder` sets.
+fn mcp_refused(pack: &str, short: McpShort, holder: Holder) -> Refused {
+    let ceiling = holder.text();
     match short {
-        McpShort::Off => format!(
-            "the {pack} pack has MCP servers, and {ceiling} does not allow MCP (can_use_mcp): {}",
-            kind.fix("turn can_use_mcp on")
-        ),
+        McpShort::Off => {
+            let error = format!(
+                "the {pack} pack has MCP servers, and {ceiling} does not allow MCP \
+                 (can_use_mcp): {}",
+                holder.fix("turn can_use_mcp on")
+            );
+            Refused::forbidden(pack, Reason::RoleMcpOff { holder }, error)
+        }
         McpShort::Unlisted(servers) => {
             let (noun, them) = if servers.len() == 1 {
                 ("server", "it")
             } else {
                 ("servers", "them")
             };
-            format!(
+            let error = format!(
                 "the {pack} pack's MCP {noun} {} would not run: {ceiling} does not list {them} \
                  on as the pack has {them}, and an agent held to its owner's role runs only the \
                  servers the role lists: {}",
                 servers.join(", "),
-                kind.fix(&format!("list {them}"))
-            )
+                holder.fix(&format!("list {them}"))
+            );
+            Refused::forbidden(pack, Reason::RoleServerMissing { holder, servers }, error)
         }
     }
 }
 
-/// The MCP servers of the agent's own policy, when it lists them.
-fn own_servers(config: &Value) -> Result<Option<HashMap<String, McpServerConfig>>, ApiError> {
+/// The MCP servers of the agent's own policy, when it lists them; why they
+/// cannot be read, when they cannot.
+fn own_servers(config: &Value) -> Result<Option<HashMap<String, McpServerConfig>>, String> {
     match config.pointer("/policy/mcp_servers") {
         None | Some(Value::Null) => Ok(None),
         Some(raw) => serde_json::from_value(raw.clone()).map(Some).map_err(|e| {
-            ApiError::Conflict(format!(
+            format!(
                 "the agent's MCP servers cannot be read ({e}); fix them in its MCP settings first"
-            ))
+            )
         }),
     }
+}
+
+/// The MCP servers of the agent of `config`'s own policy, for enabling the
+/// pack `pack`: refused (409) when they cannot be read.
+fn own_servers_for(
+    config: &Value,
+    pack: &str,
+) -> Result<HashMap<String, McpServerConfig>, ApiError> {
+    own_servers(config)
+        .map(Option::unwrap_or_default)
+        .map_err(|error| {
+            ApiError::from(Refused::conflict(pack, Reason::OwnServersUnreadable, error))
+        })
 }
 
 /// What the agent has already of a pack's MCP servers.
@@ -673,15 +724,21 @@ pub fn check_servers(
     others: &BTreeMap<String, BTreeMap<String, McpServerConfig>>,
     servers: &BTreeMap<String, McpServerConfig>,
     pack: &str,
-) -> Result<Servers, String> {
+) -> Result<Servers, ApiError> {
     let mut found = Servers::default();
     for (name, server) in servers {
         if let Some(there) = own.get(name) {
             if !policy_resolver::runs_alike(there, server) {
-                return Err(format!(
-                    "the agent has an MCP server named {name} that is not the {pack} \
-                     pack's: rename or remove it in the agent's MCP settings first"
-                ));
+                return Err(ApiError::from(Refused::conflict(
+                    pack,
+                    Reason::OwnServerDiffers {
+                        server: name.clone(),
+                    },
+                    format!(
+                        "the agent has an MCP server named {name} that is not the {pack} \
+                         pack's: rename or remove it in the agent's MCP settings first"
+                    ),
+                )));
             }
             found.kept.push(name.clone());
         }
@@ -690,10 +747,18 @@ pub fn check_servers(
                 .get(name)
                 .is_some_and(|their| !policy_resolver::runs_alike(their, server))
             {
-                return Err(format!(
-                    "the {other} pack, enabled for the agent, has an MCP server named {name} \
-                     that is not the {pack} pack's: disable that pack for the agent first"
-                ));
+                return Err(ApiError::from(Refused::conflict(
+                    pack,
+                    Reason::OtherPackServer {
+                        other: other.clone(),
+                        server: name.clone(),
+                    },
+                    format!(
+                        "the {other} pack, enabled for the agent, has an MCP server named \
+                         {name} that is not the {pack} pack's: disable that pack for the agent \
+                         first"
+                    ),
+                )));
             }
         }
         if server.chats && !own.get(name).is_some_and(|there| there.chats) {
@@ -784,18 +849,24 @@ pub fn owner_shadows(
     policy: &Policy,
     servers: &BTreeMap<String, McpServerConfig>,
     pack: &str,
-) -> Result<(), String> {
+) -> Result<(), ApiError> {
     for (name, server) in servers {
         if policy
             .mcp_servers
             .get(name)
             .is_some_and(|there| !policy_resolver::runs_alike(there, server))
         {
-            return Err(format!(
-                "the owner's policy gives the agent an MCP server named {name} that is not the \
-                 {pack} pack's, which would run in its place: rename or remove it in the \
-                 owner's role first"
-            ));
+            return Err(ApiError::from(Refused::conflict(
+                pack,
+                Reason::OwnerServerDiffers {
+                    server: name.clone(),
+                },
+                format!(
+                    "the owner's policy gives the agent an MCP server named {name} that is not \
+                     the {pack} pack's, which would run in its place: rename or remove it in \
+                     the owner's role first"
+                ),
+            )));
         }
     }
     Ok(())
@@ -998,14 +1069,12 @@ async fn admit(
     if clamped {
         let short = below(&owner.resource_limits, &manifest.limits);
         if !short.is_empty() {
-            let (ceiling, kind) = ceiling_of(state, agent).await;
-            return Err(ApiError::Forbidden(refusal(name, &short, &ceiling, kind)));
+            let holder = holder_of(state, agent).await;
+            return Err(limits_refused(name, &short, holder).into());
         }
         if let Some(short) = mcp_short(&owner, &manifest.mcp_servers) {
-            let (ceiling, kind) = ceiling_of(state, agent).await;
-            return Err(ApiError::Forbidden(mcp_refusal(
-                name, &short, &ceiling, kind,
-            )));
+            let holder = holder_of(state, agent).await;
+            return Err(mcp_refused(name, short, holder).into());
         }
     }
     if let Some(need) = manifest.limits.memory_mb {
@@ -1016,10 +1085,18 @@ async fn admit(
             .and_then(|reading| reading.limit_bytes)
             .map(|bytes| bytes / (1024 * 1024));
         if let Some(total) = total.filter(|total| *total < need) {
-            return Err(ApiError::Forbidden(format!(
-                "the {name} pack needs memory_mb {need}, and [agents] memory_total_mb caps all \
-                 agents together at {total} MB: raise it in config.toml first"
-            )));
+            return Err(Refused::forbidden(
+                name,
+                Reason::TotalMemory {
+                    needed: need,
+                    allowed: total,
+                },
+                format!(
+                    "the {name} pack needs memory_mb {need}, and [agents] memory_total_mb caps \
+                     all agents together at {total} MB: raise it in config.toml first"
+                ),
+            )
+            .into());
         }
     }
     let installed = state.mounts.packs.snapshot();
@@ -1031,11 +1108,10 @@ async fn admit(
                 .map(|record| (other, record.manifest.mcp_servers.clone()))
         })
         .collect();
-    let own = own_servers(&agent.config)?.unwrap_or_default();
-    let servers =
-        check_servers(&own, &others, &manifest.mcp_servers, name).map_err(ApiError::Conflict)?;
+    let own = own_servers_for(&agent.config, name)?;
+    let servers = check_servers(&own, &others, &manifest.mcp_servers, name)?;
     let before = policy_resolver::resolve(&state.db, agent, multi_user, Some(&*installed)).await;
-    owner_shadows(&before, &manifest.mcp_servers, name).map_err(ApiError::Conflict)?;
+    owner_shadows(&before, &manifest.mcp_servers, name)?;
     Ok(Admitted {
         owner,
         clamped,
@@ -1046,14 +1122,90 @@ async fn admit(
     })
 }
 
-/// Why enabling a pack would be refused, as `PUT` would answer.
+/// A limit too low for a pack: what the pack needs, and what is allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Needed {
+    /// `memory_mb` or `pids_max`.
+    pub limit: &'static str,
+    pub needed: u64,
+    pub allowed: u64,
+}
+
+/// Why enabling a pack is refused, for a client to say in its own words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Reason {
+    /// 403: the pack needs more than `holder` allows.
+    RoleLimit { holder: Holder, limits: Vec<Needed> },
+    /// 403: the pack has MCP servers, and `holder` does not allow MCP
+    /// (`can_use_mcp`).
+    RoleMcpOff { holder: Holder },
+    /// 403: `holder` does not list these MCP servers of the pack's, on, as
+    /// the pack has them, and an agent held to it runs only those it lists.
+    RoleServerMissing {
+        holder: Holder,
+        servers: Vec<String>,
+    },
+    /// 403: the pack needs more memory, in MB, than `[agents]
+    /// memory_total_mb` gives all agents together.
+    TotalMemory { needed: u64, allowed: u64 },
+    /// 409: the agent's own MCP servers cannot be read.
+    OwnServersUnreadable,
+    /// 409: the agent's own MCP settings have a server of this name that is
+    /// not the pack's.
+    OwnServerDiffers { server: String },
+    /// 409: the pack `other`, enabled for the agent, has an MCP server of
+    /// this name that is not this pack's.
+    OtherPackServer { other: String, server: String },
+    /// 409: the owner's policy gives the agent an MCP server of this name
+    /// that is not the pack's.
+    OwnerServerDiffers { server: String },
+    /// 409: `lanting pack` is changing the installed packs.
+    PackBusy,
+    /// 409: the pack's files cannot be read.
+    FilesUnreadable,
+    /// 409: the pack's skills could not be placed in the agent's workspace.
+    SkillsNotPlaced,
+}
+
+/// Why enabling a pack for an agent is refused: as `PUT` answers it, under
+/// `refusal`, beside `error`; and as `GET` says it would be.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refused {
     /// 403: the owner's role, or `[agents] memory_total_mb`, does not allow
     /// it; 409: an MCP server of the same name would run in the place of
-    /// one of the pack's.
+    /// one of the pack's, or the pack cannot be read or placed now.
     pub status: u16,
+    /// Why, in English, as the API says it.
     pub error: String,
+    pub pack: String,
+    pub reason: Reason,
+}
+
+impl Refused {
+    fn forbidden(pack: &str, reason: Reason, error: String) -> Self {
+        Self {
+            status: 403,
+            error,
+            pack: pack.to_string(),
+            reason,
+        }
+    }
+
+    fn conflict(pack: &str, reason: Reason, error: String) -> Self {
+        Self {
+            status: 409,
+            error,
+            pack: pack.to_string(),
+            reason,
+        }
+    }
+}
+
+impl From<Refused> for ApiError {
+    fn from(refused: Refused) -> Self {
+        ApiError::PackRefused(Box::new(refused))
+    }
 }
 
 /// What enabling a pack for an agent would do, worked out as enabling
@@ -1142,12 +1294,7 @@ pub async fn plan(
             view.kept_mcp_servers = servers.kept;
             view.chats_off = servers.chats_off;
         }
-        Err(ApiError::Forbidden(error)) => {
-            view.refused = Some(Refused { status: 403, error });
-        }
-        Err(ApiError::Conflict(error)) => {
-            view.refused = Some(Refused { status: 409, error });
-        }
+        Err(ApiError::PackRefused(refused)) => view.refused = Some(*refused),
         Err(e) => return Err(e),
     }
     Ok(Json(view))
@@ -1176,7 +1323,18 @@ pub async fn enable(
     let (record, skills) = tokio::task::spawn_blocking(move || host.read_skills(&wanted))
         .await
         .map_err(joined)?
-        .map_err(|why| ApiError::Conflict(format!("the pack's skills cannot be placed: {why}")))?
+        .map_err(|why| {
+            let reason = if why == packs::BUSY {
+                Reason::PackBusy
+            } else {
+                Reason::FilesUnreadable
+            };
+            Refused::conflict(
+                &name,
+                reason,
+                format!("the pack's skills cannot be placed: {why}"),
+            )
+        })?
         .ok_or(ApiError::NotFound)?;
     let manifest = record.manifest;
     let Admitted {
@@ -1200,7 +1358,11 @@ pub async fn enable(
             .await
             .map_err(joined)?
             .map_err(|why| {
-                ApiError::Conflict(format!("the pack's skills were not placed: {why}"))
+                Refused::conflict(
+                    &name,
+                    Reason::SkillsNotPlaced,
+                    format!("the pack's skills were not placed: {why}"),
+                )
             })?
     };
 
@@ -1219,8 +1381,8 @@ pub async fn enable(
         // The agent's own servers as they are now: one of the same name
         // added meanwhile (its MCP settings) is refused as it would have
         // been before.
-        let own = own_servers(current)?.unwrap_or_default();
-        check_servers(&own, &others, &manifest.mcp_servers, &name).map_err(ApiError::Conflict)?;
+        let own = own_servers_for(current, &name)?;
+        check_servers(&own, &others, &manifest.mcp_servers, &name)?;
         let (config, raised, turned_on) = enabled_config(
             current,
             &owner,
@@ -1712,10 +1874,18 @@ mod tests {
         let mut elsewhere = pack["demo-files"].clone();
         elsewhere.args = vec!["everything".into()];
         let own = HashMap::from([("demo-files".to_string(), elsewhere.clone())]);
-        let e = check_servers(&own, &BTreeMap::new(), &pack, "demo").expect_err("another");
+        let e =
+            refusal_of(check_servers(&own, &BTreeMap::new(), &pack, "demo").expect_err("another"));
         assert!(
-            e.contains("demo-files") && e.contains("not the demo pack's"),
-            "{e}"
+            e.error.contains("demo-files") && e.error.contains("not the demo pack's"),
+            "{e:?}"
+        );
+        assert_eq!(e.status, 409);
+        assert_eq!(
+            e.reason,
+            Reason::OwnServerDiffers {
+                server: "demo-files".into()
+            }
         );
 
         // Another pack's, of the same name.
@@ -1723,10 +1893,19 @@ mod tests {
             "tools".to_string(),
             BTreeMap::from([("demo-files".to_string(), elsewhere)]),
         )]);
-        let e = check_servers(&HashMap::new(), &others, &pack, "demo").expect_err("another's");
+        let e = refusal_of(
+            check_servers(&HashMap::new(), &others, &pack, "demo").expect_err("another's"),
+        );
         assert!(
-            e.contains("the tools pack") && e.contains("demo-files"),
-            "{e}"
+            e.error.contains("the tools pack") && e.error.contains("demo-files"),
+            "{e:?}"
+        );
+        assert_eq!(
+            e.reason,
+            Reason::OtherPackServer {
+                other: "tools".into(),
+                server: "demo-files".into()
+            }
         );
         let alike = BTreeMap::from([("tools".to_string(), pack.clone())]);
         assert!(check_servers(&HashMap::new(), &alike, &pack, "demo").is_ok());
@@ -1865,13 +2044,32 @@ mod tests {
         let s = setup(true).await;
         let (member, team) = in_role(&s.state, "member").await;
         let agent = agent_of_user(&s.state, member, Some(team)).await;
-        let e = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
-            .await
-            .expect_err("refused");
-        let why = match e {
-            ApiError::Forbidden(why) => why,
+        let refused = refusal_of(
+            enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+                .await
+                .expect_err("refused"),
+        );
+        assert_eq!(refused.status, 403);
+        assert_eq!(refused.pack, "demo");
+        match &refused.reason {
+            Reason::RoleLimit { holder, limits } => {
+                assert_eq!(
+                    holder,
+                    &Holder::Role {
+                        role: "member".into(),
+                        team: Some("Sales".into())
+                    }
+                );
+                assert!(
+                    limits
+                        .iter()
+                        .any(|l| l.limit == "memory_mb" && l.needed == 1536 && l.allowed < 1536),
+                    "{limits:?}"
+                );
+            }
             other => panic!("{other:?}"),
-        };
+        }
+        let why = refused.error;
         assert!(why.contains("memory_mb 1536"), "{why}");
         assert!(why.contains("role member in the team Sales"), "{why}");
         assert!(why.contains("raise the limits in that role first"), "{why}");
@@ -1890,6 +2088,16 @@ mod tests {
             .await
             .expect_err("refused");
         assert!(e.to_string().contains("an owner in no team"), "{e}");
+        assert!(
+            matches!(
+                refusal_of(e).reason,
+                Reason::RoleLimit {
+                    holder: Holder::NoTeam,
+                    ..
+                }
+            ),
+            "no team"
+        );
     }
 
     /// A role, sales, of a team of its own, Sales, of the seeded member
@@ -1958,10 +2166,26 @@ mod tests {
             .collect()
     }
 
-    fn forbidden(e: ApiError) -> String {
+    /// Why enabling a pack was refused, as `e` says.
+    fn refusal_of(e: ApiError) -> Refused {
         match e {
-            ApiError::Forbidden(why) => why,
+            ApiError::PackRefused(refused) => *refused,
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Why a pack was refused by the owner's role, in English.
+    fn forbidden(e: ApiError) -> String {
+        let refused = refusal_of(e);
+        assert_eq!(refused.status, 403, "{refused:?}");
+        refused.error
+    }
+
+    /// The role [`role_for`] makes, as a refusal names it.
+    fn sales() -> Holder {
+        Holder::Role {
+            role: "sales".into(),
+            team: Some("Sales".into()),
         }
     }
 
@@ -1974,11 +2198,14 @@ mod tests {
         })
         .await;
         let agent = agent_of_user(&s.state, member, Some(team)).await;
-        let why = forbidden(
+        let refused = refusal_of(
             enable(State(s.state.clone()), s.operator.clone(), on(&agent))
                 .await
                 .expect_err("refused"),
         );
+        assert_eq!(refused.status, 403);
+        assert_eq!(refused.reason, Reason::RoleMcpOff { holder: sales() });
+        let why = refused.error;
         assert!(why.contains("does not allow MCP (can_use_mcp)"), "{why}");
         assert!(why.contains("role sales in the team Sales"), "{why}");
         assert!(
@@ -1998,11 +2225,19 @@ mod tests {
         })
         .await;
         let agent = agent_of_user(&s.state, member, Some(team)).await;
-        let why = forbidden(
+        let refused = refusal_of(
             enable(State(s.state.clone()), s.operator.clone(), on(&agent))
                 .await
                 .expect_err("refused"),
         );
+        assert_eq!(
+            refused.reason,
+            Reason::RoleServerMissing {
+                holder: sales(),
+                servers: vec!["demo-chats".into()]
+            }
+        );
+        let why = refused.error;
         assert!(why.contains("MCP server demo-chats would not run"), "{why}");
         assert!(!why.contains("demo-files"), "{why}");
         assert!(why.contains("role sales in the team Sales"), "{why}");
@@ -2117,6 +2352,13 @@ mod tests {
             .expect_err("refused");
         assert!(e.to_string().contains("memory_total_mb"), "{e}");
         assert!(e.to_string().contains("1024 MB"), "{e}");
+        assert_eq!(
+            refusal_of(e).reason,
+            Reason::TotalMemory {
+                needed: 1536,
+                allowed: 1024
+            }
+        );
     }
 
     #[tokio::test]
@@ -2407,10 +2649,15 @@ mod tests {
         let e = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
             .expect_err("refused");
-        let why = match e {
-            ApiError::Conflict(why) => why,
-            other => panic!("{other:?}"),
-        };
+        let refused = refusal_of(e);
+        assert_eq!(refused.status, 409);
+        assert_eq!(
+            refused.reason,
+            Reason::OwnerServerDiffers {
+                server: "demo-files".into()
+            }
+        );
+        let why = refused.error;
         assert!(
             why.contains("owner's policy") && why.contains("demo-files"),
             "{why}"
@@ -2641,10 +2888,37 @@ mod tests {
             refused.error.contains("role member in the team Sales"),
             "{refused:?}"
         );
+        assert!(
+            matches!(refused.reason, Reason::RoleLimit { .. }),
+            "{refused:?}"
+        );
         let e = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
             .await
             .expect_err("refused");
-        assert!(matches!(e, ApiError::Forbidden(why) if why == refused.error));
+        assert_eq!(refusal_of(e), refused, "as said");
+
+        // The answer: the message, and why, for a client to say it.
+        let response = axum::response::IntoResponse::into_response(ApiError::from(refused));
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&body).expect("json");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("forbidden: the demo pack needs")),
+            "{body}"
+        );
+        assert_eq!(body["refusal"]["status"], 403);
+        assert_eq!(body["refusal"]["pack"], "demo");
+        assert_eq!(body["refusal"]["reason"]["kind"], "role_limit");
+        assert_eq!(
+            body["refusal"]["reason"]["holder"],
+            json!({"kind": "role", "role": "member", "team": "Sales"})
+        );
+        assert_eq!(body["refusal"]["reason"]["limits"][0]["limit"], "memory_mb");
+        assert_eq!(body["refusal"]["reason"]["limits"][0]["needed"], 1536);
 
         // Only the operator asks.
         let someone = AuthedUser {

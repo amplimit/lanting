@@ -93,6 +93,22 @@ pub enum ApiError {
 
     #[error("internal: {0}")]
     Internal(String),
+
+    /// A pack refused for an agent (issue #520): 403 or 409, as its
+    /// `status` says, with why in words a client may put in its own
+    /// (`refusal`, beside `error`).
+    #[error("{}", refused_text(.0))]
+    PackRefused(Box<packs::Refused>),
+}
+
+/// How a pack refused for an agent is said: as `Forbidden` or `Conflict`
+/// would say it.
+fn refused_text(refused: &packs::Refused) -> String {
+    if refused.status == 403 {
+        format!("forbidden: {}", refused.error)
+    } else {
+        format!("conflict: {}", refused.error)
+    }
 }
 
 impl From<DbError> for ApiError {
@@ -134,6 +150,18 @@ impl IntoResponse for ApiError {
             Self::NoCredential(_) => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             Self::AgentFailed(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()),
+            Self::PackRefused(refused) => {
+                let status = if refused.status == 403 {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::CONFLICT
+                };
+                return (
+                    status,
+                    Json(json!({ "error": self.to_string(), "refusal": refused })),
+                )
+                    .into_response();
+            }
         };
         (status, Json(json!({ "error": message }))).into_response()
     }

@@ -3,9 +3,10 @@
 //! What it found is shown beside the gateway's version in the dashboard and
 //! on its update page, and is the only release the dashboard may install.
 //!
-//! The daily look asks too for the latest release of each pack installed
-//! from one (issue #520), which the packs page shows with the command that
-//! updates it on the host: the dashboard never installs a pack.
+//! The daily look, and one asked for while the gateway looks daily, asks too
+//! for the latest release of each pack installed from one (issue #520),
+//! which the packs page shows with the command that updates it on the host:
+//! the dashboard never installs a pack.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -188,6 +189,52 @@ impl Checks {
     /// what there is.
     pub async fn check_now(&self, http: &reqwest::Client, asked: bool) -> bool {
         self.check_with(asked, || latest(http, &self.api)).await
+    }
+
+    /// Look for the latest release now ([`Self::check_now`]), and, when that
+    /// look is made rather than answered with the last, for the newer
+    /// releases of those of `packs` that came from one
+    /// ([`Self::check_packs`]): `None` where the gateway does not look
+    /// (`update_check = false`). What a look that fails found before stays.
+    pub async fn check_now_with_packs(
+        &self,
+        http: &reqwest::Client,
+        asked: bool,
+        packs: Option<&crate::packs::Installed>,
+    ) -> bool {
+        self.check_with_packs(
+            asked,
+            packs,
+            || latest(http, &self.api),
+            move |repository| async move {
+                latest(http, &pack_api(&repository))
+                    .await
+                    .map(|found| found.tag)
+            },
+        )
+        .await
+    }
+
+    /// [`Self::check_now_with_packs`], asking `fetch` for the latest release
+    /// and `fetch_pack` for each pack repository's latest tag.
+    async fn check_with_packs<F, Fut, P, PFut>(
+        &self,
+        asked: bool,
+        packs: Option<&crate::packs::Installed>,
+        fetch: F,
+        fetch_pack: P,
+    ) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<Latest>>,
+        P: Fn(String) -> PFut,
+        PFut: Future<Output = anyhow::Result<String>>,
+    {
+        let cached = self.check_with(asked, fetch).await;
+        if let Some(packs) = packs.filter(|_| !cached) {
+            self.check_packs_with(packs, fetch_pack).await;
+        }
+        cached
     }
 
     /// [`Self::check_now`], asking `fetch`.
@@ -554,6 +601,82 @@ mod tests {
                 .pack_newer("amplimit/lanting-pack-video", "0.1.0")
                 .as_deref(),
             Some("v0.3.0")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_look_asked_for_looks_for_the_packs_too_unless_it_is_answered_with_the_last() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let checks = Checks::at(String::new());
+        let installed = packs();
+        let looked = AtomicUsize::new(0);
+        let fetch_pack = |_repository: String| {
+            looked.fetch_add(1, Relaxed);
+            async { Ok::<_, anyhow::Error>("v0.2.0".to_string()) }
+        };
+        let cached = checks
+            .check_with_packs(
+                true,
+                Some(&installed),
+                || async { Ok::<_, anyhow::Error>(release("v999.0.0", "")) },
+                &fetch_pack,
+            )
+            .await;
+        assert!(!cached);
+        assert_eq!(looked.load(Relaxed), 2, "the packs from releases");
+        assert_eq!(
+            checks
+                .pack_newer("amplimit/lanting-pack-browser", "0.1.0")
+                .as_deref(),
+            Some("v0.2.0")
+        );
+
+        // Asked again a moment later: answered with what was found, and
+        // the packs are not looked for again either.
+        let cached = checks
+            .check_with_packs(
+                true,
+                Some(&installed),
+                || async { Ok::<_, anyhow::Error>(release("v999.0.1", "")) },
+                &fetch_pack,
+            )
+            .await;
+        assert!(cached);
+        assert_eq!(looked.load(Relaxed), 2);
+
+        // Later, a look that fails keeps what was found.
+        tokio::time::advance(ASKED_EVERY).await;
+        let cached = checks
+            .check_with_packs(
+                true,
+                Some(&installed),
+                || async { Ok::<_, anyhow::Error>(release("v999.0.1", "")) },
+                |_| async { Err::<String, _>(anyhow::anyhow!("GitHub answered 403")) },
+            )
+            .await;
+        assert!(!cached);
+        assert_eq!(
+            checks
+                .pack_newer("amplimit/lanting-pack-browser", "0.1.0")
+                .as_deref(),
+            Some("v0.2.0")
+        );
+
+        // With `update_check = false`, the packs are not looked for.
+        let off = Checks::at(String::new());
+        let cached = off
+            .check_with_packs(
+                true,
+                None,
+                || async { Ok::<_, anyhow::Error>(release("v999.0.0", "")) },
+                &fetch_pack,
+            )
+            .await;
+        assert!(!cached);
+        assert_eq!(looked.load(Relaxed), 2);
+        assert_eq!(
+            off.pack_newer("amplimit/lanting-pack-browser", "0.1.0"),
+            None
         );
     }
 
