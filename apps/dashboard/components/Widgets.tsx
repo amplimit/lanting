@@ -68,8 +68,10 @@ export function CopyButton({ text, label }: { text: string; label: string }) {
   );
 }
 
-/** Shell commands to run on the server, one a line, each to copy. */
-export function Commands({ lines, label }: { lines: string[]; label?: string }) {
+/** Shell commands to run on the server, one a line, each to copy, and all
+ * at once unless `all` is false: lines that are alternatives (update or
+ * remove) are not one script to paste. */
+export function Commands({ lines, label, all = true }: { lines: string[]; label?: string; all?: boolean }) {
   const t = useTranslations("widgets.copy");
   const [copied, copy] = useCopy();
   return (
@@ -82,17 +84,19 @@ export function Commands({ lines, label }: { lines: string[]; label?: string }) 
           </li>
         ))}
       </ol>
-      <div className="commands-foot">
-        <button
-          type="button"
-          className="copy-button"
-          data-copied={copied || undefined}
-          onClick={(e) => void copy(lines.join("\n"), e.currentTarget)}
-        >
-          {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-          {copied ? t("copied") : t("all")}
-        </button>
-      </div>
+      {all && (
+        <div className="commands-foot">
+          <button
+            type="button"
+            className="copy-button"
+            data-copied={copied || undefined}
+            onClick={(e) => void copy(lines.join("\n"), e.currentTarget)}
+          >
+            {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+            {copied ? t("copied") : t("all")}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -239,7 +239,7 @@ function Pack({
           <p className="mb-1 mt-2 text-xs" style={muted}>
             {t("server.body")}
           </p>
-          <Commands lines={updateLines} />
+          <Commands lines={updateLines} all={false} />
         </Fold>
       </div>
     </section>
@@ -559,7 +559,7 @@ function Installing() {
       <p className="mb-2 text-sm" style={muted}>
         {t.rich("install.signed", { code })}
       </p>
-      <Commands lines={lines} label={t("install.commandsLabel")} />
+      <Commands lines={lines} label={t("install.commandsLabel")} all={false} />
     </section>
   );
 }
