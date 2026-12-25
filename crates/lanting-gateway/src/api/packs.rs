@@ -47,7 +47,8 @@ use axum::Json;
 use axum::extract::{Path, State};
 use chrono::{DateTime, Utc};
 use lanting_core::pack::{
-    Description, InstalledPack, PackLimits, PackSetting, PackSource, SettingValue, Signature,
+    Description, InstalledPack, PackLimits, PackSetting, PackSource, PackTmpfs, SettingValue,
+    Signature,
 };
 use lanting_core::{AgentId, McpServerConfig, Policy, ResourceLimits, UserId};
 use lanting_db::repo::agents::{self as repo, Agent};
@@ -160,11 +161,19 @@ pub struct PackView {
     /// Every agent's sandbox has them, whether the pack is enabled for it
     /// or not.
     pub mounts: Vec<String>,
+    /// The tmpfs mounts it asks for in every agent's sandbox; config.toml's
+    /// `[[tmpfs_mounts]]` wins at the same path.
+    pub tmpfs: Vec<PackTmpfs>,
     pub mcp_servers: Vec<ServerView>,
     pub settings: Vec<SettingView>,
     /// Why a settings file could not be read.
     pub settings_problems: Vec<String>,
     pub agents: Vec<AgentUsing>,
+    /// A newer release of the pack, as its tag, that the gateway's daily
+    /// look found (not with `update_check = false`, nor for a pack
+    /// installed from a file): `lanting pack update` installs it, on the
+    /// host.
+    pub newer: Option<String>,
 }
 
 /// A pack enabled for agents that is not installed any more: it gives them
@@ -337,6 +346,9 @@ async fn view(state: &AppState) -> Result<PacksView, ApiError> {
     .map_err(joined)?;
     for view in &mut views {
         view.agents = using.remove(&view.name).unwrap_or_default();
+        if let PackSource::Release { repository, .. } = &view.source {
+            view.newer = state.upgrade.checks.pack_newer(repository, &view.version);
+        }
     }
     Ok(PacksView {
         packs: views,
@@ -362,6 +374,7 @@ fn pack_view(host: &packs::Packs, record: &InstalledPack) -> PackView {
         limits: manifest.limits,
         skills: manifest.skills.clone(),
         mounts: manifest.mounts.iter().map(|m| m.path.clone()).collect(),
+        tmpfs: manifest.tmpfs.clone(),
         mcp_servers: manifest
             .mcp_servers
             .iter()
@@ -380,6 +393,7 @@ fn pack_view(host: &packs::Packs, record: &InstalledPack) -> PackView {
             .collect(),
         settings_problems,
         agents: Vec::new(),
+        newer: None,
     }
 }
 
@@ -2405,6 +2419,122 @@ mod tests {
         let session = resolved(&s, &agent, true).await;
         assert_eq!(names(&session), ["demo-chats", "demo-files"]);
         assert!(!session.mcp_servers["demo-chats"].chats);
+    }
+
+    #[tokio::test]
+    async fn the_packs_page_says_which_newer_release_the_daily_look_found() {
+        let s = setup(false).await;
+        let newer = |s: &Setup| {
+            let state = s.state.clone();
+            let operator = s.operator.clone();
+            async move {
+                let Json(page) = list(State(state), operator).await.expect("list");
+                page.packs[0].newer.clone()
+            }
+        };
+        assert_eq!(newer(&s).await, None, "not looked for yet");
+        let records = s.state.mounts.packs.snapshot();
+        s.state
+            .upgrade
+            .checks
+            .check_packs_with_found(&records, "v0.2.0")
+            .await;
+        assert_eq!(newer(&s).await.as_deref(), Some("v0.2.0"));
+        s.state
+            .upgrade
+            .checks
+            .check_packs_with_found(&records, "v0.1.0")
+            .await;
+        assert_eq!(newer(&s).await, None, "the one installed");
+
+        // A pack from a file is not looked for, whatever a release says.
+        let mut record = installed(&demo());
+        record.source = PackSource::File {
+            path: "/root/demo.tar.gz".into(),
+        };
+        s.host.install("demo", &record.text().expect("record"));
+        assert!(s.state.mounts.packs.reload());
+        s.state
+            .upgrade
+            .checks
+            .check_packs_with_found(&records, "v0.3.0")
+            .await;
+        assert_eq!(newer(&s).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_agent_s_mcp_settings_list_the_servers_its_packs_give_it() {
+        let s = setup(false).await;
+        let (_, role) = role_for(&s.state, s.operator.id, |policy| {
+            policy.permissions.can_use_mcp = true;
+        })
+        .await;
+        let agent = agent_of_user(&s.state, s.operator.id, None).await;
+        let mcp = |s: &Setup| {
+            let state = s.state.clone();
+            let operator = s.operator.clone();
+            let id = agent.id.to_string();
+            async move {
+                let Json(view) = crate::api::mcp::get(State(state), operator, Path(id))
+                    .await
+                    .expect("mcp");
+                view
+            }
+        };
+        assert!(mcp(&s).await.packs.is_empty(), "no pack enabled");
+
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("enabled");
+        assert!(done.changed);
+        let view = mcp(&s).await;
+        assert!(
+            view.servers.is_empty(),
+            "the pack's are not the agent's own"
+        );
+        let listed: Vec<(&str, &str, bool, bool)> = view
+            .packs
+            .iter()
+            .map(|p| (p.name.as_str(), p.pack.as_str(), p.chats, p.own))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("demo-chats", "demo", true, false),
+                ("demo-files", "demo", false, false)
+            ]
+        );
+        assert!(
+            view.packs.iter().all(|p| p.off.is_none()),
+            "{:?}",
+            view.packs
+        );
+
+        // The owner's role given a server of the same name, run otherwise:
+        // said beside the pack's.
+        let db = &s.state.db;
+        let mut policy = roles::find_by_id(db, role).await.unwrap().unwrap().policy;
+        policy.mcp_servers = HashMap::from([("demo-files".to_string(), otherwise("demo-files"))]);
+        roles::set_policy(db, role, &policy).await.expect("policy");
+        let view = mcp(&s).await;
+        let files = view
+            .packs
+            .iter()
+            .find(|p| p.name == "demo-files")
+            .expect("listed");
+        assert!(
+            files
+                .off
+                .as_deref()
+                .is_some_and(|why| why.contains("runs in its place")),
+            "{:?}",
+            files.off
+        );
+
+        // Removed from the host: none.
+        std::fs::remove_file(s.host.dir().join("demo.toml")).expect("rm");
+        assert!(s.state.mounts.packs.reload());
+        assert!(mcp(&s).await.packs.is_empty());
     }
 
     #[tokio::test]

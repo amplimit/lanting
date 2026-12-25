@@ -75,6 +75,26 @@ pub struct McpView {
     /// host: `allowed`, `ask` (through the egress proxy, which asks the
     /// owner), `blocked` or `none` (no network access).
     pub reach: BTreeMap<String, String>,
+    /// The MCP servers of the packs the gateway's operator enabled for the
+    /// agent (issue #520), which are not among `servers` and are not
+    /// edited here.
+    pub packs: Vec<PackServerView>,
+}
+
+/// An MCP server a pack enabled for the agent gives it.
+#[derive(Debug, Serialize)]
+pub struct PackServerView {
+    pub name: String,
+    pub pack: String,
+    /// It would like the owner's chats, which only an entry of its name in
+    /// the agent's own `servers` gives it.
+    pub chats: bool,
+    /// The agent's own `servers` have an entry of its name: that entry is
+    /// the one that runs, as written there.
+    pub own: bool,
+    /// Why it does not run, as the agent's policy is resolved now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -86,13 +106,37 @@ pub struct RemoteView {
 
 async fn view(state: &AppState, agent: &lanting_db::repo::agents::Agent) -> McpView {
     let (can_use_mcp, servers) = read_mcp_from_config(&agent.config);
-    let policy =
-        crate::policy_resolver::for_session(&state.db, agent, state.trusted_proxies.is_some())
-            .await;
+    // As a session's is, by the packs installed now.
+    let installed = state.mounts.packs.snapshot();
+    let policy = crate::policy_resolver::resolve(
+        &state.db,
+        agent,
+        state.trusted_proxies.is_some(),
+        Some(&*installed),
+    )
+    .await;
     let own = crate::secrets::own_mcp_servers(&agent.config, &policy);
     let operator =
         !crate::policy_resolver::clamps(&state.db, agent.owner_id, state.trusted_proxies.is_some())
             .await;
+    let packs = crate::api::packs::enabled_of(&agent.config)
+        .into_keys()
+        .filter_map(|pack| installed.get(&pack).map(|record| (pack, record)))
+        .flat_map(|(pack, record)| {
+            record
+                .manifest
+                .mcp_servers
+                .iter()
+                .map(|(name, server)| PackServerView {
+                    name: name.clone(),
+                    pack: pack.clone(),
+                    chats: server.chats,
+                    own: servers.contains_key(name),
+                    off: crate::api::packs::why_off(&policy, &own, name, server, !operator),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let mut refused = BTreeMap::new();
     for (name, server) in &servers {
         let why = if let Some(why) = crate::policy_resolver::operator_refuses(server, operator) {
@@ -159,6 +203,7 @@ async fn view(state: &AppState, agent: &lanting_db::repo::agents::Agent) -> McpV
         oauth: state.secrets.oauth().status(agent.id).await,
         refused,
         reach,
+        packs,
     }
 }
 
