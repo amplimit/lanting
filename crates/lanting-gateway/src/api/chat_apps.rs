@@ -3346,7 +3346,7 @@ mod tests {
             json!({"kind": "bad_id", "max": 64})
         );
 
-        create(
+        let _ = create(
             State(f.state.clone()),
             f.operator.clone(),
             token_shown(),
