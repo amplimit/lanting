@@ -102,4 +102,4 @@ Report a vulnerability privately, through GitHub's private vulnerability reporti
 | [GHSA-7vpq-r87r-87h5](https://github.com/amplimit/lanting/security/advisories/GHSA-7vpq-r87r-87h5) | High | 2026-11-11 | up to 0.1.0 | 0.1.1 | The identity header was accepted from any address |
 | [GHSA-59wp-jv6c-7xcj](https://github.com/amplimit/lanting/security/advisories/GHSA-59wp-jv6c-7xcj) | Medium | 2026-11-11 | up to 0.1.0 | 0.1.1 | The agent runtime escaped its cgroup limits |
 
-Releases are built by GitHub Actions and published with a SHA-256 checksum for each archive, which the installer and `lanting update` check. The checksum shows that a download is whole; releases are not signed.
+Releases are built by GitHub Actions and published with a SHA-256 checksum for each archive, which the installer and `lanting update` check. The checksum shows that a download is whole; Lanting's own releases are not signed. The releases of packs and chat app adapters that `lanting pack` and `lanting channel` install are signed with minisign and verified with the release key `lanting` ships (since 0.4.4), which shows that a file is the one the holder of the key signed.
