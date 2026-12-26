@@ -53,7 +53,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Real-IP $remote_addr;
         # 客户端是否经由 TLS 连接，供聊天应用的适配器判断：在这里设置，
-        # 覆盖客户端或 CDN 发来的值，不要原样转发。
+        # 覆盖客户端或 CDN 发来的值，从不原样转发。
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 1h;
     }
@@ -173,7 +173,7 @@ location / {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Real-IP $remote_addr;
     # 客户端是否经由 TLS 连接，供聊天应用的适配器判断：在这里设置，
-    # 覆盖客户端或 CDN 发来的值，不要原样转发。
+    # 覆盖客户端或 CDN 发来的值，从不原样转发。
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_pass http://127.0.0.1:3000;
 }
