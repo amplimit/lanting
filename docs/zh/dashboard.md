@@ -70,6 +70,11 @@ Dashboard 的 **settings** 页面可开启或关闭它并写入 config.toml（�
 
 运维者的 **能力包** 页面（`/packs`）列出服务器上已安装的能力包、它们的设置（在这里编辑），以及为之启用了各能力包的 Agent；Agent 的设置页有一个 **能力包** 面板，运维者在这里为该 Agent 启用或停用能力包，并先看到将要发生的变化。能力包在服务器上用 `sudo lanting pack` 安装、升级和移除，从不在 Dashboard 上进行：页面给出这些命令。见[在仪表盘上](packs.md#on-the-dashboard)。
 
+<a id="chat-apps"></a>
+## 聊天应用
+
+运维者的**聊天应用**页面（`/chat-apps`）用来接入 Agent 在其中回复的 Telegram、Lark / 飞书和 Discord 机器人：用凭证添加一个，选择它的 Agent 和谁能给它发消息，网关就会运行它的适配器。密钥只输入一次，此后不再显示，只能替换。适配器在服务器上用 `sudo lanting channel install <kind>` 安装，从不在仪表盘上安装：缺少适配器时页面会给出这条命令。见[在仪表盘上](channels.md#chat-apps-on-the-dashboard)。
+
 <a id="updating-and-backing-up"></a>
 ## 升级与备份
 

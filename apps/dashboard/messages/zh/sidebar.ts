@@ -20,6 +20,7 @@ const sidebar = {
   media: "媒体",
   skills: "技能",
   packs: "能力包",
+  chatApps: "聊天应用",
   credentials: "凭据",
   usage: "用量",
   requests: "请求",

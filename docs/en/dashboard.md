@@ -68,6 +68,10 @@ The dashboard's **settings** page turns it on or off and writes it to config.tom
 
 The operator's **packs** page (`/packs`) shows the capability packs installed on the server, their settings, which are edited there, and the agents each is enabled for; an agent's settings page has a **packs** sheet, where the operator enables and disables them for that agent, seeing first what will change. Packs are installed, updated and removed on the server with `sudo lanting pack`, never from the dashboard: the page gives the commands. See [On the dashboard](packs.md#on-the-dashboard).
 
+## Chat apps
+
+The operator's **chat apps** page (`/chat-apps`) connects the Telegram, Lark / Feishu and Discord bots agents answer in: add one with its credentials, pick its agent and who may write to it, and the gateway runs its adapter. Secrets are typed once and never shown again, only replaced. Adapters are installed on the server with `sudo lanting channel install <kind>`, never from the dashboard: the page gives the command where one is missing. See [On the dashboard](channels.md#chat-apps-on-the-dashboard).
+
 ## Updating and backing up
 
 The gateway's operator can update Lanting and back it up from the dashboard, under **update** and **backups** on the settings page; nobody else sees them. `update_from_dashboard = false` in config.toml turns that off, and `backups_kept` (5 by default) says how many backups are kept; both apply at once, without a restart. The dashboard shows the setting but cannot change it.

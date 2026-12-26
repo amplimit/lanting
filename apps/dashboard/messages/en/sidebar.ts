@@ -19,6 +19,7 @@ const sidebar = {
   media: "media",
   skills: "skills",
   packs: "packs",
+  chatApps: "chat apps",
   credentials: "credentials",
   usage: "usage",
   requests: "requests",

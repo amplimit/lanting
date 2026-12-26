@@ -99,6 +99,22 @@ pub enum ApiError {
     /// (`refusal`, beside `error`).
     #[error("{}", refused_text(.0))]
     PackRefused(Box<packs::Refused>),
+
+    /// A chat app, or a change to one, refused (issue #519): 400 or 409, as
+    /// its `status` says, with why in words a client may put in its own
+    /// (`refusal`, beside `error`).
+    #[error("{}", chat_app_refused_text(.0))]
+    ChatAppRefused(Box<chat_apps::Refused>),
+}
+
+/// How a chat app refused is said: as `BadRequest` or `Conflict` would say
+/// it.
+fn chat_app_refused_text(refused: &chat_apps::Refused) -> String {
+    if refused.status == 409 {
+        format!("conflict: {}", refused.error)
+    } else {
+        format!("bad request: {}", refused.error)
+    }
 }
 
 /// How a pack refused for an agent is said: as `Forbidden` or `Conflict`
@@ -155,6 +171,18 @@ impl IntoResponse for ApiError {
                     StatusCode::FORBIDDEN
                 } else {
                     StatusCode::CONFLICT
+                };
+                return (
+                    status,
+                    Json(json!({ "error": self.to_string(), "refusal": refused })),
+                )
+                    .into_response();
+            }
+            Self::ChatAppRefused(refused) => {
+                let status = if refused.status == 409 {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_REQUEST
                 };
                 return (
                     status,

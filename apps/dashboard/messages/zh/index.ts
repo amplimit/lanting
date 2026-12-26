@@ -1,5 +1,6 @@
 import type { Dictionary } from "@/messages";
 import audit from "./audit";
+import chatApps from "./chatApps";
 import common from "./common";
 import errors from "./errors";
 import sidebar from "./sidebar";
@@ -26,6 +27,7 @@ import widgets from "./widgets";
 
 const zh = {
   audit,
+  chatApps,
   common,
   errors,
   sidebar,

@@ -21,6 +21,7 @@ import {
   Image as ImageIcon,
   Inbox,
   ListChecks,
+  MessagesSquare,
   KeyRound,
   Package,
   LogOut,
@@ -431,6 +432,9 @@ function Bar() {
           <SidebarLink href="/skills" pathname={pathname} icon={BookOpen} label={t("skills")} narrow={narrow} />
           {me?.operator && (
             <SidebarLink href="/packs" pathname={pathname} icon={Package} label={t("packs")} narrow={narrow} />
+          )}
+          {me?.operator && (
+            <SidebarLink href="/chat-apps" pathname={pathname} icon={MessagesSquare} label={t("chatApps")} narrow={narrow} />
           )}
           <SidebarLink href="/credentials" pathname={pathname} icon={KeyRound} label={t("credentials")} narrow={narrow} />
           <SidebarLink href="/usage" pathname={pathname} icon={BarChart3} label={t("usage")} narrow={narrow} />
