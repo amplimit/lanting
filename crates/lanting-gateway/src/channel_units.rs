@@ -517,6 +517,21 @@ pub struct UnitView {
     pub cannot_run: Option<CannotRun>,
 }
 
+/// Whether the gateway can run a kind's adapters, as the API shows it: so
+/// the operator knows before connecting a chat app of the kind.
+#[derive(Debug, Clone, Serialize)]
+pub struct KindView {
+    pub kind: String,
+    /// systemd said how the kind is; when it did not, nothing is told of it.
+    pub known: bool,
+    /// Why the gateway cannot run its adapters, and what to do.
+    pub cannot_run: Option<CannotRun>,
+}
+
+/// The account of the instance asked of to tell how a kind is: no chat
+/// app's, as an id starts with a letter or a digit.
+const PROBE: &str = "_";
+
 /// The adapters the gateway runs.
 #[derive(Debug)]
 pub struct Units {
@@ -989,6 +1004,35 @@ impl Units {
             errors,
             shown,
         };
+    }
+
+    /// Whether the gateway can run the adapters of `kinds`, as systemd says
+    /// now of an instance of each that no chat app has.
+    pub async fn kinds(&self, kinds: &[&str]) -> Vec<KindView> {
+        if let Some(reason) = self.host {
+            return kinds
+                .iter()
+                .map(|kind| KindView {
+                    kind: (*kind).to_string(),
+                    known: true,
+                    cannot_run: Some(CannotRun::of_host(reason)),
+                })
+                .collect();
+        }
+        let names: Vec<String> = kinds.iter().map(|kind| unit_name(kind, PROBE)).collect();
+        let shown = self.show_each(&names).await;
+        kinds
+            .iter()
+            .zip(&names)
+            .map(|(kind, unit)| {
+                let now = shown.get(unit);
+                KindView {
+                    kind: (*kind).to_string(),
+                    known: now.is_some(),
+                    cannot_run: now.and_then(|now| self.kind_check(kind, Some(now))),
+                }
+            })
+            .collect()
     }
 
     /// How the instances of `keys` are now, as the API shows them; `wanted`
@@ -1640,6 +1684,70 @@ pub(crate) mod tests {
             .await;
         assert_eq!(verbs(&script), [format!("start {unit}")]);
         assert!(units.runs(&key));
+    }
+
+    #[tokio::test]
+    async fn each_kind_says_whether_its_adapter_can_run_before_any_chat_app_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = adapter_binary(dir.path());
+        let systemd = Arc::new(Mutex::new(Systemd {
+            installed: vec!["telegram".into()],
+            binary: binary.clone(),
+            ..Systemd::default()
+        }));
+        let script = scripted(Arc::clone(&systemd));
+        let units = running(Arc::clone(&script), Arc::new(ProcFs), dir.path());
+        let kinds = units.kinds(&["telegram", "lark"]).await;
+        assert_eq!(kinds.len(), 2);
+        assert_eq!(kinds[0].kind, "telegram");
+        assert!(kinds[0].known && kinds[0].cannot_run.is_none(), "{kinds:?}");
+        assert_eq!(kinds[1].kind, "lark");
+        let why = kinds[1].cannot_run.clone().expect("not installed");
+        assert_eq!(why.reason, Reason::NotInstalled);
+        assert_eq!(
+            why.run.as_deref(),
+            Some("sudo lanting channel install lark")
+        );
+        // Asked of an instance no chat app can have, and nothing started.
+        assert!(verbs(&script).is_empty(), "{:?}", verbs(&script));
+        let asked: Vec<String> = script
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, args)| args.clone())
+            .filter(|a| a.ends_with(".service"))
+            .collect();
+        assert_eq!(
+            asked,
+            [unit_name("telegram", PROBE), unit_name("lark", PROBE)]
+        );
+
+        // Its binary anyone's to change: the command that installs it again.
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let kinds = units.kinds(&["telegram"]).await;
+        let why = kinds[0].cannot_run.clone().expect("unsafe");
+        assert_eq!(why.reason, Reason::BinaryUnsafe);
+        assert_eq!(
+            why.run.as_deref(),
+            Some("sudo lanting channel install telegram")
+        );
+
+        // systemd says nothing: nothing is told of it.
+        let probe = unit_name("telegram", PROBE);
+        systemd.lock().unwrap().unanswered.insert(probe);
+        let kinds = units.kinds(&["telegram"]).await;
+        assert!(
+            !kinds[0].known && kinds[0].cannot_run.is_none(),
+            "{kinds:?}"
+        );
+
+        // A gateway that runs no adapter says why, for every kind.
+        let idle = Units::idle();
+        for view in idle.kinds(&["telegram", "discord"]).await {
+            assert!(view.known);
+            assert_eq!(view.cannot_run.map(|why| why.reason), Some(Reason::NotRoot));
+        }
     }
 
     #[tokio::test]

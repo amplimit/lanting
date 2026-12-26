@@ -34,7 +34,7 @@ use crate::api::ApiError;
 use crate::audit;
 use crate::auth::AuthedUser;
 use crate::channel_router::{self, AccountKey, ChannelTables};
-use crate::channel_units::UnitView;
+use crate::channel_units::{KindView, UnitView};
 use crate::config::{ChannelAccount, DmPolicy, GroupPolicy};
 
 const WHAT: &str = "chat apps";
@@ -72,13 +72,18 @@ pub struct Kind {
 #[derive(Debug, Serialize)]
 pub struct Setting {
     pub name: &'static str,
+    /// A new chat app needs it, and one that has it keeps it; one made
+    /// before it was needed runs without it until it is set.
     pub required: bool,
-    /// The values it takes; empty, any text.
+    /// The values it takes; empty, any text. None is taken for the one
+    /// left out: the operator chooses.
     pub choices: &'static [&'static str],
 }
 
 /// The kinds a chat app can be. Lark and Feishu take events over the long
-/// connection, which needs no public address.
+/// connection, which needs no public address. Which of the two a Lark app
+/// is of, `domain`, is chosen by the operator: one of the wrong one is
+/// refused by the platform as an unknown app.
 pub const KINDS: &[Kind] = &[
     Kind {
         kind: "telegram",
@@ -95,7 +100,7 @@ pub const KINDS: &[Kind] = &[
             },
             Setting {
                 name: "domain",
-                required: false,
+                required: true,
                 choices: &["lark", "feishu"],
             },
         ],
@@ -108,6 +113,104 @@ pub const KINDS: &[Kind] = &[
     },
 ];
 
+/// Why a chat app, or a change to one, is refused, for a client to say in
+/// its own words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Reason {
+    /// 400: a chat app is one of `kinds`.
+    UnknownKind { kinds: Vec<&'static str> },
+    /// 400: an id is 1 to `max` lowercase letters, digits, `-` and `_`,
+    /// starting with a letter or a digit.
+    BadId { max: usize },
+    /// 400: the adapter's unit name for the id, each `-` written as
+    /// `\x2d`, is longer than the `max` bytes systemd takes.
+    IdTooLong { max: usize },
+    /// 400: `field` lists more than `max` ids.
+    TooMany { field: &'static str, max: usize },
+    /// 400: an id in `field` is empty, longer than `max` characters or
+    /// holds a control character.
+    BadListed { field: &'static str, max: usize },
+    /// 400: `bot_username` is more than `max` letters, digits and `_`.
+    BadBotUsername { max: usize },
+    /// 400: `settings` is not an object.
+    SettingsNotObject,
+    /// 400: a secret given among the settings, named, never echoed.
+    SecretInSettings { field: String },
+    /// 400: the kind has no setting `field`.
+    UnknownSetting { field: String },
+    /// 400: the setting `field` is not text.
+    SettingNotText { field: String },
+    /// 400: the setting `field` is empty, longer than `max` characters or
+    /// holds a control character.
+    BadSetting { field: String, max: usize },
+    /// 400: the setting `field` is one of `choices`.
+    NotAChoice {
+        field: String,
+        choices: &'static [&'static str],
+    },
+    /// 400: the kind needs the setting `field`.
+    SettingMissing { field: &'static str },
+    /// 400: `agent_id` is not an agent's id.
+    BadAgent,
+    /// 400: no agent has the id `agent_id`.
+    NoAgent,
+    /// 400: the gateway has no key to keep secrets with: `LANTING_AGE_KEY`.
+    NoKey,
+    /// 400: the kind's secrets are `secrets`.
+    UnknownSecret { secrets: &'static [&'static str] },
+    /// 400: the secret `field` is empty, longer than `max` bytes or holds a
+    /// control character.
+    BadSecret { field: &'static str, max: usize },
+    /// 409: config.toml has the account: it is config.toml's.
+    InConfig,
+    /// 409: of config.toml's account, only `dm_policy` and `group_policy`
+    /// change here.
+    ConfigPoliciesOnly,
+    /// 409: an account of config.toml lets its adapter in with the
+    /// credential `credential`, the chat app's adapter token.
+    ConfigUsesToken { credential: String },
+    /// 409: there is a chat app of that kind and id already.
+    Exists,
+    /// 409: the chat app has a policy this version does not know: it can
+    /// only be removed.
+    UnknownPolicy,
+    /// 409: the chat app changed since it was read.
+    Changed,
+    /// 409: the gateway runs the chat app's adapter, and gives the adapter
+    /// token to it alone.
+    TokenNotShown,
+}
+
+/// A chat app, or a change to one, refused: as the API answers it, under
+/// `refusal`, beside `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Refused {
+    /// 400 or 409.
+    pub status: u16,
+    /// Why, in English, as the API says it.
+    pub error: String,
+    pub reason: Reason,
+}
+
+/// A request refused as one that cannot be (400).
+fn bad(reason: Reason, error: String) -> ApiError {
+    ApiError::ChatAppRefused(Box::new(Refused {
+        status: 400,
+        error,
+        reason,
+    }))
+}
+
+/// A request refused as the chat app is now (409).
+fn conflict(reason: Reason, error: String) -> ApiError {
+    ApiError::ChatAppRefused(Box::new(Refused {
+        status: 409,
+        error,
+        reason,
+    }))
+}
+
 /// Whether a chat app can be of the kind `channel`.
 #[must_use]
 pub fn is_kind(channel: &str) -> bool {
@@ -116,10 +219,9 @@ pub fn is_kind(channel: &str) -> bool {
 
 fn kind_of(channel: &str) -> Result<&'static Kind, ApiError> {
     KINDS.iter().find(|k| k.kind == channel).ok_or_else(|| {
-        ApiError::BadRequest(format!(
-            "a chat app is one of {}",
-            KINDS.iter().map(|k| k.kind).collect::<Vec<_>>().join(", ")
-        ))
+        let kinds: Vec<&'static str> = KINDS.iter().map(|k| k.kind).collect();
+        let error = format!("a chat app is one of {}", kinds.join(", "));
+        bad(Reason::UnknownKind { kinds }, error)
     })
 }
 
@@ -139,12 +241,15 @@ fn secret_name(account_id: &str, field: &str) -> String {
 }
 
 fn check_id(kind: &str, id: &str) -> Result<(), ApiError> {
-    if crate::channel_units::unit_name(kind, id).len() > crate::channel_units::UNIT_NAME_MAX {
-        return Err(ApiError::BadRequest(format!(
-            "with each `-` written as `\\x2d`, the adapter's unit name for this id is longer than \
-             the {} bytes systemd takes: use fewer `-`",
-            crate::channel_units::UNIT_NAME_MAX
-        )));
+    let max = crate::channel_units::UNIT_NAME_MAX;
+    if crate::channel_units::unit_name(kind, id).len() > max {
+        return Err(bad(
+            Reason::IdTooLong { max },
+            format!(
+                "with each `-` written as `\\x2d`, the adapter's unit name for this id is longer \
+                 than the {max} bytes systemd takes: use fewer `-`"
+            ),
+        ));
     }
     let fits = !id.is_empty()
         && id.chars().count() <= MAX_ID_CHARS
@@ -155,28 +260,45 @@ fn check_id(kind: &str, id: &str) -> Result<(), ApiError> {
     if fits {
         return Ok(());
     }
-    Err(ApiError::BadRequest(format!(
-        "an account id is 1 to {MAX_ID_CHARS} lowercase letters, digits, `-` and `_`, starting \
-         with a letter or a digit"
-    )))
+    Err(bad(
+        Reason::BadId { max: MAX_ID_CHARS },
+        format!(
+            "an account id is 1 to {MAX_ID_CHARS} lowercase letters, digits, `-` and `_`, \
+             starting with a letter or a digit"
+        ),
+    ))
 }
 
-fn check_list(name: &str, list: Vec<String>) -> Result<Vec<String>, ApiError> {
+fn check_list(field: &'static str, list: Vec<String>) -> Result<Vec<String>, ApiError> {
     if list.len() > MAX_LISTED {
-        return Err(ApiError::BadRequest(format!(
-            "{name} lists at most {MAX_LISTED} ids"
-        )));
+        return Err(bad(
+            Reason::TooMany {
+                field,
+                max: MAX_LISTED,
+            },
+            format!("{field} lists at most {MAX_LISTED} ids"),
+        ));
     }
     let list: Vec<String> = list.into_iter().map(|s| s.trim().to_string()).collect();
     if list.iter().any(|s| {
         s.is_empty() || s.chars().count() > MAX_LISTED_CHARS || s.chars().any(char::is_control)
     }) {
-        return Err(ApiError::BadRequest(format!(
-            "each id in {name} is 1 to {MAX_LISTED_CHARS} characters, without control characters"
-        )));
+        return Err(bad(
+            Reason::BadListed {
+                field,
+                max: MAX_LISTED_CHARS,
+            },
+            format!(
+                "each id in {field} is 1 to {MAX_LISTED_CHARS} characters, without control \
+                 characters"
+            ),
+        ));
     }
     Ok(list)
 }
+
+/// Characters of a bot's username.
+const MAX_BOT_USERNAME_CHARS: usize = 64;
 
 fn check_bot_username(name: Option<String>) -> Result<Option<String>, ApiError> {
     let Some(name) = name.map(|n| n.trim().trim_start_matches('@').to_string()) else {
@@ -185,65 +307,88 @@ fn check_bot_username(name: Option<String>) -> Result<Option<String>, ApiError> 
     if name.is_empty() {
         return Ok(None);
     }
-    if name.chars().count() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(ApiError::BadRequest(
-            "bot_username is up to 64 letters, digits and `_`".into(),
+    if name.chars().count() > MAX_BOT_USERNAME_CHARS
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(bad(
+            Reason::BadBotUsername {
+                max: MAX_BOT_USERNAME_CHARS,
+            },
+            format!("bot_username is up to {MAX_BOT_USERNAME_CHARS} letters, digits and `_`"),
         ));
     }
     Ok(Some(name))
 }
 
 /// `settings` of a `kind` chat app, checked: only its fields that are not
-/// secret. A secret given here is refused by name, never echoed.
-fn check_settings(kind: &Kind, settings: Value) -> Result<Value, ApiError> {
+/// secret. A secret given here is refused by name, never echoed. A setting
+/// the kind requires is refused missing, unless `was`, the settings of the
+/// chat app changed, lacks it too: one made before it was required keeps
+/// running as it did until it is set.
+fn check_settings(kind: &Kind, settings: Value, was: Option<&Value>) -> Result<Value, ApiError> {
     let Value::Object(given) = settings else {
-        return Err(ApiError::BadRequest(
+        return Err(bad(
+            Reason::SettingsNotObject,
             "settings is an object of the platform's fields".into(),
         ));
     };
     let mut kept = serde_json::Map::new();
     for (name, value) in given {
         if kind.secrets.contains(&name.as_str()) {
-            return Err(ApiError::BadRequest(format!(
+            let error = format!(
                 "{name} is a secret: set it with PUT /settings/chat-apps/{}/<account>/secrets/{name}",
                 kind.kind
-            )));
+            );
+            return Err(bad(Reason::SecretInSettings { field: name }, error));
         }
         let Some(setting) = kind.settings.iter().find(|s| s.name == name) else {
-            return Err(ApiError::BadRequest(format!(
-                "a {} chat app has no setting {name:?}",
-                kind.kind
-            )));
+            let error = format!("a {} chat app has no setting {name:?}", kind.kind);
+            return Err(bad(Reason::UnknownSetting { field: name }, error));
         };
         let Value::String(text) = value else {
-            return Err(ApiError::BadRequest(format!("{name} is text")));
+            let error = format!("{name} is text");
+            return Err(bad(Reason::SettingNotText { field: name }, error));
         };
         let text = text.trim().to_string();
         if text.is_empty()
             || text.chars().count() > MAX_SETTING_CHARS
             || text.chars().any(char::is_control)
         {
-            return Err(ApiError::BadRequest(format!(
+            let error = format!(
                 "{name} is 1 to {MAX_SETTING_CHARS} characters, without control characters"
-            )));
+            );
+            return Err(bad(
+                Reason::BadSetting {
+                    field: name,
+                    max: MAX_SETTING_CHARS,
+                },
+                error,
+            ));
         }
         if !setting.choices.is_empty() && !setting.choices.contains(&text.as_str()) {
-            return Err(ApiError::BadRequest(format!(
-                "{name} is one of {}",
-                setting.choices.join(", ")
-            )));
+            let error = format!("{name} is one of {}", setting.choices.join(", "));
+            return Err(bad(
+                Reason::NotAChoice {
+                    field: name,
+                    choices: setting.choices,
+                },
+                error,
+            ));
         }
         kept.insert(name, Value::String(text));
     }
+    let had = |name: &str| was.is_none_or(|was| was.get(name).is_some());
     if let Some(missing) = kind
         .settings
         .iter()
-        .find(|s| s.required && !kept.contains_key(s.name))
+        .find(|s| s.required && !kept.contains_key(s.name) && had(s.name))
     {
-        return Err(ApiError::BadRequest(format!(
-            "a {} chat app needs {}",
-            kind.kind, missing.name
-        )));
+        return Err(bad(
+            Reason::SettingMissing {
+                field: missing.name,
+            },
+            format!("a {} chat app needs {}", kind.kind, missing.name),
+        ));
     }
     Ok(Value::Object(kept))
 }
@@ -254,16 +399,17 @@ async fn check_agent(state: &AppState, id: Option<&str>) -> Result<Option<AgentI
         return Ok(None);
     };
     let agent =
-        AgentId::from_str(id).map_err(|_| ApiError::BadRequest("invalid agent_id".into()))?;
+        AgentId::from_str(id).map_err(|_| bad(Reason::BadAgent, "invalid agent_id".into()))?;
     lanting_db::repo::agents::find_by_id(&state.db, agent)
         .await?
-        .ok_or_else(|| ApiError::BadRequest("agent_id names no agent".into()))?;
+        .ok_or_else(|| bad(Reason::NoAgent, "agent_id names no agent".into()))?;
     Ok(Some(agent))
 }
 
 fn keyring(state: &AppState) -> Result<&crate::keyring::KeyRing, ApiError> {
     state.keyring.as_ref().ok_or_else(|| {
-        ApiError::BadRequest(
+        bad(
+            Reason::NoKey,
             "credential encryption is not configured: set LANTING_AGE_KEY and restart the gateway"
                 .into(),
         )
@@ -369,25 +515,36 @@ fn config_uses_token(config: &ChannelTables, channel: &str, account_id: &str) ->
 async fn kept(state: &AppState, channel: &str, account_id: &str) -> Result<Kept, ApiError> {
     let config = state.channel_router.config();
     if config.account(channel, account_id).is_some() {
-        return Err(ApiError::Conflict(format!(
-            "config.toml has the account {channel}/{account_id}: it is config.toml's, and only \
-             its policies change here"
-        )));
+        return Err(conflict(
+            Reason::InConfig,
+            format!(
+                "config.toml has the account {channel}/{account_id}: it is config.toml's, and \
+                 only its policies change here"
+            ),
+        ));
     }
     if config_uses_token(&config, channel, account_id) {
-        return Err(ApiError::Conflict(format!(
-            "an account of config.toml lets its adapter in with the token of {channel}/\
-             {account_id}; change that in config.toml first"
-        )));
+        return Err(conflict(
+            Reason::ConfigUsesToken {
+                credential: channel_router::dashboard_token_ref(channel, account_id),
+            },
+            format!(
+                "an account of config.toml lets its adapter in with the token of {channel}/\
+                 {account_id}; change that in config.toml first"
+            ),
+        ));
     }
     let row = repo::find(&state.db, channel, account_id)
         .await?
         .ok_or(ApiError::NotFound)?;
     if channel_router::dashboard_account(&row).is_none() {
-        return Err(ApiError::Conflict(format!(
-            "the chat app {channel}/{account_id} has a policy this version does not know: it \
-             can only be removed"
-        )));
+        return Err(conflict(
+            Reason::UnknownPolicy,
+            format!(
+                "the chat app {channel}/{account_id} has a policy this version does not know: it \
+                 can only be removed"
+            ),
+        ));
     }
     Ok(row)
 }
@@ -856,7 +1013,43 @@ pub struct ChatAppView {
 #[derive(Debug, Serialize)]
 pub struct ChatAppsView {
     pub kinds: &'static [Kind],
+    /// Of each kind, whether the gateway can run its adapters, and what to
+    /// do when it cannot (install it, say).
+    pub adapters: Vec<KindView>,
+    /// The gateway has the key it keeps secrets with (`LANTING_AGE_KEY`):
+    /// without it no chat app is made, and none is sent its secrets.
+    pub secrets_key: bool,
+    /// The agents a chat app can be bound to: every agent of the gateway.
+    pub agents: Vec<AgentChoice>,
     pub accounts: Vec<ChatAppView>,
+}
+
+/// An agent a chat app can be bound to, and whose it is.
+#[derive(Debug, Serialize)]
+pub struct AgentChoice {
+    pub id: String,
+    pub name: String,
+    pub owner: Option<String>,
+}
+
+/// Every agent of the gateway, by owner and name.
+async fn agent_choices(state: &AppState) -> Result<Vec<AgentChoice>, ApiError> {
+    let owners: BTreeMap<String, String> = lanting_db::repo::users::list(&state.db)
+        .await?
+        .into_iter()
+        .map(|u| (u.id.to_string(), u.display_name))
+        .collect();
+    let mut agents: Vec<AgentChoice> = lanting_db::repo::agents::list_all(&state.db)
+        .await?
+        .into_iter()
+        .map(|a| AgentChoice {
+            id: a.id.to_string(),
+            owner: owners.get(&a.owner_id.to_string()).cloned(),
+            name: a.name,
+        })
+        .collect();
+    agents.sort_by(|a, b| (&a.owner, &a.name).cmp(&(&b.owner, &b.name)));
+    Ok(agents)
 }
 
 async fn config_view(
@@ -1016,8 +1209,12 @@ pub async fn list(
     accounts.sort_by(|a, b| {
         (&a.channel, &a.account_id, a.source).cmp(&(&b.channel, &b.account_id, b.source))
     });
+    let kinds: Vec<&str> = KINDS.iter().map(|k| k.kind).collect();
     Ok(Json(ChatAppsView {
         kinds: KINDS,
+        adapters: state.channel_units.kinds(&kinds).await,
+        secrets_key: state.keyring.is_some(),
+        agents: agent_choices(&state).await?,
         accounts,
     }))
 }
@@ -1096,11 +1293,14 @@ async fn may_show_token(
     show: &ShowToken,
 ) -> Result<(), ApiError> {
     if show.show_token && state.channel_units.may_run(key).await {
-        return Err(ApiError::Conflict(format!(
-            "the gateway runs the adapter of {}/{} itself and gives it its adapter token: it is \
-             not shown",
-            key.channel, key.account_id
-        )));
+        return Err(conflict(
+            Reason::TokenNotShown,
+            format!(
+                "the gateway runs the adapter of {}/{} itself and gives it its adapter token: it \
+                 is not shown",
+                key.channel, key.account_id
+            ),
+        ));
     }
     Ok(())
 }
@@ -1125,7 +1325,7 @@ pub async fn create(
         allow_groups: check_list("allow_groups", req.allow_groups)?,
         admins: check_list("admins", req.admins)?,
         bot_username: check_bot_username(req.bot_username)?,
-        settings: check_settings(kind, req.settings.unwrap_or_else(|| json!({})))?,
+        settings: check_settings(kind, req.settings.unwrap_or_else(|| json!({})), None)?,
         paused: false,
     };
     keyring(&state)?;
@@ -1133,16 +1333,18 @@ pub async fn create(
     let _changing = state.channel_router.changing().await;
     let config = state.channel_router.config();
     if config.account(channel, account_id).is_some() {
-        return Err(ApiError::Conflict(format!(
-            "config.toml has the account {channel}/{account_id} already"
-        )));
+        return Err(conflict(
+            Reason::InConfig,
+            format!("config.toml has the account {channel}/{account_id} already"),
+        ));
     }
     if config_uses_token(&config, channel, account_id) {
-        return Err(ApiError::Conflict(format!(
-            "an account of config.toml lets its adapter in with the credential \
-             {}; give the chat app another id",
-            channel_router::dashboard_token_ref(channel, account_id)
-        )));
+        let credential = channel_router::dashboard_token_ref(channel, account_id);
+        let error = format!(
+            "an account of config.toml lets its adapter in with the credential {credential}; give \
+             the chat app another id"
+        );
+        return Err(conflict(Reason::ConfigUsesToken { credential }, error));
     }
     let token = new_token()?;
     let sealed = seal(&state, token.as_bytes()).await?;
@@ -1175,9 +1377,10 @@ pub async fn create(
     )
     .await
     .map_err(|e| match e {
-        DbError::Conflict(_) => ApiError::Conflict(format!(
-            "there is a chat app {channel}/{account_id} already"
-        )),
+        DbError::Conflict(_) => conflict(
+            Reason::Exists,
+            format!("there is a chat app {channel}/{account_id} already"),
+        ),
         other => other.into(),
     })?;
     forget(&state, &removed);
@@ -1264,7 +1467,8 @@ pub async fn update(
     let _changing = state.channel_router.changing().await;
     let row = kept(&state, &channel, &account_id).await?;
     if req.revision.is_some_and(|r| r != row.revision) {
-        return Err(ApiError::Conflict(
+        return Err(conflict(
+            Reason::Changed,
             "the chat app changed since it was read; read it again".into(),
         ));
     }
@@ -1292,7 +1496,7 @@ pub async fn update(
         fields.bot_username = check_bot_username(name)?;
     }
     if let Some(settings) = req.settings {
-        fields.settings = check_settings(kind, settings)?;
+        fields.settings = check_settings(kind, settings, Some(&was.settings))?;
     }
     let changed = changed_fields(&was, &fields);
     if changed.is_empty() {
@@ -1384,10 +1588,13 @@ async fn config_policies(
         || bot_username.is_some()
         || settings.is_some()
     {
-        return Err(ApiError::Conflict(format!(
-            "config.toml has the account {channel}/{account_id}: only its dm_policy and \
-             group_policy change here; change the rest in config.toml"
-        )));
+        return Err(conflict(
+            Reason::ConfigPoliciesOnly,
+            format!(
+                "config.toml has the account {channel}/{account_id}: only its dm_policy and \
+                 group_policy change here; change the rest in config.toml"
+            ),
+        ));
     }
     let change = crate::api::channel::PolicyChange {
         channel: channel.to_string(),
@@ -1430,7 +1637,10 @@ pub(crate) async fn set_policy(
     let _changing = state.channel_router.changing().await;
     let row = kept(state, &key.channel, &key.account_id).await?;
     let app = channel_router::dashboard_account(&row).ok_or_else(|| {
-        ApiError::Conflict("the chat app has a policy this gateway does not know".into())
+        conflict(
+            Reason::UnknownPolicy,
+            "the chat app has a policy this gateway does not know".into(),
+        )
     })?;
     let was = (app.account.dm_policy, app.account.group_policy);
     if dm_policy.is_none_or(|p| p == was.0) && group_policy.is_none_or(|p| p == was.1) {
@@ -1583,17 +1793,26 @@ pub async fn set_secret(
     user.must_operate(WHAT)?;
     let kind = kind_of(&channel)?;
     let Some(field) = kind.secrets.iter().copied().find(|f| *f == field) else {
-        return Err(ApiError::BadRequest(format!(
-            "a {} chat app's secrets are {}",
-            kind.kind,
-            kind.secrets.join(", ")
-        )));
+        return Err(bad(
+            Reason::UnknownSecret {
+                secrets: kind.secrets,
+            },
+            format!(
+                "a {} chat app's secrets are {}",
+                kind.kind,
+                kind.secrets.join(", ")
+            ),
+        ));
     };
     let value = req.value.trim();
     if value.is_empty() || value.len() > MAX_SECRET_BYTES || value.chars().any(char::is_control) {
-        return Err(ApiError::BadRequest(format!(
-            "{field} is 1 to {MAX_SECRET_BYTES} bytes, without control characters"
-        )));
+        return Err(bad(
+            Reason::BadSecret {
+                field,
+                max: MAX_SECRET_BYTES,
+            },
+            format!("{field} is 1 to {MAX_SECRET_BYTES} bytes, without control characters"),
+        ));
     }
     let _changing = state.channel_router.changing().await;
     kept(&state, &channel, &account_id).await?;
@@ -2155,7 +2374,7 @@ mod tests {
                 Json(same)
             )
             .await,
-            Err(ApiError::Conflict(_))
+            Err(ApiError::ChatAppRefused(r)) if r.status == 409
         ));
         // A chat app kept under the same name, as when config.toml gained
         // the account after: config.toml's runs, the database's is listed
@@ -2217,7 +2436,10 @@ mod tests {
             )
             .await,
         ] {
-            assert!(matches!(refused, Err(ApiError::Conflict(_))), "{refused:?}");
+            assert!(
+                matches!(&refused, Err(ApiError::ChatAppRefused(r)) if r.status == 409),
+                "{refused:?}"
+            );
         }
         assert!(matches!(
             regenerate_token(
@@ -2227,7 +2449,7 @@ mod tests {
                 token_shown()
             )
             .await,
-            Err(ApiError::Conflict(_))
+            Err(ApiError::ChatAppRefused(r)) if r.status == 409
         ));
 
         // Its policies are written to config.toml, as the agent's page does.
@@ -2724,7 +2946,10 @@ mod tests {
             .await
             .map(|_| ()),
         ] {
-            assert!(matches!(refused, Err(ApiError::Conflict(_))), "{refused:?}");
+            assert!(
+                matches!(&refused, Err(ApiError::ChatAppRefused(r)) if r.status == 409),
+                "{refused:?}"
+            );
         }
         delete(
             State(f.state.clone()),
@@ -2873,7 +3098,10 @@ mod tests {
                 attempt(|r| r.agent_id = Some(AgentId::new().to_string())).await,
             ),
         ] {
-            assert!(matches!(r, Err(ApiError::BadRequest(_))), "{why}: {r:?}");
+            assert!(
+                matches!(&r, Err(ApiError::ChatAppRefused(e)) if e.status == 400),
+                "{why}: {r:?}"
+            );
         }
         // A secret among the settings is refused by name, never echoed.
         let mut req = lark(None);
@@ -2886,10 +3114,17 @@ mod tests {
         )
         .await
         {
-            Err(ApiError::BadRequest(why)) => {
+            Err(ApiError::ChatAppRefused(refused)) => {
+                let why = &refused.error;
                 assert!(
                     why.contains("app_secret") && !why.contains(APP_SECRET),
                     "{why}"
+                );
+                assert_eq!(
+                    refused.reason,
+                    Reason::SecretInSettings {
+                        field: "app_secret".into()
+                    }
                 );
             }
             other => panic!("{other:?}"),
@@ -2914,7 +3149,7 @@ mod tests {
                 }),
             )
             .await,
-            Err(ApiError::BadRequest(_))
+            Err(ApiError::ChatAppRefused(r)) if r.status == 400
         ));
         // A change from a revision read before another is refused.
         assert!(matches!(
@@ -2929,7 +3164,7 @@ mod tests {
                 }),
             )
             .await,
-            Err(ApiError::Conflict(_))
+            Err(ApiError::ChatAppRefused(r)) if r.status == 409
         ));
     }
 
@@ -3005,6 +3240,292 @@ mod tests {
         assert!(read.len() <= channel_router::MAX_STATUS_ERROR_BYTES);
         assert!(read.len() + 2 > channel_router::MAX_STATUS_ERROR_BYTES);
         assert_eq!(status_error("short"), "short");
+    }
+
+    /// The reason `r` was refused for, and its status.
+    fn refusal<T>(r: Result<T, ApiError>) -> (u16, Reason) {
+        match r {
+            Err(ApiError::ChatAppRefused(refused)) => (refused.status, refused.reason),
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("not refused"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lark_app_is_made_only_with_lark_or_feishu_chosen() {
+        let f = fixture().await;
+        let mut req = lark(None);
+        req.settings = Some(json!({"app_id": "cli_a1"}));
+        let r = create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            token_shown(),
+            Json(req),
+        )
+        .await;
+        assert_eq!(
+            refusal(r),
+            (400, Reason::SettingMissing { field: "domain" })
+        );
+        assert!(repo::list(&f.state.db).await.expect("list").is_empty());
+        let domain = KINDS
+            .iter()
+            .flat_map(|k| k.settings)
+            .find(|s| s.name == "domain")
+            .expect("domain");
+        assert!(domain.required, "no default: the operator chooses");
+
+        // One made before it was required runs on without it, and its other
+        // settings still change; once chosen, it stays chosen.
+        let mut fields = row_fields(None, "allowlist");
+        fields.settings = json!({"app_id": "cli_old"});
+        keep_row(&f.state, "lark", "older", &fields).await;
+        let change = |settings: Value| {
+            update(
+                State(f.state.clone()),
+                f.operator.clone(),
+                path("lark", "older"),
+                Json(ChatAppChange {
+                    settings: Some(settings),
+                    ..Default::default()
+                }),
+            )
+        };
+        let Json(kept) = change(json!({"app_id": "cli_new"}))
+            .await
+            .expect("without a domain still");
+        assert_eq!(kept.settings, json!({"app_id": "cli_new"}));
+        let Json(chosen) = change(json!({"app_id": "cli_new", "domain": "feishu"}))
+            .await
+            .expect("chosen");
+        assert_eq!(chosen.settings["domain"], "feishu");
+        assert_eq!(
+            refusal(change(json!({"app_id": "cli_new"})).await),
+            (400, Reason::SettingMissing { field: "domain" })
+        );
+        assert_eq!(
+            refusal(change(json!({"app_id": "cli_new", "domain": "larksuite"})).await),
+            (
+                400,
+                Reason::NotAChoice {
+                    field: "domain".into(),
+                    choices: &["lark", "feishu"],
+                }
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_says_why_in_parts_a_client_can_say_in_its_own_words() {
+        let f = fixture().await;
+        let mut req = lark(None);
+        req.account_id = "Sales".into();
+        let e = create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            token_shown(),
+            Json(req),
+        )
+        .await
+        .expect_err("refused");
+        let response = axum::response::IntoResponse::into_response(e);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&body).expect("json");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("bad request: an account id is 1 to 64")),
+            "{body}"
+        );
+        assert_eq!(body["refusal"]["status"], 400);
+        assert_eq!(
+            body["refusal"]["reason"],
+            json!({"kind": "bad_id", "max": 64})
+        );
+
+        create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            token_shown(),
+            Json(lark(None)),
+        )
+        .await
+        .expect("create");
+        let e = create(
+            State(f.state.clone()),
+            f.operator.clone(),
+            token_shown(),
+            Json(lark(None)),
+        )
+        .await
+        .expect_err("there already");
+        let response = axum::response::IntoResponse::into_response(e);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(
+            body["error"],
+            "conflict: there is a chat app lark/sales already"
+        );
+        assert_eq!(body["refusal"]["reason"], json!({"kind": "exists"}));
+
+        // Each check says its own reason.
+        let secret = |field: &str, value: &str| {
+            set_secret(
+                State(f.state.clone()),
+                f.operator.clone(),
+                Path(("lark".into(), "sales".into(), field.into())),
+                Json(SecretValue {
+                    value: value.into(),
+                }),
+            )
+        };
+        assert_eq!(
+            refusal(secret("bot_token", "x").await),
+            (
+                400,
+                Reason::UnknownSecret {
+                    secrets: &["app_secret"]
+                }
+            )
+        );
+        assert_eq!(
+            refusal(secret("app_secret", " ").await),
+            (
+                400,
+                Reason::BadSecret {
+                    field: "app_secret",
+                    max: MAX_SECRET_BYTES
+                }
+            )
+        );
+        let change = |change: ChatAppChange| {
+            update(
+                State(f.state.clone()),
+                f.operator.clone(),
+                path("lark", "sales"),
+                Json(change),
+            )
+        };
+        assert_eq!(
+            refusal(
+                change(ChatAppChange {
+                    allow_from: Some(vec![String::new()]),
+                    ..Default::default()
+                })
+                .await
+            ),
+            (
+                400,
+                Reason::BadListed {
+                    field: "allow_from",
+                    max: MAX_LISTED_CHARS
+                }
+            )
+        );
+        assert_eq!(
+            refusal(
+                change(ChatAppChange {
+                    bot_username: Some(Some("not a name".into())),
+                    ..Default::default()
+                })
+                .await
+            ),
+            (400, Reason::BadBotUsername { max: 64 })
+        );
+        assert_eq!(
+            refusal(
+                change(ChatAppChange {
+                    agent_id: Some(Some("not-an-id".into())),
+                    ..Default::default()
+                })
+                .await
+            ),
+            (400, Reason::BadAgent)
+        );
+        assert_eq!(
+            refusal(
+                change(ChatAppChange {
+                    agent_id: Some(Some(AgentId::new().to_string())),
+                    ..Default::default()
+                })
+                .await
+            ),
+            (400, Reason::NoAgent)
+        );
+        assert_eq!(
+            refusal(
+                change(ChatAppChange {
+                    settings: Some(json!({"app_id": "a", "domain": "lark", "region": "eu"})),
+                    ..Default::default()
+                })
+                .await
+            ),
+            (
+                400,
+                Reason::UnknownSetting {
+                    field: "region".into()
+                }
+            )
+        );
+        assert_eq!(
+            refusal(
+                change(ChatAppChange {
+                    revision: Some(0),
+                    admins: Some(vec!["lark:ou_1".into()]),
+                    ..Default::default()
+                })
+                .await
+            ),
+            (409, Reason::Changed)
+        );
+
+        // Without the key secrets are kept with, nothing is made.
+        let mut state = f.state.clone();
+        state.keyring = None;
+        let mut req = lark(None);
+        req.account_id = "other".into();
+        assert_eq!(
+            refusal(create(State(state), f.operator.clone(), token_shown(), Json(req)).await),
+            (400, Reason::NoKey)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_list_says_what_the_page_needs_to_add_a_chat_app() {
+        let f = fixture().await;
+        let Json(all) = list(State(f.state.clone()), f.operator.clone())
+            .await
+            .expect("list");
+        assert!(all.secrets_key);
+        let kinds: Vec<&str> = all.adapters.iter().map(|a| a.kind.as_str()).collect();
+        assert_eq!(kinds, ["telegram", "lark", "discord"]);
+        // Tests run no adapter: each kind says why, as this gateway is not root.
+        for adapter in &all.adapters {
+            assert!(adapter.known);
+            assert_eq!(
+                adapter.cannot_run.as_ref().map(|why| why.reason),
+                Some(crate::channel_units::Reason::NotRoot)
+            );
+        }
+        let agent = f.agent.to_string();
+        let bound = all
+            .agents
+            .iter()
+            .find(|a| a.id == agent)
+            .expect("the agent is listed");
+        assert_eq!(bound.name, "bound");
+        assert!(bound.owner.is_some());
+
+        let mut state = f.state.clone();
+        state.keyring = None;
+        let Json(all) = list(State(state), f.operator.clone()).await.expect("list");
+        assert!(!all.secrets_key);
     }
 
     fn telegram() -> NewChatApp {
@@ -3096,7 +3617,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(refused, Err(ApiError::Conflict(_))),
+            matches!(&refused, Err(ApiError::ChatAppRefused(r)) if r.status == 409),
             "{:?}",
             refused.map(|_| ())
         );
@@ -3146,7 +3667,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(refused, Err(ApiError::Conflict(_))),
+            matches!(&refused, Err(ApiError::ChatAppRefused(r)) if r.status == 409),
             "{:?}",
             refused.map(|_| ())
         );
@@ -3730,7 +4251,7 @@ mod tests {
             change(
                 &f,
                 ChatAppChange {
-                    settings: Some(json!({"app_id": "cli_c3"})),
+                    settings: Some(json!({"app_id": "cli_c3", "domain": "lark"})),
                     ..Default::default()
                 },
             )
