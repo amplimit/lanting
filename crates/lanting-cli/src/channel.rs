@@ -138,7 +138,15 @@ struct Staged {
 struct Applied {
     restarted: Vec<String>,
     template_changed: bool,
+    /// The gateway's instances not restarted as the gateway is not running:
+    /// each starts on what is in place as it starts again.
+    waiting: Vec<String>,
 }
+
+/// How many times a restarted instance of the gateway's may be started
+/// again while it is watched, as it asks ([`update::TEMPFAIL`]) or as the
+/// gateway restarts it, without that being taken for a failure.
+const INSTANCE_RESTARTS: u32 = 2;
 
 /// The machine adapters are installed on: `/`, or in tests a directory
 /// standing in for it.
@@ -498,10 +506,19 @@ impl Machine {
     /// mode, which it must.
     fn stage(&self, kind: &str, fetched: &Fetched, host: &impl Host) -> anyhow::Result<Staged> {
         let name = adapter_name(kind);
+        // Beside the binaries, root's, rather than in a temporary directory
+        // anyone may write to or that may not let anything run.
+        let binaries = self.at(BINARY_DIR);
+        make_dir(&binaries, 0o755)?;
         let dir = tempfile::Builder::new()
-            .prefix("lanting-channel-")
-            .tempdir()
-            .context("making a directory to unpack into")?;
+            .prefix(&format!(".{name}-"))
+            .tempdir_in(&binaries)
+            .with_context(|| {
+                format!(
+                    "making a directory in {} to unpack into",
+                    binaries.display()
+                )
+            })?;
         // Nobody runs it from there.
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))?;
         update::unpack(&fetched.archive, dir.path(), &[name.as_str()])?;
@@ -532,10 +549,12 @@ impl Machine {
 
     /// Put the binary `staged` (when there is one) and, with `template`, the
     /// template this Lanting ships in place of `kind`'s, tell systemd, and
-    /// restart and watch those of `units` that run; when one does not come
-    /// up, put back the binary and the template there were and restart
-    /// them again. One whose run had connected to the gateway, when
-    /// `gateway_up`, must connect again.
+    /// restart and watch those of `units` that are active; when one does
+    /// not come up, put back the binary and the template there were and
+    /// restart them again. One whose run had connected to the gateway, when
+    /// `gateway_up`, must connect again. The gateway's instances are not
+    /// restarted while the gateway's unit is not active: without it they
+    /// cannot run, and each starts on what is in place as it starts again.
     async fn apply(
         &self,
         kind: &str,
@@ -549,12 +568,22 @@ impl Machine {
         let error = |e: anyhow::Error| format!("{e:#}");
         let name = adapter_name(kind);
         let dir = self.at(BINARY_DIR);
-        let mut running: Vec<(&str, bool)> = Vec::new();
+        let instances = self.instances(kind);
+        let gateway_runs = host.show(update::UNIT).state == "active";
+        let mut running: Vec<(&str, bool, bool)> = Vec::new();
+        let mut waiting = Vec::new();
         for unit in units {
+            let instance = instances.contains(unit);
+            if instance && !gateway_runs {
+                waiting.push(unit.clone());
+                continue;
+            }
+            // One starting, or started again and again by systemd, is
+            // left to start on what is in place.
             let shown = host.show(unit);
-            if update::unit_up(&shown.state) {
+            if shown.state == "active" {
                 let connect = gateway_up && host.logged(&shown.invocation, update::CONNECTED);
-                running.push((unit.as_str(), connect));
+                running.push((unit.as_str(), connect, instance));
             }
         }
         if staged.is_some() {
@@ -591,13 +620,27 @@ impl Machine {
         if swapped.is_none() && !template_changed {
             return Ok(Applied::default());
         }
+        // Watched as `watch` says; an instance may be started again as it
+        // asks, or as the gateway restarts it.
+        let watch_of = |instance: bool| {
+            if instance {
+                Watch {
+                    restarts: INSTANCE_RESTARTS,
+                    ..watch
+                }
+            } else {
+                watch
+            }
+        };
         let binary = dir.join(&name);
         let binary = binary.canonicalize().unwrap_or(binary);
         let mut restarted = Vec::new();
         let mut failure = None;
-        for (unit, connect) in &running {
+        for (unit, connect, instance) in &running {
             restarted.push((*unit).to_string());
-            if let Err(down) = update::restart_watched(host, unit, &binary, *connect, watch).await {
+            if let Err(down) =
+                update::restart_watched(host, unit, &binary, *connect, watch_of(*instance)).await
+            {
                 failure = Some(down.why);
                 break;
             }
@@ -606,6 +649,7 @@ impl Machine {
             return Ok(Applied {
                 restarted,
                 template_changed,
+                waiting,
             });
         };
         let mut why = put_back_binary(failure);
@@ -619,6 +663,7 @@ impl Machine {
         }
         let mut down = Vec::new();
         for unit in &restarted {
+            let watch = watch_of(instances.contains(unit));
             if update::restart_watched(host, unit, &binary, false, watch)
                 .await
                 .is_err()
@@ -766,6 +811,12 @@ impl Machine {
         );
         if !applied.restarted.is_empty() {
             println!("Restarted: {}.", applied.restarted.join(", "));
+        }
+        if !applied.waiting.is_empty() {
+            println!(
+                "The gateway is not running: {} start on it as they start again.",
+                applied.waiting.join(", ")
+            );
         }
         println!(
             "The gateway starts the adapter of each {kind} chat app it keeps within a minute: \
@@ -1305,10 +1356,13 @@ pub(crate) async fn update_step(
         Ok(applied) => applied,
         Err(why) => return failed(row, why),
     };
-    let mut said = if applied.restarted.is_empty() {
-        "installed; no instance of it runs".to_string()
-    } else {
+    let mut said = if !applied.restarted.is_empty() {
         "updated".to_string()
+    } else if !applied.waiting.is_empty() {
+        "installed; the gateway is not running: its instances start on it as they start again"
+            .to_string()
+    } else {
+        "installed; no instance of it runs".to_string()
     };
     if let Some(unverified) = unverified {
         said = format!("{said}; {unverified}");
@@ -1341,14 +1395,23 @@ mod tests {
     }
 
     /// systemd and the adapters as the tests say: the binary holds its
-    /// version as text; units in `up` run; those in `failing` do not come
-    /// up on a binary of version `bad`.
+    /// version as text; units in `up` run (the gateway's, `lanting`, among
+    /// them), those in `starting` are activating; those in `failing` do not
+    /// come up on a binary of version `bad`; those in `exits`, once
+    /// restarted, exit `exit_times` times with `exit`, each started again
+    /// by systemd.
     #[derive(Default)]
     struct Fake {
         binary: PathBuf,
         up: Vec<String>,
+        starting: Vec<String>,
         failing: Vec<String>,
         bad: Option<String>,
+        exits: Vec<String>,
+        exit: Option<i32>,
+        exit_times: u64,
+        /// Looks at a unit since it was last restarted.
+        shows: RefCell<u64>,
         restarted: RefCell<Vec<String>>,
         reloads: RefCell<u32>,
         execs: Vec<(String, PathBuf)>,
@@ -1398,24 +1461,40 @@ mod tests {
             let up = self.up.iter().any(|u| u == unit);
             let bad = self.bad.as_deref() == Some(self.installed().as_str())
                 && self.failing.iter().any(|u| u == unit);
+            let restarted = self.restarted.borrow().len();
+            // Every third look, it has exited and been started again.
+            let exited = if restarted > 0 && self.exits.iter().any(|u| u == unit) {
+                let mut shows = self.shows.borrow_mut();
+                *shows += 1;
+                (*shows / 3).min(self.exit_times)
+            } else {
+                0
+            };
             Shown {
-                state: if !up {
+                state: if self.starting.iter().any(|u| u == unit) {
+                    "activating"
+                } else if !up {
                     "inactive"
-                } else if bad && !self.restarted.borrow().is_empty() {
+                } else if bad && restarted > 0 {
                     "failed"
                 } else {
                     "active"
                 }
                 .into(),
-                restarts: 0,
-                invocation: format!("{:032x}", self.restarted.borrow().len()),
+                restarts: exited,
+                invocation: format!("{restarted:016x}{exited:016x}"),
                 pid: 42,
             }
         }
 
         fn restart(&self, unit: &str) -> anyhow::Result<u64> {
             self.restarted.borrow_mut().push(unit.to_string());
+            *self.shows.borrow_mut() = 0;
             Ok(0)
+        }
+
+        fn exit_status(&self, unit: &str, _invocation: &str) -> Option<i32> {
+            self.exit.filter(|_| self.exits.iter().any(|u| u == unit))
         }
 
         fn logged(&self, _invocation: &str, _line: &str) -> bool {
@@ -1436,6 +1515,7 @@ mod tests {
         settle: Duration::ZERO,
         within: Duration::from_millis(30),
         poll: Duration::from_millis(1),
+        restarts: 0,
     };
 
     /// The archive of `kind`'s adapter whose binary says `version`.
@@ -1866,7 +1946,11 @@ mod tests {
         installed_at(&machine, &fake, "telegram", "0.4.0").await;
         let up = instance(&machine, "telegram", "eu-bot");
         let paused = instance(&machine, "telegram", "sales");
-        fake.up = vec![up.clone(), "lanting-channel-telegram@other.service".into()];
+        fake.up = vec![
+            up.clone(),
+            "lanting-channel-telegram@other.service".into(),
+            update::UNIT.into(),
+        ];
         assert_eq!(up, "lanting-channel-telegram@eu\\x2dbot.service");
         assert_eq!(machine.instances("telegram"), vec![up.clone(), paused]);
 
@@ -1907,7 +1991,7 @@ mod tests {
         // The template there is an older one: it is put back too.
         std::fs::write(machine.template("telegram"), "[Unit]\n").unwrap();
         let unit = instance(&machine, "telegram", "eu");
-        fake.up = vec![unit.clone()];
+        fake.up = vec![unit.clone(), update::UNIT.into()];
         fake.failing = vec![unit.clone()];
         fake.bad = Some("0.4.2".into());
         let file = file_of(dir.path(), "b.tar.gz", &archive_of("telegram", "0.4.2"));
@@ -1939,6 +2023,117 @@ mod tests {
         assert_eq!(*fake.reloads.borrow(), 3, "installed, updated, put back");
     }
 
+    /// `kind`'s adapter at `version` installed, then `next` staged and put
+    /// in place over it, restarting the gateway's instance of `fake` as
+    /// `fake` says: what that did, and the instance.
+    async fn applied_with(
+        dir: &Path,
+        fake: impl FnOnce(&mut Fake, &str),
+    ) -> (Result<Applied, String>, Fake, String) {
+        let machine = machine_in(dir, &[]);
+        let mut host = Fake::on(&machine, "telegram");
+        installed_at(&machine, &host, "telegram", "0.4.0").await;
+        let unit = instance(&machine, "telegram", "eu");
+        host.up = vec![unit.clone(), update::UNIT.into()];
+        fake(&mut host, &unit);
+        host.restarted.borrow_mut().clear();
+        let file = file_of(dir, "b.tar.gz", &archive_of("telegram", "0.4.2"));
+        let fetched = machine.read_file(&file).unwrap();
+        let staged = machine.stage("telegram", &fetched, &host).unwrap();
+        let units = machine.units("telegram", &[]);
+        let watch = Watch {
+            settle: Duration::from_millis(20),
+            within: Duration::from_secs(2),
+            poll: Duration::from_millis(1),
+            restarts: 0,
+        };
+        let applied = machine
+            .apply(
+                "telegram",
+                Some(staged.dir.path()),
+                true,
+                &units,
+                false,
+                &host,
+                watch,
+            )
+            .await;
+        (applied, host, unit)
+    }
+
+    #[tokio::test]
+    async fn an_instance_that_asks_to_be_started_again_is_watched_on_its_next_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (applied, fake, unit) = applied_with(dir.path(), |fake, unit| {
+            fake.exits = vec![unit.to_string()];
+            fake.exit = Some(update::TEMPFAIL);
+            fake.exit_times = 1;
+        })
+        .await;
+        let applied = applied.expect("exit 75 is the adapter's own");
+        assert_eq!(applied.restarted, vec![unit.clone()]);
+        assert_eq!(fake.installed(), "0.4.2");
+        assert_eq!(*fake.restarted.borrow(), vec![unit]);
+
+        // Not more than twice in a row.
+        let dir = tempfile::tempdir().unwrap();
+        let (applied, fake, _) = applied_with(dir.path(), |fake, unit| {
+            fake.exits = vec![unit.to_string()];
+            fake.exit = Some(update::TEMPFAIL);
+            fake.exit_times = 10;
+        })
+        .await;
+        let err = applied.unwrap_err();
+        assert!(
+            err.contains("exited with status 75 and systemd restarted it")
+                && err.contains("the adapter before is back"),
+            "{err}"
+        );
+        assert_eq!(fake.installed(), "0.4.0");
+
+        // Any other exit is a failure.
+        let dir = tempfile::tempdir().unwrap();
+        let (applied, fake, _) = applied_with(dir.path(), |fake, unit| {
+            fake.exits = vec![unit.to_string()];
+            fake.exit = Some(1);
+            fake.exit_times = 1;
+        })
+        .await;
+        let err = applied.unwrap_err();
+        assert!(
+            err.contains("exited with status 1 and systemd restarted it"),
+            "{err}"
+        );
+        assert_eq!(fake.installed(), "0.4.0");
+    }
+
+    #[tokio::test]
+    async fn instances_are_not_restarted_while_the_gateway_or_they_are_not_running() {
+        // The gateway is stopped: its instance starts on the new binary as
+        // it starts again; nothing is put back.
+        let dir = tempfile::tempdir().unwrap();
+        let (applied, fake, unit) = applied_with(dir.path(), |fake, unit| {
+            fake.up = vec![unit.to_string()];
+        })
+        .await;
+        let applied = applied.expect("installed");
+        assert!(fake.restarted.borrow().is_empty());
+        assert_eq!(applied.waiting, vec![unit]);
+        assert_eq!(fake.installed(), "0.4.2");
+
+        // The gateway runs, but the instance is starting (systemd starting
+        // it again and again, say): left to start on the new binary.
+        let dir = tempfile::tempdir().unwrap();
+        let (applied, fake, _) = applied_with(dir.path(), |fake, unit| {
+            fake.starting = vec![unit.to_string()];
+        })
+        .await;
+        let applied = applied.expect("installed");
+        assert!(fake.restarted.borrow().is_empty());
+        assert!(applied.restarted.is_empty() && applied.waiting.is_empty());
+        assert_eq!(fake.installed(), "0.4.2");
+    }
+
     #[tokio::test]
     async fn the_template_is_brought_up_to_date_and_what_runs_on_it_restarted() {
         let dir = tempfile::tempdir().unwrap();
@@ -1946,7 +2141,7 @@ mod tests {
         let mut fake = Fake::on(&machine, "lark");
         installed_at(&machine, &fake, "lark", "0.4.0").await;
         let unit = instance(&machine, "lark", "a");
-        fake.up = vec![unit.clone()];
+        fake.up = vec![unit.clone(), update::UNIT.into()];
         templates(&machine, &fake).await.unwrap();
         assert!(fake.restarted.borrow().is_empty(), "nothing changed");
         std::fs::write(machine.template("lark"), "[Unit]\n").unwrap();
@@ -2064,7 +2259,7 @@ mod tests {
         .await
         .unwrap();
         let unit = instance(&machine, "telegram", "eu");
-        fake.up = vec![unit.clone(), "legacy.service".into()];
+        fake.up = vec![unit.clone(), "legacy.service".into(), update::UNIT.into()];
         let step = |http: reqwest::Client, github: Github| {
             let (machine, fake) = (&machine, &fake);
             async move {

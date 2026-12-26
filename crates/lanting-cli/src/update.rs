@@ -42,7 +42,7 @@ pub const BINARIES: [&str; 4] = [
 ];
 
 /// The systemd unit the gateway runs as.
-const UNIT: &str = "lanting";
+pub(crate) const UNIT: &str = "lanting";
 
 /// How long the restarted gateway may take to answer as the new release
 /// while systemd still runs it (migrating a large database takes a while).
@@ -125,19 +125,28 @@ const RELEASE_DIR: &str = "/usr/local/bin";
 
 /// How long a restarted adapter is watched: it must stay active for
 /// `settle`, and, if the one before it had connected to the gateway, have
-/// connected within `within`.
+/// connected within `within`. Up to `restarts` times, a run that ended as
+/// the adapter asks to be started again ([`TEMPFAIL`]), or that someone
+/// else restarted, is not taken for a failure: the next run is watched.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Watch {
     pub(crate) settle: Duration,
     pub(crate) within: Duration,
     pub(crate) poll: Duration,
+    pub(crate) restarts: u32,
 }
 
 pub(crate) const WATCH: Watch = Watch {
     settle: Duration::from_secs(5),
     within: Duration::from_secs(60),
     poll: Duration::from_secs(1),
+    restarts: 0,
 };
+
+/// The exit status with which a managed adapter asks to be started again
+/// (`EX_TEMPFAIL`): a secret it was sent changed, and it cannot apply it in
+/// place.
+pub(crate) const TEMPFAIL: i32 = 75;
 
 /// Whether `name` is one of the release's binaries: `lanting` or `lanting-…`.
 fn a_binary(name: &str) -> bool {
@@ -2107,6 +2116,10 @@ pub(crate) trait Host {
     fn version(&self, binary: &Path, unprivileged: bool) -> Option<String>;
     /// What `binary --capabilities` prints, as nobody, when it exits 0.
     fn capabilities(&self, binary: &Path) -> Option<String>;
+    /// The status the main process of the run `invocation` of `unit`
+    /// exited with, as systemd logged it; `None` when it did not exit (was
+    /// killed by a signal) or that cannot be told.
+    fn exit_status(&self, unit: &str, invocation: &str) -> Option<i32>;
     /// What the unit runs.
     fn exec(&self, unit: &str) -> Exec;
     /// The unit as it is now.
@@ -2130,49 +2143,157 @@ const NOBODY: u32 = 65534;
 #[derive(Debug)]
 pub(crate) struct System;
 
+/// How long a binary asked what it is (`--version`, `--capabilities`) may
+/// take: one that does not know what it is asked could start running.
+const ASKED_WITHIN: Duration = Duration::from_secs(10);
+
+/// How many bytes a binary asked what it is may print.
+const ASKED_BYTES: usize = 64 * 1024;
+
+/// The `PATH` a binary asked what it is gets, and nothing else of the
+/// environment.
+const ASKED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 /// What `binary arg` prints, and whether it exited 0; as nobody, when
-/// `unprivileged`. `None` when it does not run, or runs on for 10 seconds.
-fn printed(binary: &Path, arg: &str, unprivileged: bool) -> Option<(bool, String)> {
+/// `unprivileged`. It runs from `/`, with [`ASKED_PATH`] alone of the
+/// environment, in a process group of its own, which is killed once it
+/// exits or `within` is up: nothing it started is left running, or holds
+/// its output open. `None` when it does not run, is still running after
+/// `within`, or prints more than `cap` bytes.
+fn printed(
+    binary: &Path,
+    arg: &str,
+    unprivileged: bool,
+    within: Duration,
+    cap: usize,
+) -> Option<(bool, String)> {
+    use std::os::unix::process::CommandExt as _;
     let mut command = std::process::Command::new(binary);
     command
         .arg(arg)
+        .env_clear()
+        .env("PATH", ASKED_PATH)
+        .current_dir("/")
+        .process_group(0)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     // SAFETY: geteuid has no preconditions and cannot fail.
     if unprivileged && unsafe { libc::geteuid() } == 0 {
-        use std::os::unix::process::CommandExt as _;
         command.uid(NOBODY).gid(NOBODY);
     }
+    let deadline = Instant::now() + within;
     let mut child = command.spawn().ok()?;
-    // One that does not know `arg` could start running instead.
-    let started = Instant::now();
+    // Its group, made for it by process_group(0): the group's id is its pid.
+    let group = libc::pid_t::try_from(child.id()).ok();
+    let end = |child: &mut std::process::Child| {
+        if let Some(group) = group {
+            // SAFETY: killpg has no preconditions; the group is the
+            // child's own. One that is gone already is ESRCH.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        end(&mut child);
+        return None;
+    };
+    // Read apart, so that a full pipe does not keep it from exiting, and
+    // so that output held open is not waited for past the deadline.
+    let (send, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+        let done = stdout.take(limit).read_to_end(&mut out).map(|_| out);
+        let _ = send.send(done);
+    });
     let status = loop {
-        match child.try_wait().ok()? {
-            Some(status) => break status,
-            None if started.elapsed() > Duration::from_secs(10) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
             }
-            None => std::thread::sleep(Duration::from_millis(50)),
+            _ => break None,
         }
     };
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    Some((status.success(), out))
+    end(&mut child);
+    let status = status?;
+    let left = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(100));
+    let out = read.recv_timeout(left).ok()?.ok()?;
+    if out.len() > cap {
+        return None;
+    }
+    Some((status.success(), String::from_utf8_lossy(&out).into_owned()))
+}
+
+/// The exit status in what `journalctl -o export` prints of a unit's run:
+/// its `EXIT_STATUS` when the main process exited (`EXIT_CODE=exited`),
+/// else the one its message gives (`code=exited, status=75/TEMPFAIL`), of
+/// the last entry that says one.
+pub(crate) fn exit_status_in(export: &str) -> Option<i32> {
+    let mut status = None;
+    let mut code: Option<&str> = None;
+    let mut field_status: Option<i32> = None;
+    let mut message: Option<i32> = None;
+    let mut entry_done = |code: Option<&str>, field: Option<i32>, message: Option<i32>| {
+        let said = match (code, field) {
+            (Some("exited"), Some(field)) => Some(field),
+            (Some(_), _) => None,
+            (None, _) => message,
+        };
+        if said.is_some() || code.is_some() {
+            status = said;
+        }
+    };
+    for line in export.lines() {
+        if line.is_empty() {
+            entry_done(code.take(), field_status.take(), message.take());
+        } else if let Some(value) = line.strip_prefix("EXIT_CODE=") {
+            code = Some(value);
+        } else if let Some(value) = line.strip_prefix("EXIT_STATUS=") {
+            field_status = value.trim().parse().ok();
+        } else if let Some(text) = line.strip_prefix("MESSAGE=") {
+            if let Some(rest) = text.split("code=exited, status=").nth(1) {
+                message = rest
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|digits| digits.parse().ok());
+            }
+        }
+    }
+    entry_done(code, field_status, message);
+    status
 }
 
 impl Host for System {
     fn version(&self, binary: &Path, unprivileged: bool) -> Option<String> {
-        version_in(&printed(binary, "--version", unprivileged)?.1)
+        version_in(&printed(binary, "--version", unprivileged, ASKED_WITHIN, ASKED_BYTES)?.1)
     }
 
     fn capabilities(&self, binary: &Path) -> Option<String> {
-        match printed(binary, "--capabilities", true)? {
+        match printed(binary, "--capabilities", true, ASKED_WITHIN, ASKED_BYTES)? {
             (true, out) => Some(out),
             (false, _) => None,
         }
+    }
+
+    fn exit_status(&self, unit: &str, invocation: &str) -> Option<i32> {
+        if invocation.is_empty() || !invocation.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        // What systemd itself logged of that run.
+        let out = std::process::Command::new("journalctl")
+            .args(["-o", "export", "--no-pager", "_PID=1"])
+            .arg(format!("UNIT={unit}"))
+            .arg(format!("INVOCATION_ID={invocation}"))
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        exit_status_in(&String::from_utf8_lossy(&out.stdout))
     }
 
     fn exec(&self, unit: &str) -> Exec {
@@ -2281,7 +2402,10 @@ impl From<String> for Down {
 /// Restart `unit` and watch it: after `watch.settle` it must be active,
 /// running `binary`, without systemd having restarted it, and with
 /// `connect`, have logged that it connected to the gateway, within
-/// `watch.within`.
+/// `watch.within`. Up to `watch.restarts` times, a run that exited with
+/// [`TEMPFAIL`] and was started again by systemd, or that someone else
+/// restarted (systemd counts no restart of its own), is let go: the next
+/// run is watched as the first was.
 pub(crate) async fn restart_watched(
     host: &impl Host,
     unit: &str,
@@ -2289,9 +2413,10 @@ pub(crate) async fn restart_watched(
     connect: bool,
     watch: Watch,
 ) -> Result<(), Down> {
-    let before = host.restart(unit).map_err(|e| format!("{e:#}"))?;
-    let started = Instant::now();
+    let mut before = host.restart(unit).map_err(|e| format!("{e:#}"))?;
+    let mut started = Instant::now();
     let mut invocation: Option<String> = None;
+    let mut let_go = 0;
     loop {
         let now = host.show(unit);
         if !now.state.is_empty() && !unit_up(&now.state) {
@@ -2300,8 +2425,30 @@ pub(crate) async fn restart_watched(
         let rerun = invocation
             .as_ref()
             .is_some_and(|first| !now.invocation.is_empty() && *first != now.invocation);
-        if now.restarts > before || rerun {
-            return Err(format!("{unit} exited and systemd restarted it").into());
+        let by_systemd = now.restarts > before;
+        if by_systemd || rerun {
+            let status = invocation
+                .as_deref()
+                .filter(|_| by_systemd)
+                .and_then(|previous| host.exit_status(unit, previous));
+            // A run is told apart only once its invocation was seen.
+            let asked = invocation.is_some() && (!by_systemd || status == Some(TEMPFAIL));
+            if !asked || let_go >= watch.restarts {
+                return Err(match status {
+                    Some(status) if by_systemd => {
+                        format!("{unit} exited with status {status} and systemd restarted it")
+                    }
+                    _ if by_systemd => format!("{unit} exited and systemd restarted it"),
+                    _ => format!("{unit} was restarted again while it was watched"),
+                }
+                .into());
+            }
+            let_go += 1;
+            before = now.restarts;
+            invocation = (!now.invocation.is_empty()).then(|| now.invocation.clone());
+            started = Instant::now();
+            tokio::time::sleep(watch.poll).await;
+            continue;
         }
         if invocation.is_none() && !now.invocation.is_empty() {
             invocation = Some(now.invocation.clone());
@@ -4213,6 +4360,10 @@ mod tests {
             None
         }
 
+        fn exit_status(&self, _unit: &str, _invocation: &str) -> Option<i32> {
+            None
+        }
+
         fn exec(&self, unit: &str) -> Exec {
             self.execs.iter().find(|(u, ..)| *u == unit).map_or_else(
                 Exec::default,
@@ -4311,10 +4462,101 @@ mod tests {
     const DELETED: u32 = 44;
     const OLDER: u32 = 45;
 
+    /// `/bin/sh` running the script `body`, kept at `dir/name`: as a binary
+    /// is asked what it is, with the script's path as what it is asked.
+    fn shell(dir: &Path, name: &str, body: &str) -> (PathBuf, String) {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+        (PathBuf::from("/bin/sh"), path.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn a_binary_asked_what_it_is_runs_alone_from_the_root_and_is_cut_short() {
+        let dir = tempfile::tempdir().unwrap();
+        // From /, with PATH alone of the environment.
+        let (sh, says) = shell(dir.path(), "says", "echo \"x 1.2.3 ${HOME:-none} $(pwd)\"");
+        assert_eq!(
+            printed(&sh, &says, false, ASKED_WITHIN, ASKED_BYTES),
+            Some((true, "x 1.2.3 none /\n".to_string()))
+        );
+        let (sh, fails) = shell(dir.path(), "fails", "echo nope; exit 2");
+        assert_eq!(
+            printed(&sh, &fails, false, ASKED_WITHIN, ASKED_BYTES),
+            Some((false, "nope\n".to_string()))
+        );
+
+        // Still running once the time is up: killed, and nothing said.
+        let (sh, runs) = shell(dir.path(), "runs", "echo x 1.0.0; sleep 30");
+        let started = Instant::now();
+        assert_eq!(
+            printed(&sh, &runs, false, Duration::from_millis(300), ASKED_BYTES),
+            None
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // Gone, leaving a process that holds its output open: that one is
+        // killed with it, and its output is not waited for.
+        let (sh, leaves) = shell(dir.path(), "leaves", "echo x 1.0.0; sleep 30 & exit 0");
+        let started = Instant::now();
+        assert_eq!(
+            printed(&sh, &leaves, false, Duration::from_secs(20), ASKED_BYTES),
+            Some((true, "x 1.0.0\n".to_string()))
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // Up to the cap, what it says; past it, nothing.
+        let (sh, some) = shell(dir.path(), "some", "head -c 1000 /dev/zero | tr '\\0' x");
+        assert_eq!(
+            printed(&sh, &some, false, ASKED_WITHIN, 1000).map(|(_, out)| out.len()),
+            Some(1000)
+        );
+        let (sh, much) = shell(dir.path(), "much", "head -c 100000 /dev/zero | tr '\\0' x");
+        assert_eq!(printed(&sh, &much, false, ASKED_WITHIN, ASKED_BYTES), None);
+    }
+
+    #[test]
+    fn the_exit_status_of_a_run_is_read_from_what_systemd_logged() {
+        let entry = |fields: &str| format!("__CURSOR=x\n{fields}\n\n");
+        let exported = [
+            entry(
+                "MESSAGE=a.service: Main process exited, code=exited, status=75/TEMPFAIL\n\
+                 EXIT_CODE=exited\nEXIT_STATUS=75",
+            ),
+            entry("MESSAGE=a.service: Failed with result 'exit-code'."),
+        ]
+        .concat();
+        assert_eq!(exit_status_in(&exported), Some(TEMPFAIL));
+        // An older systemd says it in the message alone.
+        assert_eq!(
+            exit_status_in(&entry(
+                "MESSAGE=a.service: Main process exited, code=exited, status=1/FAILURE"
+            )),
+            Some(1)
+        );
+        // Killed by a signal: no exit status.
+        assert_eq!(
+            exit_status_in(&entry(
+                "MESSAGE=a.service: Main process exited, code=killed, status=9/KILL\n\
+                 EXIT_CODE=killed\nEXIT_STATUS=9"
+            )),
+            None
+        );
+        assert_eq!(exit_status_in(""), None);
+    }
+
     const QUICK: Watch = Watch {
         settle: Duration::ZERO,
         within: Duration::from_millis(30),
         poll: Duration::from_millis(1),
+        restarts: 0,
     };
 
     /// The archive of an adapter's release `version` and its checksum.
@@ -4391,6 +4633,7 @@ mod tests {
             settle: Duration::from_millis(20),
             within: Duration::from_millis(500),
             poll: Duration::from_millis(1),
+            restarts: 0,
         };
         let started = Instant::now();
         assert_eq!(
@@ -4709,6 +4952,7 @@ mod tests {
             settle: Duration::from_millis(20),
             within: Duration::from_millis(500),
             poll: Duration::from_millis(1),
+            restarts: 0,
         };
         let started = Instant::now();
         let failed = install_on(&fake, &adapter, &archive, &sums, true, watch)
