@@ -13,6 +13,8 @@ mod agent;
 mod api;
 #[cfg(unix)]
 mod backup;
+#[cfg(unix)]
+mod channel;
 mod channel_access;
 mod credential;
 mod doctor;
@@ -132,6 +134,13 @@ enum Command {
         #[command(subcommand)]
         action: PackAction,
     },
+    /// The adapters the gateway runs for the chat apps it keeps (issue
+    /// #519): install one kind's from its signed release, update and remove
+    /// it. Needs root.
+    Channel {
+        #[command(subcommand)]
+        action: ChannelAction,
+    },
     /// Back up the gateway's and agents' databases, the agents' directories
     /// and config.toml to one archive; the gateway may keep running.
     Backup {
@@ -210,6 +219,67 @@ enum Command {
         #[command(subcommand)]
         action: AccessAction,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ChannelAction {
+    /// Install the adapter of a kind of chat app: its latest release (or
+    /// --version), or an archive of it (--file). Its binary goes to
+    /// `/usr/local/bin/lanting-channel-<kind>` and its template unit beside
+    /// the gateway's; the gateway then runs it for each chat app of that
+    /// kind, with the chat app's secrets.
+    Install {
+        #[arg(value_parser = lanting_core::channel_units::KINDS)]
+        kind: String,
+        /// The release to install, such as v0.4.0.
+        #[arg(long, conflicts_with = "file")]
+        version: Option<String>,
+        /// An archive of the adapter (`lanting-channel-<kind>-<target>.tar.gz`),
+        /// with its .sha256 and .minisig beside it if it has them.
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// Install it though its signature is not verified with a key this
+        /// Lanting ships, or it has none. An official release takes it only
+        /// while Lanting ships no release key; never over a version that
+        /// verified.
+        #[arg(long)]
+        unsigned_ok: bool,
+        /// Agree without being asked.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Install a newer release of an installed kind's adapter (or --version,
+    /// or --file), and restart the instances of it the gateway runs.
+    Update {
+        #[arg(value_parser = lanting_core::channel_units::KINDS)]
+        kind: String,
+        /// The release to install, such as v0.4.1.
+        #[arg(long, conflicts_with = "file")]
+        version: Option<String>,
+        /// An archive of the adapter, with its .sha256 and .minisig beside it
+        /// if it has them.
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// As for install.
+        #[arg(long)]
+        unsigned_ok: bool,
+        /// Agree without being asked.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Remove a kind's adapter and its template unit: only once no chat app
+    /// of that kind is left that is not paused.
+    Remove {
+        #[arg(value_parser = lanting_core::channel_units::KINDS)]
+        kind: String,
+        /// Agree without being asked.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Bring the installed kinds' template units up to date with the one
+    /// this Lanting ships (lanting update runs it).
+    #[command(hide = true)]
+    Templates,
 }
 
 #[derive(Debug, Subcommand)]
@@ -746,6 +816,7 @@ fn main() -> anyhow::Result<()> {
             from_dashboard.map(|run_id| (run_id, started_by)),
         )),
         Command::Pack { action } => async_runtime()?.block_on(run_pack(action)),
+        Command::Channel { action } => async_runtime()?.block_on(run_channel(action)),
         Command::Backup {
             output,
             from_dashboard,
@@ -1018,6 +1089,71 @@ async fn run_pack(action: PackAction) -> anyhow::Result<()> {
 #[cfg(not(unix))]
 async fn run_pack(_action: PackAction) -> anyhow::Result<()> {
     anyhow::bail!("lanting pack runs on the gateway's host")
+}
+
+#[cfg(unix)]
+async fn run_channel(action: ChannelAction) -> anyhow::Result<()> {
+    let machine = channel::Machine::system(update::install_dir()?);
+    let host = update::System;
+    let http = download::client()?;
+    let github = download::releases();
+    let wanted = |version: Option<String>, file: Option<std::path::PathBuf>| match (version, file) {
+        (_, Some(file)) => channel::Wanted::File(file),
+        (Some(version), None) => channel::Wanted::Version(version),
+        (None, None) => channel::Wanted::Latest,
+    };
+    match action {
+        ChannelAction::Install {
+            kind,
+            version,
+            file,
+            unsigned_ok,
+            yes,
+        } => {
+            let wanted = wanted(version, file);
+            channel::install(
+                &machine,
+                &host,
+                &http,
+                &github,
+                &kind,
+                &wanted,
+                unsigned_ok,
+                yes,
+            )
+            .await
+        }
+        ChannelAction::Update {
+            kind,
+            version,
+            file,
+            unsigned_ok,
+            yes,
+        } => {
+            let wanted = wanted(version, file);
+            channel::update(
+                &machine,
+                &host,
+                &http,
+                &github,
+                &kind,
+                &wanted,
+                unsigned_ok,
+                yes,
+            )
+            .await
+        }
+        ChannelAction::Remove { kind, yes } => {
+            let db = update::gateway_db()?;
+            channel::remove(&machine, &host, &kind, &db, yes).await
+        }
+        ChannelAction::Templates => channel::templates(&machine, &host).await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn run_channel(_action: ChannelAction) -> anyhow::Result<()> {
+    anyhow::bail!("lanting channel runs on the gateway's host")
 }
 
 #[cfg(unix)]

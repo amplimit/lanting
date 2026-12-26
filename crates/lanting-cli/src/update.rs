@@ -42,7 +42,7 @@ pub const BINARIES: [&str; 4] = [
 ];
 
 /// The systemd unit the gateway runs as.
-const UNIT: &str = "lanting";
+pub(crate) const UNIT: &str = "lanting";
 
 /// How long the restarted gateway may take to answer as the new release
 /// while systemd still runs it (migrating a large database takes a while).
@@ -59,17 +59,17 @@ const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 
 /// The channel adapters and packs on this machine, kept by `lanting update`
 /// and by their setup.
-const COMPONENTS: &str = "/etc/lanting/components.toml";
+pub(crate) const COMPONENTS: &str = "/etc/lanting/components.toml";
 
 /// Where unit files are looked for, in the order systemd prefers them.
-const UNIT_DIRS: [&str; 3] = [
+pub(crate) const UNIT_DIRS: [&str; 3] = [
     "/etc/systemd/system",
     "/usr/local/lib/systemd/system",
     "/lib/systemd/system",
 ];
 
 /// Where packs install themselves, one directory each.
-const PACKS: &str = "/opt/lanting";
+pub(crate) const PACKS: &str = "/opt/lanting";
 
 /// The channel adapters whose repository is known, by their binary's name
 /// (the repository's name under amplimit).
@@ -87,7 +87,7 @@ const KNOWN_PACKS: [(&str, &str); 2] = [
 ];
 
 /// What an adapter logs when it has connected to the gateway.
-const CONNECTED: &str = "lanting WS connected";
+pub(crate) const CONNECTED: &str = "lanting WS connected";
 
 /// The words with which a release's notes say what it needs, as in
 /// `Requires Lanting >= 0.2.12` (the form the releases write), read in lower
@@ -125,19 +125,28 @@ const RELEASE_DIR: &str = "/usr/local/bin";
 
 /// How long a restarted adapter is watched: it must stay active for
 /// `settle`, and, if the one before it had connected to the gateway, have
-/// connected within `within`.
+/// connected within `within`. Up to `restarts` times, a run that ended as
+/// the adapter asks to be started again ([`TEMPFAIL`]), or that someone
+/// else restarted, is not taken for a failure: the next run is watched.
 #[derive(Debug, Clone, Copy)]
-struct Watch {
-    settle: Duration,
-    within: Duration,
-    poll: Duration,
+pub(crate) struct Watch {
+    pub(crate) settle: Duration,
+    pub(crate) within: Duration,
+    pub(crate) poll: Duration,
+    pub(crate) restarts: u32,
 }
 
-const WATCH: Watch = Watch {
+pub(crate) const WATCH: Watch = Watch {
     settle: Duration::from_secs(5),
     within: Duration::from_secs(60),
     poll: Duration::from_secs(1),
+    restarts: 0,
 };
+
+/// The exit status with which a managed adapter asks to be started again
+/// (`EX_TEMPFAIL`): a secret it was sent changed, and it cannot apply it in
+/// place.
+pub(crate) const TEMPFAIL: i32 = 75;
 
 /// Whether `name` is one of the release's binaries: `lanting` or `lanting-…`.
 fn a_binary(name: &str) -> bool {
@@ -151,7 +160,7 @@ fn a_binary(name: &str) -> bool {
 /// regular files named as [`a_binary`] or as one of `required`, by their
 /// base name, at most [`MAX_BINARY_BYTES`] each. Their names, sorted; an
 /// error when one of `required` is missing.
-fn unpack(archive: &[u8], to: &Path, required: &[&str]) -> anyhow::Result<Vec<String>> {
+pub(crate) fn unpack(archive: &[u8], to: &Path, required: &[&str]) -> anyhow::Result<Vec<String>> {
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
     let mut names = Vec::new();
     for entry in tar.entries().context("reading the archive")? {
@@ -198,11 +207,11 @@ fn unpack(archive: &[u8], to: &Path, required: &[&str]) -> anyhow::Result<Vec<St
 /// `.lanting-update.lock` of 0.4.1 and before, whose being there was the
 /// lock and which those removed as they ended: a release of either kind
 /// leaves the other's file alone.
-const LOCK_FILE: &str = ".lanting-update.flock";
+pub(crate) const LOCK_FILE: &str = ".lanting-update.flock";
 
 /// How long an update waits for the lock: another process may hold it a
 /// moment only, to see whether an update runs.
-const LOCK_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// The lock an update holds on `dir`: [`Lock`] on its [`LOCK_FILE`].
 #[derive(Debug)]
@@ -227,7 +236,7 @@ impl Updating {
 /// What [`swap`] did: the binaries it replaced (the old kept as
 /// `<name>.old`) and those it added.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Swapped {
+pub(crate) struct Swapped {
     replaced: Vec<String>,
     added: Vec<String>,
 }
@@ -237,7 +246,12 @@ struct Swapped {
 /// it is never missing. A new binary is mode 755, or with `keep` (an
 /// adapter's) has the old one's owner, mode and file capabilities. All or
 /// none.
-fn swap(dir: &Path, from: &Path, names: &[String], keep: bool) -> anyhow::Result<Swapped> {
+pub(crate) fn swap(
+    dir: &Path,
+    from: &Path,
+    names: &[String],
+    keep: bool,
+) -> anyhow::Result<Swapped> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
     let mut done = Swapped::default();
     let result = (|| -> anyhow::Result<()> {
@@ -344,7 +358,7 @@ fn copy_capabilities(_from: &Path, _to: &Path) -> anyhow::Result<()> {
 /// Undo [`swap`] in `dir`: the binaries it replaced get their old ones
 /// back, and those it added are removed. Every one is tried; the errors
 /// together.
-fn restore(dir: &Path, swapped: &Swapped) -> anyhow::Result<()> {
+pub(crate) fn restore(dir: &Path, swapped: &Swapped) -> anyhow::Result<()> {
     let mut failed = Vec::new();
     for name in &swapped.replaced {
         if let Err(e) = std::fs::rename(dir.join(format!("{name}.old")), dir.join(name)) {
@@ -376,7 +390,7 @@ fn systemctl(args: &[&str]) -> Option<String> {
 }
 
 /// Whether the unit's `state` is one the gateway runs, or is starting, in.
-fn unit_up(state: &str) -> bool {
+pub(crate) fn unit_up(state: &str) -> bool {
     matches!(state, "active" | "activating" | "reloading")
 }
 
@@ -524,7 +538,7 @@ async fn comes_up_as(listen: &str, version: &str, restarts: u64) -> anyhow::Resu
 }
 
 /// The directory of this `lanting`, where the gateway's binaries are put.
-fn install_dir() -> anyhow::Result<PathBuf> {
+pub(crate) fn install_dir() -> anyhow::Result<PathBuf> {
     Ok(std::env::current_exe()
         .context("finding this lanting")?
         .canonicalize()
@@ -537,12 +551,12 @@ fn install_dir() -> anyhow::Result<PathBuf> {
 /// One line of the report: a component, the version it was, the release
 /// looked at, what became of it and what was done.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Row {
-    name: String,
-    from: String,
-    to: String,
-    status: Status,
-    result: String,
+pub(crate) struct Row {
+    pub(crate) name: String,
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) status: Status,
+    pub(crate) result: String,
 }
 
 /// The format of what `lanting update --check --json` prints.
@@ -586,7 +600,7 @@ fn checked_json(rows: &[Row]) -> anyhow::Result<String> {
 }
 
 impl Row {
-    fn new(name: &str, from: &str, to: &str, status: Status, result: &str) -> Self {
+    pub(crate) fn new(name: &str, from: &str, to: &str, status: Status, result: &str) -> Self {
         Self {
             name: name.to_string(),
             from: from.to_string(),
@@ -612,7 +626,7 @@ impl Row {
     }
 
     /// This row, become `status` with `result`.
-    fn now(mut self, status: Status, result: impl Into<String>) -> Self {
+    pub(crate) fn now(mut self, status: Status, result: impl Into<String>) -> Self {
         self.status = status;
         self.result = result.into();
         self
@@ -725,6 +739,12 @@ impl Service {
             anyhow!("the gateway does not answer at {listen}: run lanting update once it does")
         })
     }
+}
+
+/// The database of the gateway as the systemd unit runs it (with none, as
+/// this process's environment says it would run).
+pub(crate) fn gateway_db() -> anyhow::Result<PathBuf> {
+    Ok(Service::read()?.install.db)
 }
 
 /// Where a run from the dashboard backs up to, the `HOME` of the gateway's
@@ -855,6 +875,9 @@ async fn run_asked(
     held: Option<&Updating>,
 ) -> anyhow::Result<()> {
     let (check, json) = (asked.check, asked.json);
+    // Found before the gateway's step: once this binary is replaced, the
+    // path of the running one is gone.
+    let dir = install_dir()?;
     let http = client()?;
     let releases = releases();
     // The adapters' list is read first: a bad one stops the update before
@@ -888,12 +911,21 @@ async fn run_asked(
     let _updating = match gateway.updating {
         Some(lock) => Some(lock),
         None if check || held.is_some() => None,
-        None => Some(Updating::take(&install_dir()?)?),
+        None => Some(Updating::take(&dir)?),
     };
     let probe = reqwest::Client::builder().no_proxy().build()?;
     let gateway_up = !check && answering(&probe, &gateway.listen).await.is_some();
     if !check {
         progress::step(StepId::Adapters);
+    }
+    let channels = crate::channel::Machine::system(dir.clone());
+    // The binaries put in place are a release's whose template may be
+    // another: the `lanting` among them writes it.
+    let templates_done = !check
+        && matches!(gateway.row.status, Status::Updated | Status::Installed)
+        && !channels.installed().is_empty();
+    if templates_done {
+        crate::channel::refresh_by(&dir.join("lanting"));
     }
     let packs = crate::pack::installed(&crate::pack::Machine::system(), &http, &releases)
         .await
@@ -913,6 +945,8 @@ async fn run_asked(
             &System,
             WATCH,
             &packs,
+            &channels,
+            templates_done,
         )
         .await,
     );
@@ -1626,10 +1660,10 @@ impl Components {
 /// the binaries of its `ExecStart=` and, when it runs them inside another
 /// root, its `RootDirectory=` or `RootImage=` line.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Exec {
-    id: String,
-    binaries: Vec<PathBuf>,
-    root: Option<String>,
+pub(crate) struct Exec {
+    pub(crate) id: String,
+    pub(crate) binaries: Vec<PathBuf>,
+    pub(crate) root: Option<String>,
 }
 
 /// What a unit runs, from `systemctl show -p Id -p ExecStart -p
@@ -1938,7 +1972,7 @@ fn list_item(line: &str) -> Option<&str> {
 /// `:` that says what is required; one naming Lanting that ends in `:` takes
 /// its version from the items. What a line asks for is the version right
 /// after `Lanting`; others on it are not looked at.
-fn requires(notes: &str) -> Option<Result<String, String>> {
+pub(crate) fn requires(notes: &str) -> Option<Result<String, String>> {
     // The list a heading (until the next) or a line (until a blank or other
     // line after its items) opened: whether it had items yet, or other
     // lines before them, whether it named Lanting, and it, while no version
@@ -2044,13 +2078,13 @@ fn requires(notes: &str) -> Option<Result<String, String>> {
 /// What to do with a component at `installed`, given its latest release
 /// `tag` with `notes`, beside a gateway at `gateway`.
 #[derive(Debug, PartialEq, Eq)]
-enum Plan {
+pub(crate) enum Plan {
     Current,
     Skip(String),
     Install,
 }
 
-fn plan(installed: Option<&str>, tag: &str, notes: &str, gateway: &str) -> Plan {
+pub(crate) fn plan(installed: Option<&str>, tag: &str, notes: &str, gateway: &str) -> Plan {
     if installed.is_some_and(|v| release::parse_version(v).is_some() && !release::newer(tag, v)) {
         return Plan::Current;
     }
@@ -2067,19 +2101,25 @@ fn plan(installed: Option<&str>, tag: &str, notes: &str, gateway: &str) -> Plan 
 
 /// A unit as `systemctl show` gives it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Shown {
-    state: String,
-    restarts: u64,
-    invocation: String,
-    pid: u32,
+pub(crate) struct Shown {
+    pub(crate) state: String,
+    pub(crate) restarts: u64,
+    pub(crate) invocation: String,
+    pub(crate) pid: u32,
 }
 
 /// What updating a component asks of the machine, apart so tests can
 /// stand in for systemd.
-trait Host {
+pub(crate) trait Host {
     /// The version `binary --version` says it is; as nobody, when
     /// `unprivileged`.
     fn version(&self, binary: &Path, unprivileged: bool) -> Option<String>;
+    /// What `binary --capabilities` prints, as nobody, when it exits 0.
+    fn capabilities(&self, binary: &Path) -> Option<String>;
+    /// The status the main process of the run `invocation` of `unit`
+    /// exited with, as systemd logged it; `None` when it did not exit (was
+    /// killed by a signal) or that cannot be told.
+    fn exit_status(&self, unit: &str, invocation: &str) -> Option<i32>;
     /// What the unit runs.
     fn exec(&self, unit: &str) -> Exec;
     /// The unit as it is now.
@@ -2092,6 +2132,8 @@ trait Host {
     /// `binary` (seen from another root, its path is not that); `None`
     /// when the file it runs cannot be looked at.
     fn exe(&self, pid: u32, binary: &Path) -> Option<(PathBuf, bool)>;
+    /// Have systemd read its unit files again.
+    fn daemon_reload(&self) -> anyhow::Result<()>;
 }
 
 /// The user `--version` runs as, unprivileged.
@@ -2099,38 +2141,159 @@ const NOBODY: u32 = 65534;
 
 /// This machine, through systemd.
 #[derive(Debug)]
-struct System;
+pub(crate) struct System;
+
+/// How long a binary asked what it is (`--version`, `--capabilities`) may
+/// take: one that does not know what it is asked could start running.
+const ASKED_WITHIN: Duration = Duration::from_secs(10);
+
+/// How many bytes a binary asked what it is may print.
+const ASKED_BYTES: usize = 64 * 1024;
+
+/// The `PATH` a binary asked what it is gets, and nothing else of the
+/// environment.
+const ASKED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// What `binary arg` prints, and whether it exited 0; as nobody, when
+/// `unprivileged`. It runs from `/`, with [`ASKED_PATH`] alone of the
+/// environment, in a process group of its own, which is killed once it
+/// exits or `within` is up: nothing it started is left running, or holds
+/// its output open. `None` when it does not run, is still running after
+/// `within`, or prints more than `cap` bytes.
+fn printed(
+    binary: &Path,
+    arg: &str,
+    unprivileged: bool,
+    within: Duration,
+    cap: usize,
+) -> Option<(bool, String)> {
+    use std::os::unix::process::CommandExt as _;
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg(arg)
+        .env_clear()
+        .env("PATH", ASKED_PATH)
+        .current_dir("/")
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unprivileged && unsafe { libc::geteuid() } == 0 {
+        command.uid(NOBODY).gid(NOBODY);
+    }
+    let deadline = Instant::now() + within;
+    let mut child = command.spawn().ok()?;
+    // Its group, made for it by process_group(0): the group's id is its pid.
+    let group = libc::pid_t::try_from(child.id()).ok();
+    let end = |child: &mut std::process::Child| {
+        if let Some(group) = group {
+            // SAFETY: killpg has no preconditions; the group is the
+            // child's own. One that is gone already is ESRCH.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        end(&mut child);
+        return None;
+    };
+    // Read apart, so that a full pipe does not keep it from exiting, and
+    // so that output held open is not waited for past the deadline.
+    let (send, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+        let done = stdout.take(limit).read_to_end(&mut out).map(|_| out);
+        let _ = send.send(done);
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => break None,
+        }
+    };
+    end(&mut child);
+    let status = status?;
+    let left = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(100));
+    let out = read.recv_timeout(left).ok()?.ok()?;
+    if out.len() > cap {
+        return None;
+    }
+    Some((status.success(), String::from_utf8_lossy(&out).into_owned()))
+}
+
+/// The exit status in what `journalctl -o export` prints of a unit's run:
+/// its `EXIT_STATUS` when the main process exited (`EXIT_CODE=exited`),
+/// else the one its message gives (`code=exited, status=75/TEMPFAIL`), of
+/// the last entry that says one.
+pub(crate) fn exit_status_in(export: &str) -> Option<i32> {
+    let mut status = None;
+    let mut code: Option<&str> = None;
+    let mut field_status: Option<i32> = None;
+    let mut message: Option<i32> = None;
+    let mut entry_done = |code: Option<&str>, field: Option<i32>, message: Option<i32>| {
+        let said = match (code, field) {
+            (Some("exited"), Some(field)) => Some(field),
+            (Some(_), _) => None,
+            (None, _) => message,
+        };
+        if said.is_some() || code.is_some() {
+            status = said;
+        }
+    };
+    for line in export.lines() {
+        if line.is_empty() {
+            entry_done(code.take(), field_status.take(), message.take());
+        } else if let Some(value) = line.strip_prefix("EXIT_CODE=") {
+            code = Some(value);
+        } else if let Some(value) = line.strip_prefix("EXIT_STATUS=") {
+            field_status = value.trim().parse().ok();
+        } else if let Some(text) = line.strip_prefix("MESSAGE=") {
+            if let Some(rest) = text.split("code=exited, status=").nth(1) {
+                message = rest
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|digits| digits.parse().ok());
+            }
+        }
+    }
+    entry_done(code, field_status, message);
+    status
+}
 
 impl Host for System {
     fn version(&self, binary: &Path, unprivileged: bool) -> Option<String> {
-        let mut command = std::process::Command::new(binary);
-        command
-            .arg("--version")
+        version_in(&printed(binary, "--version", unprivileged, ASKED_WITHIN, ASKED_BYTES)?.1)
+    }
+
+    fn capabilities(&self, binary: &Path) -> Option<String> {
+        match printed(binary, "--capabilities", true, ASKED_WITHIN, ASKED_BYTES)? {
+            (true, out) => Some(out),
+            (false, _) => None,
+        }
+    }
+
+    fn exit_status(&self, unit: &str, invocation: &str) -> Option<i32> {
+        if invocation.is_empty() || !invocation.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        // What systemd itself logged of that run.
+        let out = std::process::Command::new("journalctl")
+            .args(["-o", "export", "--no-pager", "_PID=1"])
+            .arg(format!("UNIT={unit}"))
+            .arg(format!("INVOCATION_ID={invocation}"))
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        if unprivileged && unsafe { libc::geteuid() } == 0 {
-            use std::os::unix::process::CommandExt as _;
-            command.uid(NOBODY).gid(NOBODY);
-        }
-        let mut child = command.spawn().ok()?;
-        // One that does not know --version could start running instead.
-        let started = Instant::now();
-        loop {
-            match child.try_wait().ok()? {
-                Some(_) => break,
-                None if started.elapsed() > Duration::from_secs(10) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                None => std::thread::sleep(Duration::from_millis(50)),
-            }
-        }
-        let mut out = String::new();
-        child.stdout.take()?.read_to_string(&mut out).ok()?;
-        version_in(&out)
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        exit_status_in(&String::from_utf8_lossy(&out.stdout))
     }
 
     fn exec(&self, unit: &str) -> Exec {
@@ -2199,10 +2362,21 @@ impl Host for System {
             .is_ok_and(|is| runs.dev() == is.dev() && runs.ino() == is.ino());
         Some((path, same))
     }
+
+    fn daemon_reload(&self) -> anyhow::Result<()> {
+        let status = std::process::Command::new("systemctl")
+            .arg("daemon-reload")
+            .status()
+            .context("running systemctl daemon-reload")?;
+        if !status.success() {
+            bail!("systemctl daemon-reload failed");
+        }
+        Ok(())
+    }
 }
 
 /// The version in `--version` output such as `lanting-channel-telegram 0.2.11`.
-fn version_in(out: &str) -> Option<String> {
+pub(crate) fn version_in(out: &str) -> Option<String> {
     let version = out.lines().next()?.split_whitespace().last()?;
     release::parse_version(version)?;
     Some(version.trim_start_matches('v').to_string())
@@ -2211,9 +2385,9 @@ fn version_in(out: &str) -> Option<String> {
 /// Why a restarted unit is not taken as up; `another` when it runs another
 /// file of the binary's name (one of its own root's).
 #[derive(Debug)]
-struct Down {
-    why: String,
-    another: bool,
+pub(crate) struct Down {
+    pub(crate) why: String,
+    pub(crate) another: bool,
 }
 
 impl From<String> for Down {
@@ -2228,17 +2402,21 @@ impl From<String> for Down {
 /// Restart `unit` and watch it: after `watch.settle` it must be active,
 /// running `binary`, without systemd having restarted it, and with
 /// `connect`, have logged that it connected to the gateway, within
-/// `watch.within`.
-async fn restart_watched(
+/// `watch.within`. Up to `watch.restarts` times, a run that exited with
+/// [`TEMPFAIL`] and was started again by systemd, or that someone else
+/// restarted (systemd counts no restart of its own), is let go: the next
+/// run is watched as the first was.
+pub(crate) async fn restart_watched(
     host: &impl Host,
     unit: &str,
     binary: &Path,
     connect: bool,
     watch: Watch,
 ) -> Result<(), Down> {
-    let before = host.restart(unit).map_err(|e| format!("{e:#}"))?;
-    let started = Instant::now();
+    let mut before = host.restart(unit).map_err(|e| format!("{e:#}"))?;
+    let mut started = Instant::now();
     let mut invocation: Option<String> = None;
+    let mut let_go = 0;
     loop {
         let now = host.show(unit);
         if !now.state.is_empty() && !unit_up(&now.state) {
@@ -2247,8 +2425,30 @@ async fn restart_watched(
         let rerun = invocation
             .as_ref()
             .is_some_and(|first| !now.invocation.is_empty() && *first != now.invocation);
-        if now.restarts > before || rerun {
-            return Err(format!("{unit} exited and systemd restarted it").into());
+        let by_systemd = now.restarts > before;
+        if by_systemd || rerun {
+            let status = invocation
+                .as_deref()
+                .filter(|_| by_systemd)
+                .and_then(|previous| host.exit_status(unit, previous));
+            // A run is told apart only once its invocation was seen.
+            let asked = invocation.is_some() && (!by_systemd || status == Some(TEMPFAIL));
+            if !asked || let_go >= watch.restarts {
+                return Err(match status {
+                    Some(status) if by_systemd => {
+                        format!("{unit} exited with status {status} and systemd restarted it")
+                    }
+                    _ if by_systemd => format!("{unit} exited and systemd restarted it"),
+                    _ => format!("{unit} was restarted again while it was watched"),
+                }
+                .into());
+            }
+            let_go += 1;
+            before = now.restarts;
+            invocation = (!now.invocation.is_empty()).then(|| now.invocation.clone());
+            started = Instant::now();
+            tokio::time::sleep(watch.poll).await;
+            continue;
         }
         if invocation.is_none() && !now.invocation.is_empty() {
             invocation = Some(now.invocation.clone());
@@ -2509,7 +2709,7 @@ async fn install(
 }
 
 /// Whether `repo` is `owner/name` as GitHub has them; its name.
-fn repo_name(repo: &str) -> Option<&str> {
+pub(crate) fn repo_name(repo: &str) -> Option<&str> {
     let (owner, name) = repo.split_once('/')?;
     let fine = |s: &str| {
         !s.is_empty()
@@ -2661,7 +2861,7 @@ fn table(head: [&str; 4], rows: &[Row]) -> String {
 /// adapters found but not managed with why, and why the list could not be
 /// read.
 #[derive(Debug)]
-struct Gathered {
+pub(crate) struct Gathered {
     path: PathBuf,
     read: Components,
     list: Components,
@@ -2671,7 +2871,7 @@ struct Gathered {
 
 /// Read the list at `path` and add what units in `unit_dirs` and `packs`
 /// show; with `check`, a list that cannot be read is said, not an error.
-fn gather(
+pub(crate) fn gather(
     path: &Path,
     unit_dirs: &[&Path],
     packs: &Path,
@@ -2707,10 +2907,39 @@ fn gather(
     })
 }
 
+/// The units, not a template's instances, that run the adapter's binary at
+/// `binary`, as `lanting update` finds them: listed under it in the list at
+/// `components`, or found in `unit_dirs`, by their own name; not those that
+/// run a binary of their own inside another root.
+pub(crate) fn units_running(
+    components: &Path,
+    unit_dirs: &[&Path],
+    binary: &Path,
+    host: &impl Host,
+) -> Vec<String> {
+    let Ok(gathered) = gather(components, unit_dirs, Path::new(""), host, true) else {
+        return Vec::new();
+    };
+    let real = binary
+        .canonicalize()
+        .unwrap_or_else(|_| binary.to_path_buf());
+    gathered
+        .list
+        .adapters
+        .iter()
+        .chain(gathered.unmanaged.iter().map(|(a, _)| a))
+        .filter(|a| !a.skip && (a.binary == binary || a.binary == real))
+        .flat_map(|a| units_of(a, &real, host).0)
+        .collect()
+}
+
 /// The adapters' and packs' step of [`run`], after the gateway's (which
 /// runs `gateway` now): a row for each, `packs` (those `lanting pack`
-/// installed) in place of the packs of the list they are. The list is
-/// written back when it changed, unless `check`.
+/// installed) in place of the packs of the list they are. The kinds of
+/// adapter `lanting channel` installed on `channels` are updated as it
+/// would, with the units of the list that run their binary; their template
+/// too unless `templates_done` (by the `lanting` just put in place). The
+/// list is written back when it changed, unless `check`.
 async fn update_components(
     http: &reqwest::Client,
     github: &Github,
@@ -2721,6 +2950,8 @@ async fn update_components(
     host: &impl Host,
     watch: Watch,
     packs: &[crate::pack::Looked],
+    channels: &crate::channel::Machine,
+    templates_done: bool,
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     if let Some(why) = &gathered.unread {
@@ -2732,7 +2963,28 @@ async fn update_components(
             &format!("not read: {why}"),
         ));
     }
+    let kinds = channels.installed();
+    // The units of the list that run a kind's binary, and whether the list
+    // says to leave it alone.
+    let mut of_kinds: Vec<(&str, Vec<String>, bool)> = kinds
+        .iter()
+        .map(|kind| (*kind, Vec::new(), false))
+        .collect();
     for adapter in &mut gathered.list.adapters {
+        if let Some((_, units, skip)) = of_kinds
+            .iter_mut()
+            .find(|(kind, ..)| channels.binary(kind) == adapter.binary)
+        {
+            *skip |= adapter.skip;
+            if !adapter.skip && adapter.binary.exists() {
+                let binary = adapter
+                    .binary
+                    .canonicalize()
+                    .unwrap_or_else(|_| adapter.binary.clone());
+                units.extend(units_of(adapter, &binary, host).0);
+            }
+            continue;
+        }
         let (units, mut apart) = if adapter.skip || !adapter.binary.exists() {
             (Vec::new(), Vec::new())
         } else {
@@ -2757,6 +3009,34 @@ async fn update_components(
                 &result,
             ));
         }
+    }
+    for (kind, units, skip) in &of_kinds {
+        let row = crate::channel::update_step(
+            channels,
+            http,
+            github,
+            kind,
+            units,
+            *skip,
+            !templates_done,
+            gateway,
+            check,
+            gateway_up,
+            host,
+            watch,
+        )
+        .await;
+        if !check
+            && matches!(row.status, Status::Updated | Status::Installed)
+            && let Some(listed) = gathered
+                .list
+                .adapters
+                .iter_mut()
+                .find(|a| a.binary == channels.binary(kind))
+        {
+            listed.version = Some(row.to.trim_start_matches('v').to_string());
+        }
+        rows.push(row);
     }
     for (adapter, why) in &gathered.unmanaged {
         rows.push(Row::new(
@@ -2945,7 +3225,10 @@ mod tests {
         std::fs::write(&path, "4242\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let held = Updating::take(dir.path()).expect("a stale file");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{pid}\n"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{pid} lanting update\n")
+        );
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -3917,6 +4200,8 @@ mod tests {
             &fake,
             QUICK,
             &packs,
+            &crate::channel::Machine::in_dir(Path::new("/nonexistent"), &[]),
+            false,
         )
         .await;
         let got: Vec<(&str, &str, &str, Status, &str)> = rows
@@ -4071,6 +4356,14 @@ mod tests {
             version_in(&std::fs::read_to_string(binary).ok()?)
         }
 
+        fn capabilities(&self, _binary: &Path) -> Option<String> {
+            None
+        }
+
+        fn exit_status(&self, _unit: &str, _invocation: &str) -> Option<i32> {
+            None
+        }
+
         fn exec(&self, unit: &str) -> Exec {
             self.execs.iter().find(|(u, ..)| *u == unit).map_or_else(
                 Exec::default,
@@ -4153,6 +4446,10 @@ mod tests {
                 ),
             })
         }
+
+        fn daemon_reload(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
     }
 
     const EXECUTOR: &str = "/usr/lib/systemd/systemd-executor";
@@ -4165,10 +4462,101 @@ mod tests {
     const DELETED: u32 = 44;
     const OLDER: u32 = 45;
 
+    /// `/bin/sh` running the script `body`, kept at `dir/name`: as a binary
+    /// is asked what it is, with the script's path as what it is asked.
+    fn shell(dir: &Path, name: &str, body: &str) -> (PathBuf, String) {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+        (PathBuf::from("/bin/sh"), path.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn a_binary_asked_what_it_is_runs_alone_from_the_root_and_is_cut_short() {
+        let dir = tempfile::tempdir().unwrap();
+        // From /, with PATH alone of the environment.
+        let (sh, says) = shell(dir.path(), "says", "echo \"x 1.2.3 ${HOME:-none} $(pwd)\"");
+        assert_eq!(
+            printed(&sh, &says, false, ASKED_WITHIN, ASKED_BYTES),
+            Some((true, "x 1.2.3 none /\n".to_string()))
+        );
+        let (sh, fails) = shell(dir.path(), "fails", "echo nope; exit 2");
+        assert_eq!(
+            printed(&sh, &fails, false, ASKED_WITHIN, ASKED_BYTES),
+            Some((false, "nope\n".to_string()))
+        );
+
+        // Still running once the time is up: killed, and nothing said.
+        let (sh, runs) = shell(dir.path(), "runs", "echo x 1.0.0; sleep 30");
+        let started = Instant::now();
+        assert_eq!(
+            printed(&sh, &runs, false, Duration::from_millis(300), ASKED_BYTES),
+            None
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // Gone, leaving a process that holds its output open: that one is
+        // killed with it, and its output is not waited for.
+        let (sh, leaves) = shell(dir.path(), "leaves", "echo x 1.0.0; sleep 30 & exit 0");
+        let started = Instant::now();
+        assert_eq!(
+            printed(&sh, &leaves, false, Duration::from_secs(20), ASKED_BYTES),
+            Some((true, "x 1.0.0\n".to_string()))
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // Up to the cap, what it says; past it, nothing.
+        let (sh, some) = shell(dir.path(), "some", "head -c 1000 /dev/zero | tr '\\0' x");
+        assert_eq!(
+            printed(&sh, &some, false, ASKED_WITHIN, 1000).map(|(_, out)| out.len()),
+            Some(1000)
+        );
+        let (sh, much) = shell(dir.path(), "much", "head -c 100000 /dev/zero | tr '\\0' x");
+        assert_eq!(printed(&sh, &much, false, ASKED_WITHIN, ASKED_BYTES), None);
+    }
+
+    #[test]
+    fn the_exit_status_of_a_run_is_read_from_what_systemd_logged() {
+        let entry = |fields: &str| format!("__CURSOR=x\n{fields}\n\n");
+        let exported = [
+            entry(
+                "MESSAGE=a.service: Main process exited, code=exited, status=75/TEMPFAIL\n\
+                 EXIT_CODE=exited\nEXIT_STATUS=75",
+            ),
+            entry("MESSAGE=a.service: Failed with result 'exit-code'."),
+        ]
+        .concat();
+        assert_eq!(exit_status_in(&exported), Some(TEMPFAIL));
+        // An older systemd says it in the message alone.
+        assert_eq!(
+            exit_status_in(&entry(
+                "MESSAGE=a.service: Main process exited, code=exited, status=1/FAILURE"
+            )),
+            Some(1)
+        );
+        // Killed by a signal: no exit status.
+        assert_eq!(
+            exit_status_in(&entry(
+                "MESSAGE=a.service: Main process exited, code=killed, status=9/KILL\n\
+                 EXIT_CODE=killed\nEXIT_STATUS=9"
+            )),
+            None
+        );
+        assert_eq!(exit_status_in(""), None);
+    }
+
     const QUICK: Watch = Watch {
         settle: Duration::ZERO,
         within: Duration::from_millis(30),
         poll: Duration::from_millis(1),
+        restarts: 0,
     };
 
     /// The archive of an adapter's release `version` and its checksum.
@@ -4245,6 +4633,7 @@ mod tests {
             settle: Duration::from_millis(20),
             within: Duration::from_millis(500),
             poll: Duration::from_millis(1),
+            restarts: 0,
         };
         let started = Instant::now();
         assert_eq!(
@@ -4563,6 +4952,7 @@ mod tests {
             settle: Duration::from_millis(20),
             within: Duration::from_millis(500),
             poll: Duration::from_millis(1),
+            restarts: 0,
         };
         let started = Instant::now();
         let failed = install_on(&fake, &adapter, &archive, &sums, true, watch)
@@ -4767,6 +5157,8 @@ mod tests {
             &fake,
             QUICK,
             &[],
+            &crate::channel::Machine::in_dir(Path::new("/nonexistent"), &[]),
+            false,
         )
         .await;
         let got: Vec<(&str, &str, &str, &str, bool)> = rows
@@ -4893,6 +5285,8 @@ mod tests {
             &fake,
             QUICK,
             &[],
+            &crate::channel::Machine::in_dir(Path::new("/nonexistent"), &[]),
+            false,
         )
         .await;
         assert_eq!(rows[0].result, "current");
@@ -4913,6 +5307,8 @@ mod tests {
             &fake,
             QUICK,
             &[],
+            &crate::channel::Machine::in_dir(Path::new("/nonexistent"), &[]),
+            false,
         )
         .await;
         assert!(rows[0].result.starts_with("not read: reading"), "{rows:?}");

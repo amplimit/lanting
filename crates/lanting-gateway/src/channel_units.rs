@@ -51,10 +51,8 @@ use crate::AppState;
 use crate::channel_router::AccountKey;
 use crate::upgrade::Launcher;
 
-/// Where the gateway keeps what it shares with the adapters it runs.
-pub const RUNTIME_DIR: &str = "/run/lanting";
-/// Below [`RUNTIME_DIR`]: what each instance is given, by kind.
-const ENV_DIR: &str = "channels";
+pub use lanting_core::channel_units::{ENV_DIR, RUNTIME_DIR, template_name, unit_name};
+
 /// Below [`RUNTIME_DIR`]: the socket the adapters connect to.
 const SOCKET_NAME: &str = "channel.sock";
 /// The gateway's own unit, as install.sh sets it up.
@@ -76,42 +74,6 @@ const RETRY_MOST: Duration = Duration::from_secs(300);
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 /// The longest unit name systemd takes.
 pub const UNIT_NAME_MAX: usize = 255;
-
-/// The unit the gateway runs the adapter of `kind`'s chat app `account` as.
-#[must_use]
-pub fn unit_name(kind: &str, account: &str) -> String {
-    format!("lanting-channel-{kind}@{}.service", escape(account))
-}
-
-/// The template unit of `kind`'s adapters.
-#[must_use]
-pub fn template_name(kind: &str) -> String {
-    format!("lanting-channel-{kind}@.service")
-}
-
-/// `text` as `systemd-escape` writes it: letters, digits, `:`, `_` and `.`
-/// (but a leading `.`) are kept, `/` becomes `-`, and anything else
-/// `\xNN`, byte by byte.
-#[must_use]
-pub fn escape(text: &str) -> String {
-    use std::fmt::Write as _;
-    let mut escaped = String::with_capacity(text.len());
-    for (i, byte) in text.bytes().enumerate() {
-        match byte {
-            b'/' => escaped.push('-'),
-            b'.' if i == 0 => {
-                let _ = write!(escaped, "\\x{byte:02x}");
-            }
-            b if b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.') => {
-                escaped.push(char::from(b));
-            }
-            b => {
-                let _ = write!(escaped, "\\x{b:02x}");
-            }
-        }
-    }
-    escaped
-}
 
 /// What to give `journalctl` to read `unit`'s log, quoted for a shell.
 #[must_use]
@@ -1285,6 +1247,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::upgrade::tests::Script;
+    use lanting_core::channel_units::escape;
 
     /// systemd as tests see it: the units there, with how each is, changed
     /// by start, restart and stop as systemd would; a template is there for

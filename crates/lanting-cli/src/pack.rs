@@ -1770,7 +1770,7 @@ fn set_mode(path: &Path, mode: u32) -> anyhow::Result<()> {
 
 /// The text of the regular file at `path`, not through a link at its end,
 /// of at most `most` bytes.
-fn read_regular(path: &Path, most: u64) -> anyhow::Result<String> {
+pub(crate) fn read_regular(path: &Path, most: u64) -> anyhow::Result<String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -2356,7 +2356,7 @@ fn describe(candidate: &Candidate, previous: Option<&InstalledPack>, files: &Pat
 
 /// Ask `question`, unless `yes`; an error unless it is answered yes, or
 /// where nobody can be asked.
-fn confirm(question: &str, yes: bool) -> anyhow::Result<()> {
+pub(crate) fn confirm(question: &str, yes: bool) -> anyhow::Result<()> {
     if yes {
         return Ok(());
     }
