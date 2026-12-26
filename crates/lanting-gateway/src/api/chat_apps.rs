@@ -34,7 +34,7 @@ use crate::api::ApiError;
 use crate::audit;
 use crate::auth::AuthedUser;
 use crate::channel_router::{self, AccountKey, ChannelTables};
-use crate::channel_units::{KindView, UnitView};
+use crate::channel_units::{KindView, Look, UnitView};
 use crate::config::{ChannelAccount, DmPolicy, GroupPolicy};
 
 const WHAT: &str = "chat apps";
@@ -1202,17 +1202,20 @@ pub async fn list(
             )
         })
         .collect();
-    let mut units = state.channel_units.views(&keys).await;
+    let kinds: Vec<&str> = KINDS.iter().map(|k| k.kind).collect();
+    let Look {
+        units: mut unit_views,
+        kinds: adapters,
+    } = state.channel_units.look(&keys, &kinds).await;
     for (row, (key, _)) in rows.iter().zip(&keys) {
-        accounts.push(dashboard_view_with(&state, &config, row, units.remove(key)).await?);
+        accounts.push(dashboard_view_with(&state, &config, row, unit_views.remove(key)).await?);
     }
     accounts.sort_by(|a, b| {
         (&a.channel, &a.account_id, a.source).cmp(&(&b.channel, &b.account_id, b.source))
     });
-    let kinds: Vec<&str> = KINDS.iter().map(|k| k.kind).collect();
     Ok(Json(ChatAppsView {
         kinds: KINDS,
-        adapters: state.channel_units.kinds(&kinds).await,
+        adapters,
         secrets_key: state.keyring.is_some(),
         agents: agent_choices(&state).await?,
         accounts,
@@ -3654,7 +3657,7 @@ mod tests {
         assert!(shown.runs, "{shown:?}");
         assert_eq!(shown.active_state.as_deref(), Some("active"));
         assert_eq!(shown.sub_state.as_deref(), Some("running"));
-        assert_eq!(shown.logs, format!("journalctl -u '{unit}'"));
+        assert_eq!(shown.logs, format!("sudo journalctl -u '{unit}' -n 50"));
         assert_eq!(shown.cannot_run, None);
 
         // A new adapter token: shown to no one, and the instance restarted

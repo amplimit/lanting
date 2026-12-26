@@ -521,7 +521,7 @@ run() {
     fi
     until_app "$ACCOUNT" '.unit.runs and .unit.active_state == "active" and .managed and .adapter_state == "connected" and .secrets_withheld == null' 60 \
         "the chat app is not shown run, connected and sent its secrets"
-    holds ".unit.logs == \"journalctl -u 'lanting-channel-telegram@eu\\\\x2dbot.service'\"" "the command for its log is not said"
+    holds ".unit.logs == \"sudo journalctl -u 'lanting-channel-telegram@eu\\\\x2dbot.service' -n 50\"" "the command for its log is not said"
     holds '.last_error == null' "a last error is kept"
     [ "$(cat "$STATE/files.status")" = 404 ] \
         || die "the instance asking for a file over the socket got HTTP $(cat "$STATE/files.status"), not 404"

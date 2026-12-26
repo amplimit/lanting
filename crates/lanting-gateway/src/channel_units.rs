@@ -62,6 +62,12 @@ const GATEWAY_UNIT: &str = "lanting.service";
 const SYSTEMCTL_WITHIN: Duration = Duration::from_secs(30);
 /// How long systemd is waited for as a connection to the socket is checked.
 const PEER_WITHIN: Duration = Duration::from_secs(5);
+/// How long systemd is waited for as the API shows how the instances are:
+/// what it has not said by then is told as it was last seen.
+const LOOK_WITHIN: Duration = Duration::from_secs(5);
+/// How long what systemd said of the kinds is kept for the API before it is
+/// asked again: a kind installed since shows within this.
+const KINDS_KEPT: Duration = Duration::from_secs(30);
 /// How often it is logged that systemd did not answer as connections were
 /// checked.
 const UNANSWERED_SAID_EVERY: Duration = Duration::from_secs(60);
@@ -75,10 +81,11 @@ pub const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 /// The longest unit name systemd takes.
 pub const UNIT_NAME_MAX: usize = 255;
 
-/// What to give `journalctl` to read `unit`'s log, quoted for a shell.
+/// What shows the last lines of `unit`'s log, quoted for a shell: as root,
+/// who reads the system journal.
 #[must_use]
 pub fn logs_command(unit: &str) -> String {
-    format!("journalctl -u '{unit}'")
+    format!("sudo journalctl -u '{unit}' -n 50")
 }
 
 /// What `sudo` installs `kind`'s adapter with.
@@ -471,7 +478,7 @@ struct Seen {
     /// What systemctl said, failing, for a chat app's instance.
     errors: HashMap<AccountKey, String>,
     /// How systemd said each unit is, by name: at the last look, or as a
-    /// connection to the socket was checked since.
+    /// connection to the socket was checked, or the API asked, since.
     shown: HashMap<String, Shown>,
 }
 
@@ -528,6 +535,14 @@ pub struct KindView {
     pub cannot_run: Option<CannotRun>,
 }
 
+/// How the instances of some chat apps are, and whether the gateway can run
+/// the adapters of some kinds, as the API shows them.
+#[derive(Debug, Default)]
+pub struct Look {
+    pub units: HashMap<AccountKey, UnitView>,
+    pub kinds: Vec<KindView>,
+}
+
 /// The account of the instance asked of to tell how a kind is: no chat
 /// app's, as an id starts with a letter or a digit.
 const PROBE: &str = "_";
@@ -551,6 +566,9 @@ pub struct Units {
     /// When it was last logged that systemd did not answer as a connection
     /// was checked.
     unanswered_said: Mutex<Option<Instant>>,
+    /// What systemd last said of the kinds' instances no chat app has, by
+    /// unit, and when.
+    kinds_seen: Mutex<Option<(Instant, HashMap<String, Shown>)>>,
 }
 
 impl Units {
@@ -613,6 +631,7 @@ impl Units {
             reconciling: tokio::sync::Mutex::default(),
             seen: Mutex::default(),
             unanswered_said: Mutex::default(),
+            kinds_seen: Mutex::default(),
         }
     }
 
@@ -1006,50 +1025,102 @@ impl Units {
         };
     }
 
-    /// Whether the gateway can run the adapters of `kinds`, as systemd says
-    /// now of an instance of each that no chat app has.
-    pub async fn kinds(&self, kinds: &[&str]) -> Vec<KindView> {
-        if let Some(reason) = self.host {
-            return kinds
-                .iter()
-                .map(|kind| KindView {
-                    kind: (*kind).to_string(),
-                    known: true,
-                    cannot_run: Some(CannotRun::of_host(reason)),
+    /// How systemd says `units` and the kinds' `probes` are, asked in one
+    /// call waited for [`LOOK_WITHIN`]; the probes only once what it said of
+    /// them is older than [`KINDS_KEPT`]. When it does not answer, what it
+    /// said of each when last asked.
+    async fn shown_now(&self, units: &[String], probes: &[String]) -> HashMap<String, Shown> {
+        let kept = {
+            let seen = self
+                .kinds_seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            seen.as_ref()
+                .filter(|(at, said)| {
+                    at.elapsed() < KINDS_KEPT && probes.iter().all(|p| said.contains_key(p))
                 })
-                .collect();
-        }
-        let names: Vec<String> = kinds.iter().map(|kind| unit_name(kind, PROBE)).collect();
-        let shown = self.show_each(&names).await;
-        kinds
+                .map(|(_, said)| said.clone())
+        };
+        let mut asked: Vec<String> = units
             .iter()
-            .zip(&names)
-            .map(|(kind, unit)| {
-                let now = shown.get(unit);
-                KindView {
-                    kind: (*kind).to_string(),
-                    known: now.is_some(),
-                    cannot_run: now.and_then(|now| self.kind_check(kind, Some(now))),
+            .filter(|unit| unit.len() <= UNIT_NAME_MAX)
+            .cloned()
+            .collect();
+        if kept.is_none() {
+            asked.extend(probes.iter().cloned());
+        }
+        asked.sort();
+        asked.dedup();
+        match self.ask(&asked, LOOK_WITHIN).await {
+            Ok(mut shown) => {
+                {
+                    let mut seen = self.seen();
+                    for unit in units {
+                        if let Some(now) = shown.get(unit) {
+                            seen.shown.insert(unit.clone(), now.clone());
+                        }
+                    }
                 }
-            })
-            .collect()
+                match kept {
+                    Some(kept) => shown.extend(kept),
+                    None if !probes.is_empty() => {
+                        let said = probes
+                            .iter()
+                            .filter_map(|p| shown.get(p).map(|s| (p.clone(), s.clone())))
+                            .collect();
+                        *self
+                            .kinds_seen
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), said));
+                    }
+                    None => {}
+                }
+                shown
+            }
+            Err(e) => {
+                warn!(error = %e, "systemd did not say how the chat apps' adapters are: told as last seen");
+                let seen = self.seen();
+                let mut known: HashMap<String, Shown> = units
+                    .iter()
+                    .filter_map(|u| seen.shown.get(u).map(|s| (u.clone(), s.clone())))
+                    .collect();
+                drop(seen);
+                if let Some((_, said)) = self
+                    .kinds_seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                {
+                    known.extend(
+                        probes
+                            .iter()
+                            .filter_map(|p| said.get(p).map(|s| (p.clone(), s.clone()))),
+                    );
+                }
+                known
+            }
+        }
     }
 
-    /// How the instances of `keys` are now, as the API shows them; `wanted`
-    /// says of each whether the gateway is to run it (it is not paused, nor
-    /// config.toml's).
-    pub async fn views(&self, keys: &[(AccountKey, bool)]) -> HashMap<AccountKey, UnitView> {
+    /// How the instances of `keys` are now, and whether the gateway can run
+    /// the adapters of `kinds` (as systemd says of an instance of each that
+    /// no chat app has), as the API shows them; `wanted` says of each key
+    /// whether the gateway is to run it (it is not paused, nor
+    /// config.toml's). systemd is asked once, for at most [`LOOK_WITHIN`].
+    pub async fn look(&self, keys: &[(AccountKey, bool)], kinds: &[&str]) -> Look {
         let names: Vec<String> = keys
             .iter()
             .map(|(k, _)| unit_name(&k.channel, &k.account_id))
             .collect();
+        let probes: Vec<String> = kinds.iter().map(|kind| unit_name(kind, PROBE)).collect();
         let shown = match self.host {
             Some(_) => None,
-            None => Some(self.show_each(&names).await),
+            None => Some(self.shown_now(&names, &probes).await),
         };
         let ours: HashSet<AccountKey> = self.ours().into_iter().collect();
         let seen = self.seen();
-        keys.iter()
+        let units = keys
+            .iter()
             .zip(names)
             .map(|((key, wanted), unit)| {
                 let now = shown.as_ref().and_then(|s| s.get(&unit));
@@ -1080,7 +1151,32 @@ impl Units {
                 };
                 (key.clone(), view)
             })
-            .collect()
+            .collect();
+        let kinds = kinds
+            .iter()
+            .zip(&probes)
+            .map(|(kind, probe)| match self.host {
+                Some(reason) => KindView {
+                    kind: (*kind).to_string(),
+                    known: true,
+                    cannot_run: Some(CannotRun::of_host(reason)),
+                },
+                None => {
+                    let now = shown.as_ref().and_then(|s| s.get(probe));
+                    KindView {
+                        kind: (*kind).to_string(),
+                        known: now.is_some(),
+                        cannot_run: now.and_then(|now| self.kind_check(kind, Some(now))),
+                    }
+                }
+            })
+            .collect();
+        Look { units, kinds }
+    }
+
+    /// How the instances of `keys` are now, as [`Units::look`] tells.
+    pub async fn views(&self, keys: &[(AccountKey, bool)]) -> HashMap<AccountKey, UnitView> {
+        self.look(keys, &[]).await.units
     }
 
     /// Whether `peer`, connected to the gateway's socket, is a process of the
@@ -1491,7 +1587,7 @@ pub(crate) mod tests {
         assert_eq!(escape(".x y"), "\\x2ex\\x20y");
         assert_eq!(
             logs_command(&unit_name("lark", "eu-bot")),
-            "journalctl -u 'lanting-channel-lark@eu\\x2dbot.service'"
+            "sudo journalctl -u 'lanting-channel-lark@eu\\x2dbot.service' -n 50"
         );
         assert_eq!(template_name("discord"), "lanting-channel-discord@.service");
         assert_eq!(gateway_url("0.0.0.0:8080"), "ws://127.0.0.1:8080");
@@ -1697,7 +1793,7 @@ pub(crate) mod tests {
         }));
         let script = scripted(Arc::clone(&systemd));
         let units = running(Arc::clone(&script), Arc::new(ProcFs), dir.path());
-        let kinds = units.kinds(&["telegram", "lark"]).await;
+        let kinds = units.look(&[], &["telegram", "lark"]).await.kinds;
         assert_eq!(kinds.len(), 2);
         assert_eq!(kinds[0].kind, "telegram");
         assert!(kinds[0].known && kinds[0].cannot_run.is_none(), "{kinds:?}");
@@ -1720,12 +1816,12 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             asked,
-            [unit_name("telegram", PROBE), unit_name("lark", PROBE)]
+            [unit_name("lark", PROBE), unit_name("telegram", PROBE)]
         );
 
         // Its binary anyone's to change: the command that installs it again.
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let kinds = units.kinds(&["telegram"]).await;
+        let kinds = units.look(&[], &["telegram"]).await.kinds;
         let why = kinds[0].cannot_run.clone().expect("unsafe");
         assert_eq!(why.reason, Reason::BinaryUnsafe);
         assert_eq!(
@@ -1733,10 +1829,12 @@ pub(crate) mod tests {
             Some("sudo lanting channel install telegram")
         );
 
-        // systemd says nothing: nothing is told of it.
+        // systemd says nothing, and has said nothing before: nothing is told
+        // of it.
         let probe = unit_name("telegram", PROBE);
         systemd.lock().unwrap().unanswered.insert(probe);
-        let kinds = units.kinds(&["telegram"]).await;
+        let units = running(Arc::clone(&script), Arc::new(ProcFs), dir.path());
+        let kinds = units.look(&[], &["telegram"]).await.kinds;
         assert!(
             !kinds[0].known && kinds[0].cannot_run.is_none(),
             "{kinds:?}"
@@ -1744,10 +1842,126 @@ pub(crate) mod tests {
 
         // A gateway that runs no adapter says why, for every kind.
         let idle = Units::idle();
-        for view in idle.kinds(&["telegram", "discord"]).await {
+        for view in idle.look(&[], &["telegram", "discord"]).await.kinds {
             assert!(view.known);
             assert_eq!(view.cannot_run.map(|why| why.reason), Some(Reason::NotRoot));
         }
+    }
+
+    /// A launcher that keeps how long each call may take, then answers as
+    /// `script` does.
+    #[derive(Debug)]
+    struct Timed {
+        script: Arc<Script>,
+        within: Mutex<Vec<Duration>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Launcher for Timed {
+        async fn run(
+            &self,
+            program: &Path,
+            args: &[String],
+            within: Duration,
+        ) -> std::io::Result<std::process::Output> {
+            self.within.lock().unwrap().push(within);
+            self.script.run(program, args, within).await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_s_look_asks_systemd_once_briefly_and_keeps_the_kinds_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = Renewed::default();
+        let systemd = Arc::new(Mutex::new(Systemd {
+            installed: vec!["telegram".into()],
+            binary: adapter_binary(dir.path()),
+            ..Systemd::default()
+        }));
+        let script = scripted(Arc::clone(&systemd));
+        let timed = Arc::new(Timed {
+            script: Arc::clone(&script),
+            within: Mutex::default(),
+        });
+        let runtime = dir.path().join("run");
+        let units = Units::new(
+            None,
+            timed.clone(),
+            Arc::new(ProcFs),
+            (runtime.join("channels"), runtime.join("channel.sock")),
+            gateway_url("0.0.0.0:8080"),
+            me(),
+        );
+        let key = AccountKey::new("telegram", "sales");
+        let unit = unit_name("telegram", "sales");
+        let (telegram, lark) = (unit_name("telegram", PROBE), unit_name("lark", PROBE));
+        units
+            .reconcile_with(&[want("telegram", "sales", "t")], &tokens)
+            .await;
+        let units_asked = || -> Vec<Vec<String>> {
+            script
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, args)| {
+                    args.iter()
+                        .filter(|a| a.ends_with(".service"))
+                        .cloned()
+                        .collect()
+                })
+                .collect()
+        };
+        let asked_within = || timed.within.lock().unwrap().clone();
+
+        // The chat apps' units and the kinds' at once, waited for briefly.
+        forget_calls(&script);
+        timed.within.lock().unwrap().clear();
+        let look = units
+            .look(&[(key.clone(), true)], &["telegram", "lark"])
+            .await;
+        assert_eq!(
+            units_asked(),
+            [vec![lark.clone(), telegram.clone(), unit.clone()]]
+        );
+        assert_eq!(asked_within(), [LOOK_WITHIN]);
+        assert_eq!(look.units[&key].active_state.as_deref(), Some("active"));
+        assert!(look.kinds[0].known && look.kinds[0].cannot_run.is_none());
+        assert_eq!(
+            look.kinds[1].cannot_run.as_ref().map(|why| why.reason),
+            Some(Reason::NotInstalled)
+        );
+
+        // Asked again soon: the kinds are as systemd said a moment ago.
+        forget_calls(&script);
+        let look = units
+            .look(&[(key.clone(), true)], &["telegram", "lark"])
+            .await;
+        assert_eq!(units_asked(), [vec![unit.clone()]]);
+        assert!(look.kinds[0].known && look.kinds[1].known);
+
+        // systemd does not answer: asked once all the same, and what it said
+        // last is told.
+        systemd.lock().unwrap().unanswered.insert(unit.clone());
+        forget_calls(&script);
+        let look = units
+            .look(&[(key.clone(), true)], &["telegram", "lark"])
+            .await;
+        assert_eq!(units_asked(), [vec![unit.clone()]]);
+        let view = &look.units[&key];
+        assert_eq!(view.active_state.as_deref(), Some("active"));
+        assert!(view.runs && view.cannot_run.is_none(), "{view:?}");
+        assert!(look.kinds[0].known && look.kinds[0].cannot_run.is_none());
+
+        // What it said of the kinds is old: asked again with the units.
+        systemd.lock().unwrap().unanswered.clear();
+        units.kinds_seen.lock().unwrap().as_mut().expect("kept").0 =
+            Instant::now().checked_sub(KINDS_KEPT).expect("a while ago");
+        forget_calls(&script);
+        units
+            .look(&[(key.clone(), true)], &["telegram", "lark"])
+            .await;
+        assert_eq!(units_asked(), [vec![lark, telegram, unit]]);
     }
 
     #[tokio::test]
