@@ -2105,6 +2105,8 @@ pub(crate) trait Host {
     /// The version `binary --version` says it is; as nobody, when
     /// `unprivileged`.
     fn version(&self, binary: &Path, unprivileged: bool) -> Option<String>;
+    /// What `binary --capabilities` prints, as nobody, when it exits 0.
+    fn capabilities(&self, binary: &Path) -> Option<String>;
     /// What the unit runs.
     fn exec(&self, unit: &str) -> Exec;
     /// The unit as it is now.
@@ -2128,36 +2130,49 @@ const NOBODY: u32 = 65534;
 #[derive(Debug)]
 pub(crate) struct System;
 
+/// What `binary arg` prints, and whether it exited 0; as nobody, when
+/// `unprivileged`. `None` when it does not run, or runs on for 10 seconds.
+fn printed(binary: &Path, arg: &str, unprivileged: bool) -> Option<(bool, String)> {
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unprivileged && unsafe { libc::geteuid() } == 0 {
+        use std::os::unix::process::CommandExt as _;
+        command.uid(NOBODY).gid(NOBODY);
+    }
+    let mut child = command.spawn().ok()?;
+    // One that does not know `arg` could start running instead.
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None if started.elapsed() > Duration::from_secs(10) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    Some((status.success(), out))
+}
+
 impl Host for System {
     fn version(&self, binary: &Path, unprivileged: bool) -> Option<String> {
-        let mut command = std::process::Command::new(binary);
-        command
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        if unprivileged && unsafe { libc::geteuid() } == 0 {
-            use std::os::unix::process::CommandExt as _;
-            command.uid(NOBODY).gid(NOBODY);
+        version_in(&printed(binary, "--version", unprivileged)?.1)
+    }
+
+    fn capabilities(&self, binary: &Path) -> Option<String> {
+        match printed(binary, "--capabilities", true)? {
+            (true, out) => Some(out),
+            (false, _) => None,
         }
-        let mut child = command.spawn().ok()?;
-        // One that does not know --version could start running instead.
-        let started = Instant::now();
-        loop {
-            match child.try_wait().ok()? {
-                Some(_) => break,
-                None if started.elapsed() > Duration::from_secs(10) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                None => std::thread::sleep(Duration::from_millis(50)),
-            }
-        }
-        let mut out = String::new();
-        child.stdout.take()?.read_to_string(&mut out).ok()?;
-        version_in(&out)
     }
 
     fn exec(&self, unit: &str) -> Exec {
@@ -4192,6 +4207,10 @@ mod tests {
     impl Host for Fake {
         fn version(&self, binary: &Path, _unprivileged: bool) -> Option<String> {
             version_in(&std::fs::read_to_string(binary).ok()?)
+        }
+
+        fn capabilities(&self, _binary: &Path) -> Option<String> {
+            None
         }
 
         fn exec(&self, unit: &str) -> Exec {

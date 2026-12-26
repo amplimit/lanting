@@ -16,10 +16,11 @@
 //! with a key Lanting ships ([`crate::signature`]); one not verified is
 //! installed only with `--unsigned-ok`, as `lanting pack` takes a pack: a
 //! file, or an official release while Lanting ships no release key; never
-//! over a version that verified. Its binary must run here and say a version
-//! (`--version`, as nobody) of the release, one that runs in managed mode
-//! ([`MANAGED_SINCE`]): an adapter that does not would be started by the
-//! gateway and never get its settings.
+//! over a version that verified. Its binary must run here and say, as
+//! nobody, the release's version (`--version`) and that it runs in managed
+//! mode (`--capabilities` prints the JSON object `{"managed": 1}`; an
+//! adapter older than managed mode fails it): one that does not would be
+//! started by the gateway and never get its settings.
 //!
 //! Then the binary is put in place (root's, mode 0755, in one rename; the
 //! one before kept as `<name>.old`), the template unit this Lanting ships
@@ -63,13 +64,9 @@ use crate::{pack, progress};
 /// The template unit of every kind's adapter, as this Lanting ships it.
 const TEMPLATE: &str = include_str!("../../../contrib/systemd/lanting-channel@.service");
 
-/// The first release of each kind's adapter that runs in managed mode
-/// (steps 6 to 8 of issue #519): an older one is not installed.
-const MANAGED_SINCE: [(&str, &str); 3] = [
-    ("telegram", "0.4.0"),
-    ("lark", "0.4.0"),
-    ("discord", "0.4.0"),
-];
+/// The version of managed mode this Lanting speaks, as an adapter's
+/// `--capabilities` says it under `managed`.
+const MANAGED: u64 = 1;
 
 /// Where what `lanting channel` installed is recorded, `<kind>.toml` each.
 pub const RECORDS_DIR: &str = "/etc/lanting/channels";
@@ -496,8 +493,9 @@ impl Machine {
         }
     }
 
-    /// Unpack `kind`'s binary from `fetched` and ask it its version, as
-    /// nobody: the release's, and one that runs in managed mode.
+    /// Unpack `kind`'s binary from `fetched` and ask it, as nobody, its
+    /// version, which must be the release's, and whether it runs in managed
+    /// mode, which it must.
     fn stage(&self, kind: &str, fetched: &Fetched, host: &impl Host) -> anyhow::Result<Staged> {
         let name = adapter_name(kind);
         let dir = tempfile::Builder::new()
@@ -521,7 +519,14 @@ impl Machine {
         {
             bail!("the release is v{tag}, but its {name} says it is {version}: refusing it");
         }
-        runs_managed(kind, &version)?;
+        if !runs_managed(host.capabilities(&staged).as_deref()) {
+            bail!(
+                "{name} {version} does not run in managed mode, in which the gateway runs \
+                 adapters (`{name} --capabilities` does not say {{\"managed\": {MANAGED}}}): \
+                 install a release that does, or run this one as before, with a config file of \
+                 its own (docs/en/channels.md)"
+            );
+        }
         Ok(Staged { dir, version })
     }
 
@@ -770,8 +775,7 @@ impl Machine {
     }
 
     /// The archive `wanted` names, of `kind`'s adapter: for a release, with
-    /// its tag, refused before it is downloaded unless it runs in managed
-    /// mode.
+    /// its tag.
     async fn fetch(
         &self,
         http: &reqwest::Client,
@@ -785,7 +789,6 @@ impl Machine {
             Wanted::Version(version) => Some(version.as_str()),
         };
         let (tag, notes) = self.release_of(http, github, kind, version).await?;
-        runs_managed(kind, &tag)?;
         self.download(http, github, kind, &tag, notes).await
     }
 }
@@ -812,28 +815,14 @@ fn shown_source(source: &Source) -> String {
     }
 }
 
-/// The first version of `kind`'s adapter that runs in managed mode.
-fn managed_since(kind: &str) -> &'static str {
-    MANAGED_SINCE
-        .iter()
-        .find(|(k, _)| *k == kind)
-        .map_or("0.0.0", |(_, version)| *version)
-}
-
-/// Refuse `version` of `kind`'s adapter unless it runs in managed mode.
-fn runs_managed(kind: &str, version: &str) -> anyhow::Result<()> {
-    let since = managed_since(kind);
-    let name = adapter_name(kind);
-    match release::parse_version(version) {
-        Some(v) if release::parse_version(since).is_some_and(|since| v >= since) => Ok(()),
-        Some(_) => bail!(
-            "{name} {} does not run in managed mode, in which the gateway runs adapters: that \
-             comes with {since}. Install {since} or later once it is out, or run this one as \
-             before, with a config file of its own (docs/en/channels.md)",
-            version.trim_start_matches('v')
-        ),
-        None => bail!("{name} says it is {version:?}, which is not a version"),
-    }
+/// Whether an adapter whose `--capabilities` printed `printed` (`None`:
+/// it failed, as one older than managed mode does) runs in the managed
+/// mode this Lanting speaks: a JSON object whose `managed` is [`MANAGED`].
+fn runs_managed(printed: Option<&str>) -> bool {
+    printed
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text.trim()).ok())
+        .and_then(|said| said.get("managed").and_then(serde_json::Value::as_u64))
+        == Some(MANAGED)
 }
 
 /// Refuse what `checked` shows when it is not verified and `previous`, the
@@ -1051,7 +1040,6 @@ pub async fn update(
                 println!("{name} {installed} is the latest release.");
                 return refresh(machine, host, kind).await;
             }
-            runs_managed(kind, &tag)?;
             machine.download(http, github, kind, &tag, notes).await?
         }
         wanted => machine.fetch(http, github, kind, wanted).await?,
@@ -1285,9 +1273,6 @@ pub(crate) async fn update_step(
         Plan::Install if check => return row.now(Status::Newer, "newer release out"),
         Plan::Install => {}
     }
-    if let Err(e) = runs_managed(kind, &tag) {
-        return skipped(row, format!("{e:#}"));
-    }
     let fetched = match machine.download(http, github, kind, &tag, notes).await {
         Ok(fetched) => fetched,
         Err(e) => return failed(row, format!("{e:#}")),
@@ -1389,6 +1374,13 @@ mod tests {
         fn version(&self, binary: &Path, _unprivileged: bool) -> Option<String> {
             let text = std::fs::read_to_string(binary).ok()?;
             update::version_in(&format!("x {}", text.trim()))
+        }
+
+        /// A binary whose text has a line `old` fails `--capabilities`, as
+        /// an adapter older than managed mode does.
+        fn capabilities(&self, binary: &Path) -> Option<String> {
+            let text = std::fs::read_to_string(binary).ok()?;
+            (!text.lines().any(|line| line == "old")).then(|| "{\"managed\":1}\n".to_string())
         }
 
         fn exec(&self, unit: &str) -> Exec {
@@ -1543,22 +1535,24 @@ mod tests {
         assert!(TEMPLATE.contains(&format!(
             "as\n# {TEMPLATE_DIR}/lanting-channel-<kind>@.service"
         )));
-        for kind in KINDS {
-            assert!(MANAGED_SINCE.iter().any(|(k, _)| *k == kind), "{kind}");
-        }
     }
 
     #[test]
-    fn only_a_release_that_runs_in_managed_mode_is_taken() {
-        runs_managed("telegram", "0.4.0").unwrap();
-        runs_managed("lark", "v0.5.1").unwrap();
-        let err = runs_managed("discord", "v0.3.0").unwrap_err().to_string();
-        assert!(
-            err.contains("lanting-channel-discord 0.3.0 does not run in managed mode")
-                && err.contains("comes with 0.4.0"),
-            "{err}"
-        );
-        assert!(runs_managed("telegram", "latest").is_err());
+    fn only_an_adapter_that_says_it_runs_in_managed_mode_is_taken() {
+        assert!(runs_managed(Some("{\"managed\":1}")));
+        assert!(runs_managed(Some("{\"managed\": 1, \"files\": true}\n")));
+        for printed in [
+            None,
+            Some(""),
+            Some("{\"managed\":2}"),
+            Some("{\"managed\":\"1\"}"),
+            Some("{\"managed\":0}"),
+            Some("[1]"),
+            Some("managed=1"),
+            Some("{\"other\":1}"),
+        ] {
+            assert!(!runs_managed(printed), "{printed:?}");
+        }
         assert!(check_kind("slack").is_err());
         assert_eq!(check_kind("lark").unwrap(), "lark");
     }
@@ -1630,7 +1624,7 @@ mod tests {
         let machine = machine_in(dir.path(), &[]);
         let fake = Fake::on(&machine, "lark");
         let (http, github) = offline();
-        let old = file_of(dir.path(), "old.tar.gz", &archive_of("lark", "0.3.0"));
+        let old = file_of(dir.path(), "old.tar.gz", &archive_of("lark", "0.3.0\nold"));
         let err = install(
             &machine,
             &fake,
@@ -1663,8 +1657,9 @@ mod tests {
         assert!(!machine.binary("lark").exists());
         assert!(!machine.template("lark").exists());
 
-        // The latest release is older than managed mode: not even downloaded.
-        let (http, github) = releases_with("lark", "0.3.0", "", b"never", None).await;
+        // The latest release is older than managed mode.
+        let archive = archive_of("lark", "0.3.0\nold");
+        let (http, github) = releases_with("lark", "0.3.0", "", &archive, None).await;
         let err = install(
             &machine,
             &fake,

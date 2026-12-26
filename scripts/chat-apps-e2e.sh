@@ -19,7 +19,7 @@
 #                 and the answer says `sudo lanting channel install telegram`;
 #                 its token may be shown then;
 #               - `lanting channel install telegram --file` refuses a release
-#                 older than managed mode, and one not signed without
+#                 older than managed mode (it fails --capabilities), and one not signed without
 #                 --unsigned-ok; with it, puts the binary (root's, 0755) and
 #                 the template unit in place and records them;
 #               - once installed, the gateway runs it as
@@ -180,10 +180,13 @@ token_now() {
 
 # A release of the stand-in at version $1 in directory $2, as the adapter's
 # releases are: lanting-channel-telegram-<target>.tar.gz and its .sha256,
-# unsigned. Its binary says the version and runs $SCRIPT as a child, so that
-# the unit's process is the binary installed. Prints the archive's path.
+# unsigned. Its binary says the version, and with $3 = managed says
+# {"managed":1} for --capabilities (otherwise it fails it, as an adapter
+# older than managed mode does), and runs $SCRIPT as a child, so that the
+# unit's process is the binary installed. Prints the archive's path.
 release_of() {
-    local version=$1 dir=$2 archive
+    local version=$1 dir=$2 managed=0 archive
+    [ "${3:-}" = managed ] && managed=1
     mkdir -p "$dir/bin"
     cat >"$dir/stub.c" <<'C'
 #include <stdio.h>
@@ -194,6 +197,14 @@ release_of() {
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--version") == 0) {
         printf("lanting-channel-telegram %s\n", VERSION);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--capabilities") == 0) {
+        if (!MANAGED) {
+            fprintf(stderr, "error: unexpected argument '--capabilities' found\n");
+            return 2;
+        }
+        printf("{\"managed\":1}\n");
         return 0;
     }
     pid_t pid = fork();
@@ -218,7 +229,7 @@ int main(int argc, char **argv) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 C
-    cc -O2 -DVERSION="\"$version\"" -DSCRIPT="\"$SCRIPT\"" -o "$dir/bin/lanting-channel-telegram" "$dir/stub.c"
+    cc -O2 -DVERSION="\"$version\"" -DSCRIPT="\"$SCRIPT\"" -DMANAGED="$managed" -o "$dir/bin/lanting-channel-telegram" "$dir/stub.c"
     archive="$dir/lanting-channel-telegram-$(uname -m)-unknown-linux-musl.tar.gz"
     tar -czf "$archive" -C "$dir/bin" lanting-channel-telegram
     (cd "$dir" && sha256sum "$(basename "$archive")" >"$(basename "$archive").sha256")
@@ -453,7 +464,7 @@ run() {
     install -D -m 0755 -o root -g root "$WORK/adapter.py" "$SCRIPT"
     local old_release release said
     old_release="$(release_of 0.3.0 "$WORK/r030")"
-    release="$(release_of 0.4.0 "$WORK/r040")"
+    release="$(release_of 0.4.0 "$WORK/r040" managed)"
     said="$(lanting channel install telegram --file "$old_release" --unsigned-ok --yes 2>&1)" \
         && die "a release older than managed mode was installed: $said"
     grep -q "does not run in managed mode" <<<"$said" \
@@ -561,7 +572,7 @@ run() {
     run_before="$(invocation "$UNIT")"
     rm -f "$STATE/settings.json"
     local newer
-    newer="$(release_of 0.4.1 "$WORK/r041")"
+    newer="$(release_of 0.4.1 "$WORK/r041" managed)"
     lanting channel update telegram --file "$newer" --unsigned-ok --yes \
         || die "lanting channel update telegram --file failed"
     [ "$("$ADAPTER" --version)" = "lanting-channel-telegram 0.4.1" ] || die "$ADAPTER is not 0.4.1"
