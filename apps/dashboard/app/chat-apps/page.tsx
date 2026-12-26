@@ -69,27 +69,56 @@ export default function ChatAppsPage() {
   const t = useTranslations("chatApps");
   const [view, setView] = useState<ChatAppsView | null>(null);
   const [error, setError] = useState<{ status: number; message: string } | null>(null);
-  const load = useCallback(() => {
-    api.chatApps.list().then(
-      (v) => {
-        setView(v);
-        setError(null);
-      },
-      (e: unknown) =>
-        setError({
-          status: e instanceof ApiError ? e.status : 0,
-          message: e instanceof Error ? e.message : String(e),
-        }),
-    );
+  // The request under way: one asked after it, or the page going away or
+  // out of view, ends it.
+  const asking = useRef<AbortController | null>(null);
+  const load = useCallback(async (): Promise<void> => {
+    asking.current?.abort();
+    const ask = new AbortController();
+    asking.current = ask;
+    try {
+      const v = await api.chatApps.list(ask.signal);
+      if (ask.signal.aborted) return;
+      setView(v);
+      setError(null);
+    } catch (e: unknown) {
+      if (ask.signal.aborted) return;
+      setError({
+        status: e instanceof ApiError ? e.status : 0,
+        message: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      if (asking.current === ask) asking.current = null;
+    }
   }, []);
-  useEffect(load, [load]);
+  const reload = useCallback(() => void load(), [load]);
   // How each is doing changes as its adapter connects: asked again while
-  // the page is in view.
+  // the page is in view, each time a while after the last answer came.
   useEffect(() => {
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") load();
-    }, REFRESH_MS);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let round = 0;
+    const ask = () => {
+      clearTimeout(timer);
+      const mine = ++round;
+      void load().then(() => {
+        if (mine === round && document.visibilityState === "visible") timer = setTimeout(ask, REFRESH_MS);
+      });
+    };
+    const stop = () => {
+      round++;
+      clearTimeout(timer);
+      asking.current?.abort();
+    };
+    const visibility = () => {
+      if (document.visibilityState === "visible") ask();
+      else stop();
+    };
+    ask();
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      document.removeEventListener("visibilitychange", visibility);
+      stop();
+    };
   }, [load]);
 
   const secretsKey = view?.secrets_key !== false;
@@ -104,7 +133,7 @@ export default function ChatAppsPage() {
           <div className="notice notice-danger mb-4" role="alert">
             {error.status === 403 ? t("notOperator") : t("loadFailed", { why: error.message })}
             {error.status !== 403 && (
-              <button type="button" className="btn-quiet ml-3" onClick={load}>
+              <button type="button" className="btn-quiet ml-3" onClick={reload}>
                 {t("retry")}
               </button>
             )}
@@ -132,7 +161,7 @@ export default function ChatAppsPage() {
                 apps={view.accounts.filter((a) => a.channel === kind.kind)}
                 agents={view.agents ?? []}
                 secretsKey={secretsKey}
-                onChanged={load}
+                onChanged={reload}
               />
             ))}
           </>
@@ -627,7 +656,7 @@ function Notes({
         <div key="exiting" className="notice notice-attention text-sm">
           <p className="m-0">{t("problem.keepsExiting", { count: unit.restarts ?? 0 })}</p>
           <Commands
-            lines={[`journalctl -u '${unit.unit}' -n 50`, `sudo lanting channel install ${app.channel}`]}
+            lines={[unit.logs, `sudo lanting channel install ${app.channel}`]}
             label={t("adapter.commandsLabel")}
             all={false}
           />
@@ -683,7 +712,8 @@ type Outcome =
   | { kind: "saved"; text: string }
   | { kind: "partial"; text: string }
   | { kind: "refused"; refusal: ChatAppRefusal | null; why: string; status: number }
-  | { kind: "failed"; why: string };
+  | { kind: "failed"; why: string }
+  | { kind: "reloaded" };
 
 function outcomeOf(e: unknown): Outcome {
   const why = e instanceof Error ? e.message : String(e);
@@ -706,6 +736,13 @@ function OutcomeNotice({ outcome, kind, onStale }: { outcome: Outcome; kind: str
     return (
       <p className="notice notice-attention m-0 text-sm wrap-anywhere" role="alert">
         {outcome.text}
+      </p>
+    );
+  }
+  if (outcome.kind === "reloaded") {
+    return (
+      <p className="notice notice-attention m-0 text-sm" role="status">
+        {t("form.reloaded")}
       </p>
     );
   }
@@ -916,6 +953,29 @@ function same(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
 }
 
+/**
+ * What `draft` changes of `base`, the chat app as the form was opened with
+ * it, sent with that revision: so a change made elsewhere since is refused,
+ * not undone. `null` when nothing changes.
+ */
+function changeOf(draft: Draft, base: ChatAppView, kind: ChatAppKind): ChatAppChange | null {
+  const change: ChatAppChange = {};
+  if ((draft.agent || null) !== base.agent_id) change.agent_id = draft.agent || null;
+  if (draft.dm !== base.dm_policy) change.dm_policy = draft.dm;
+  if (!same(lines(draft.allowFrom), base.allow_from)) change.allow_from = lines(draft.allowFrom);
+  if (draft.groups !== base.group_policy) change.group_policy = draft.groups;
+  if (!same(lines(draft.allowGroups), base.allow_groups)) change.allow_groups = lines(draft.allowGroups);
+  if (!same(lines(draft.admins), base.admins)) change.admins = lines(draft.admins);
+  const username = draft.botUsername.trim().replace(/^@+/, "") || null;
+  if (username !== base.bot_username) change.bot_username = username;
+  const settings = settingsOf(draft, kind);
+  const keys = new Set([...Object.keys(settings), ...Object.keys(base.settings)]);
+  if ([...keys].some((k) => settings[k] !== base.settings[k])) change.settings = settings;
+  if (Object.keys(change).length === 0) return null;
+  if (base.revision !== null) change.revision = base.revision;
+  return change;
+}
+
 /** Adding a chat app, or changing one: its secrets written, never read back. */
 function AppForm({
   formId,
@@ -940,13 +1000,31 @@ function AppForm({
   const t = useTranslations("chatApps");
   const uid = useId();
   const field = (name: string) => `${uid}-${name}`;
+  // The chat app as the form was opened with it: `app` is asked for anew
+  // while the form is open, and what changed elsewhere since is not this
+  // form's to send.
+  const [base, setBase] = useState<ChatAppView | undefined>(app);
   const [draft, setDraft] = useState<Draft>(() => draftOf(app, agents));
   const [touched, setTouched] = useState(false);
   const [saving, setSaving] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [replacing, setReplacing] = useState<Record<string, boolean>>({});
+  // The chat app as it was when looking again was asked for: the form
+  // takes the next one read, keeping the secrets typed in.
+  const [stale, setStale] = useState<ChatAppView | null>(null);
+  if (stale && app && app !== stale) {
+    setStale(null);
+    setBase(app);
+    setDraft((was) => ({ ...draftOf(app, agents), secrets: was.secrets }));
+    setTouched(false);
+    setOutcome({ kind: "reloaded" });
+  }
+  const lookAgain = () => {
+    if (app) setStale(app);
+    onStale();
+  };
   const form = useRef<HTMLFormElement>(null);
-  const errors = check(draft, kind, app, t);
+  const errors = check(draft, kind, base, t);
   const shown = touched ? errors : {};
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) => {
     setDraft((was) => ({ ...was, [key]: value }));
@@ -979,7 +1057,7 @@ function AppForm({
       let channel = kind.kind;
       let accountId = draft.id;
       let changed = false;
-      if (!app) {
+      if (!base) {
         const made: NewChatApp = {
           channel,
           account_id: draft.id,
@@ -995,22 +1073,10 @@ function AppForm({
         await api.chatApps.create(made);
         changed = true;
       } else {
-        channel = app.channel;
-        accountId = app.account_id;
-        const change: ChatAppChange = {};
-        if ((draft.agent || null) !== app.agent_id) change.agent_id = draft.agent || null;
-        if (draft.dm !== app.dm_policy) change.dm_policy = draft.dm;
-        if (!same(lines(draft.allowFrom), app.allow_from)) change.allow_from = lines(draft.allowFrom);
-        if (draft.groups !== app.group_policy) change.group_policy = draft.groups;
-        if (!same(lines(draft.allowGroups), app.allow_groups)) change.allow_groups = lines(draft.allowGroups);
-        if (!same(lines(draft.admins), app.admins)) change.admins = lines(draft.admins);
-        const username = draft.botUsername.trim().replace(/^@+/, "") || null;
-        if (username !== app.bot_username) change.bot_username = username;
-        const settings = settingsOf(draft, kind);
-        const keys = new Set([...Object.keys(settings), ...Object.keys(app.settings)]);
-        if ([...keys].some((k) => settings[k] !== app.settings[k])) change.settings = settings;
-        if (Object.keys(change).length > 0) {
-          if (app.revision !== null) change.revision = app.revision;
+        channel = base.channel;
+        accountId = base.account_id;
+        const change = changeOf(draft, base, kind);
+        if (change) {
           await api.chatApps.update(channel, accountId, change);
           changed = true;
         }
@@ -1031,7 +1097,7 @@ function AppForm({
         setOutcome({ kind: "saved", text: t("form.unchanged") });
         return;
       }
-      onSaved(app ? t("form.saved") : kindRuns ? t("form.added") : t("form.addedNotRun"), true);
+      onSaved(base ? t("form.saved") : kindRuns ? t("form.added") : t("form.addedNotRun"), true);
     } catch (err) {
       setOutcome(outcomeOf(err));
     } finally {
@@ -1059,10 +1125,10 @@ function AppForm({
       aria-labelledby={`${formId}-title`}
     >
       <h3 id={`${formId}-title`} className="m-0 text-sm font-medium" style={labelColor}>
-        {app ? t("form.editTitle", { name: app.account_id }) : t("form.addTitle", { kind: kind.kind })}
+        {base ? t("form.editTitle", { name: base.account_id }) : t("form.addTitle", { kind: kind.kind })}
       </h3>
 
-      {!app && (
+      {!base && (
         <div className="grid gap-1">
           <label htmlFor={field("id")} className="label" style={{ marginBottom: 0 }}>
             {t("form.id")}
@@ -1107,7 +1173,7 @@ function AppForm({
             </div>
             <p id={`${field(setting.name)}-hint`} className="m-0 text-xs" style={muted}>
               {setting.name === "domain"
-                ? app && !app.settings.domain
+                ? base && !base.settings.domain
                   ? t("form.domainUnsetHint")
                   : t("form.domainHint")
                 : null}
@@ -1140,7 +1206,7 @@ function AppForm({
 
       {kind.secrets.map((name) => {
         const key = `secret-${name}`;
-        const isSet = app?.secrets[name] === "set";
+        const isSet = base?.secrets[name] === "set";
         const open = !isSet || replacing[name];
         return (
           <div key={name} className="grid gap-1">
@@ -1204,7 +1270,7 @@ function AppForm({
           onChange={(e) => set("agent", e.target.value)}
         >
           <option value="">{t("form.agentNone")}</option>
-          {app?.agent_id && !agentOf(agents, app.agent_id) && <option value={app.agent_id}>{t("app.agentGone")}</option>}
+          {base?.agent_id && !agentOf(agents, base.agent_id) && <option value={base.agent_id}>{t("app.agentGone")}</option>}
           {agents.map((a) => (
             <option key={a.id} value={a.id}>
               {owners.size > 1 && a.owner ? t("form.agentOf", { name: a.name, owner: a.owner }) : a.name}
@@ -1338,11 +1404,11 @@ function AppForm({
           {t("form.errors.fixAbove")}
         </p>
       )}
-      {outcome && <OutcomeNotice outcome={outcome} kind={kind.kind} onStale={onStale} />}
+      {outcome && <OutcomeNotice outcome={outcome} kind={kind.kind} onStale={lookAgain} />}
 
       <div className="flex flex-wrap items-center gap-3">
         <button type="submit" className="btn-primary" disabled={saving}>
-          {saving ? (app ? t("form.saving") : t("form.adding")) : app ? t("form.save") : t("form.add")}
+          {saving ? (base ? t("form.saving") : t("form.adding")) : base ? t("form.save") : t("form.add")}
         </button>
         <button type="button" className="btn-ghost" onClick={onCancel} disabled={saving}>
           {t("form.cancel")}

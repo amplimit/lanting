@@ -2150,7 +2150,7 @@ export const api = {
   },
   /** The chat apps the gateway runs (issue #519): the operator's. Adapters are installed with `lanting channel install`, never from here. */
   chatApps: {
-    list: () => request<ChatAppsView>("/settings/chat-apps"),
+    list: (signal?: AbortSignal) => request<ChatAppsView>("/settings/chat-apps", { signal }),
     create: (app: NewChatApp) =>
       request<{ chat_app: ChatAppView }>("/settings/chat-apps", { method: "POST", body: JSON.stringify(app) }),
     update: (channel: string, id: string, change: ChatAppChange) =>

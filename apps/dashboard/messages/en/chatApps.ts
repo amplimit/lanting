@@ -156,6 +156,7 @@ const chatApps = {
     saving: "saving…",
     cancel: "cancel",
     unchanged: "Nothing changed.",
+    reloaded: "Reloaded: the form shows the chat app as it is now, with the secrets you typed. Make your change again, then save.",
     added: "Added. The gateway starts its adapter now; its state shows here in a moment.",
     addedNotRun: "Added. It runs once its adapter is installed.",
     saved: "Saved. The adapter is sent the new settings at once.",
