@@ -3290,12 +3290,18 @@ mod tests {
             }
         }
 
-        /// What the gateway logs from now on, kept, for this thread. Every
-        /// test here that reads the log, or reaches a callsite another reads,
-        /// takes one: with a single scoped subscriber, tracing takes a
-        /// callsite's interest from the default of the thread that reaches it
-        /// first, and a thread without one would keep it from the others.
-        fn logging() -> (Logged, tracing::subscriber::DefaultGuard) {
+        /// What the gateway logs from now on, kept, for this thread, while
+        /// what it returns is held. With a single scoped subscriber anywhere,
+        /// tracing takes a callsite's interest from the default of the thread
+        /// that reaches it first, so a test on another thread, without one,
+        /// that first reached a line this test reads would keep it from this
+        /// test. A second subscriber, kept with it and wanting nothing, makes
+        /// tracing ask every subscriber set up instead, and works out again,
+        /// as it is set up, the lines reached before.
+        fn logging() -> (
+            Logged,
+            (tracing::subscriber::DefaultGuard, tracing::Dispatch),
+        ) {
             let logged = Logged::default();
             let guard = tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
@@ -3306,7 +3312,8 @@ mod tests {
                     .with_ansi(false)
                     .finish(),
             );
-            (logged, guard)
+            let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            (logged, (guard, second))
         }
 
         /// The next frame of `adapter`, whatever it is connected over.
@@ -4042,12 +4049,6 @@ mod tests {
             let token = adapter_token(&f.state, &AccountKey::new("lark", "sales"))
                 .await
                 .expect("token");
-
-            // The refusals below are looked for in the log. A test on
-            // another thread that first reached the refusal's log line while
-            // this test's subscriber was being set up can have left it off
-            // for every subscriber: work out again which subscribers want it.
-            tracing::callsite::rebuild_interest_cache();
 
             // Over TCP, from loopback as a forwarder would connect, managed
             // or not: refused.
