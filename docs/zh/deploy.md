@@ -70,6 +70,7 @@ lanting.example.com {
 
 nginx 的示例见[账号与多用户模式](accounts.md#accounts)。
 
+<a id="under-a-path-of-a-shared-host"></a>
 ### 放在共用主机名的一个路径下
 
 一个主机名下可以放多个兰亭，各占一个路径，例如 `https://app.lanting.dev/schen/`。放在路径下不需要配置：代理在转发前去掉这个路径，并用 `X-Forwarded-Prefix` 请求头告诉网关，网关把它加在回复里的每个地址前面（页面、脚本、API、网页聊天、重定向、cookie）。不带这个请求头的请求按根路径回答，所以经隧道访问 `127.0.0.1:3000` 和以前一样。这个请求头只认来自回环地址的，启用 `trust_header` 时只认 `allowed_proxies` 里的，其他来源带来的一律丢弃；可信代理发来的值如果不是路径里的一段（由字母、数字和 `. _ ~ -` 组成；末尾的 `/` 会被去掉，单独一个 `/` 就是根路径），回答 400。只允许一段，是因为浏览器会把 `/a` 的 cookie 也发给 `/a/b`：不能有兰亭放在另一个兰亭的路径下面。
@@ -96,7 +97,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Real-IP $remote_addr;
         # 客户端是否经由 TLS 连接，供聊天应用的适配器判断：在这里设置，
-        # 覆盖客户端或 CDN 发来的值，不要原样转发。
+        # 覆盖客户端或 CDN 发来的值，从不原样转发。
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 1h;
     }

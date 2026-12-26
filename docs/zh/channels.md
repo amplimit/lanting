@@ -61,7 +61,7 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 <a id="chat-apps-on-the-dashboard"></a>
 ### 在仪表盘上
 
-运维者的**聊天应用**页面（`/chat-apps`）按类型（Telegram、Lark / 飞书、Discord）列出聊天应用，config.toml 的账号也在其中，只读。每个类型都会说明它的适配器是否已安装在服务器上；没有安装（或程序缺失、不是只有 root 能修改）时，给出要在服务器上运行的 `sudo lanting channel install <kind>`：仪表盘从不安装任何东西。一段简短的说明告诉你先要在平台上做什么，并链接到适配器自己的步骤：从 BotFather 获得的机器人；带机器人、使用长连接接收事件并订阅了 `im.message.receive_v1` 的 Lark 或飞书应用；机器人开启了“消息内容”特权意图的 Discord 应用。
+运维者的**聊天应用**页面（`/chat-apps`）按类型（Telegram、Lark / 飞书、Discord）列出聊天应用，config.toml 的账号也在其中，只读。每个类型都会说明它的适配器是否已安装在服务器上；没有安装（或程序缺失、不是只有 root 能修改）时，给出要在服务器上运行的 `sudo lanting channel install <kind>`：仪表盘从不安装任何东西。一段简短的说明告诉你先要在平台上做什么，并链接到适配器自己的步骤：从 BotFather 获得的机器人；带机器人、使用长连接接收事件并订阅了 `im.message.receive_v1` 的 Lark 或飞书应用；机器人开启了“消息内容”意图（Message Content intent）的 Discord 应用。
 
 每个聊天应用显示它的状况（已连接、正在连接、被平台拒绝、无法连接平台、正在启动、未运行、已暂停）、它以哪个 Agent 回复、Lark 应用是 Lark 还是飞书以及它的应用 ID、各个密钥是否已设置，以及谁能给它发消息。妨碍它工作的原因会连同该怎么做一起说明：密钥未设置；密钥未发送，因为网关没有 `LANTING_AGE_KEY`，或者适配器的连接既不是本机回环也不是 TLS；平台拒绝了它的凭证；查看适配器日志的命令；适配器不断退出或不以托管模式运行时，安装其最新版本的命令；适配器最近报告的错误（已去掉其中的机密）。
 
@@ -73,7 +73,7 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 以 root 身份、作为 systemd 单元 `lanting` 的主进程运行的网关（install.sh 就是这样安装的）会自己运行它保存的每个聊天应用的适配器：每个聊天应用一个进程，作为 systemd 模板单元的实例 `lanting-channel-<kind>@<id>.service` 运行，其中的 id 按 `systemd-escape` 的方式转义（`-` 写作 `\x2d`：`lanting-channel-lark@eu\x2dsales.service`）。每个实例以自己专属的用户运行（`DynamicUser=yes`），系统目录只读、看不到家目录、没有任何特权，两次运行之间需要保留的数据放在 `/var/lib/lanting-channel-<kind>/<id>`。
 
 - **由 root 在命令行安装。** 模板单元 `lanting-channel-<kind>@.service` 和适配器的程序 `/usr/local/bin/lanting-channel-<kind>` 用 `sudo lanting channel install <kind>` 安装（见[安装适配器](#installing-an-adapter)；模板就是 `contrib/systemd/lanting-channel@.service`）。网关自己不安装任何东西。某个类型安装之前，它的聊天应用不会运行，并且每个都会说明：`unit.cannot_run.reason` 为 `not_installed`，要运行的命令在 `unit.cannot_run.run` 中。程序不存在，或者不是只有 root 能修改（它本身或所在目录可被他人写入）时，同样不会运行（`no_binary`、`binary_unsafe`），网关已在运行的该类型实例也会被停止：systemd 会运行别人放在那里的东西。实例因此被停止的每个聊天应用都会换一个新的适配器令牌（审计记为 `chat_app.token.regenerated`，带 `"by": "gateway"`），因为以它的身份运行过的东西可能留下了原来的令牌；在程序修好之前，该类型的聊天应用不论经由套接字还是 TCP 都接入不了（403）。类型安装之后，网关会在一分钟内或下一次修改时启动其聊天应用的适配器。
-- **何时启动、重启和停止。** 网关在启动时、聊天应用每次变化时以及每分钟检查一次：为每个未暂停、未被 config.toml 遮蔽（`shadowed`）且策略可识别的聊天应用启动适配器；交给它的内容变化时（新的适配器令牌）重启它；聊天应用被暂停、删除或被遮蔽时停止它。应该运行却没有运行的实例（被手动停止、失败）会在下一次检查时重新启动：要停止适配器，请暂停聊天应用。适配器退出后 systemd 会重启它（`Restart=always`）：无法就地应用新 `settings` 的适配器可以直接退出，新会话打开时会收到新的设置。这些实例不会随网关一起停止：网关停止期间，每个因连不上而退出的适配器每隔几秒就会被重新启动（`RestartSec=5`，不限次数），网关恢复后会启动其中已停止的实例。要连同兰亭一起全部停止：`sudo systemctl stop lanting 'lanting-channel-*@*'`。
+- **何时启动、重启和停止。** 网关在启动时、聊天应用每次变化时以及每分钟检查一次：为每个未暂停、未被 config.toml 遮蔽（`shadowed`）且策略可识别的聊天应用启动适配器；交给它的内容变化时（新的适配器令牌）重启它；聊天应用被暂停、删除或被遮蔽时停止它。应该运行却没有运行的实例（被手动停止、失败）会在下一次检查时重新启动：要停止适配器，请暂停聊天应用。适配器退出后 systemd 会重启它（`Restart=always`）：无法就地应用新 `settings` 的适配器会退出，新会话打开时会收到新的设置。这些实例不会随网关一起停止：网关停止期间，每个因连不上而退出的适配器每隔几秒就会被重新启动（`RestartSec=5`，不限次数），网关恢复后会启动其中已停止的实例。要连同兰亭一起全部停止：`sudo systemctl stop lanting 'lanting-channel-*@*'`。
 - **接管聊天应用时换新的适配器令牌。** 网关每次重新写入某个实例的文件时（第一次运行该聊天应用的适配器、暂停之后、重启机器之后），都会先给这个聊天应用换一个新的适配器令牌（审计记为 `chat_app.token.regenerated`，带 `"by": "gateway"`），这样之前显示过或用过的令牌就再也接入不了。如果文件写不进去（比如 `/run` 满了），为它换的令牌会保留下来，下次重试时使用；第一次失败后等 5 秒重试，此后每次失败等待时间加倍，最长 5 分钟；在此期间聊天应用的 `unit.error` 会说明原因。
 - **只动自己的单元。** 网关写了某个实例的文件（见下文），这个实例才归网关管。网关从不启动、重启或停止其他实例：某个聊天应用的单元实例如果没有这个文件就在运行，即由别人启动，网关不会碰它，并会说明（`cannot_run.reason` 为 `foreign`，并给出让网关接管所需的 `systemctl stop` 命令）；config.toml 账号的单元网关也一概不碰（它们的适配器用自己的单元和配置文件）。
 - **网关写入的文件。** `/run/lanting/channels/<kind>/<id>.env`：属于 root，权限 0600，所在目录只有 root 可读；systemd 以 root 身份读取它，然后才以实例自己的用户启动适配器。其中有 `LANTING_MANAGED=1`、`LANTING_CHANNEL_ID`、`LANTING_ACCOUNT_ID`、`LANTING_GATEWAY_SOCKET`（`/run/lanting/channel.sock`）、`LANTING_GATEWAY`（网关的 `listen`，写成 `ws://` URL；`listen` 是通配地址时用回环地址）和 `LANTING_ADAPTER_TOKEN`；实例停止时文件被删除。其中没有任何平台机密：机密经由套接字发给适配器。`/run` 在开机时清空，网关启动时会重新写入这些文件。
@@ -84,7 +84,7 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 <a id="installing-an-adapter"></a>
 ### 安装适配器
 
-网关拿着聊天应用的机密去运行的东西，由 root 在服务器上安装，而不是在控制台上安装，这样安装它的人是能先看清它是什么的人。类型有 `telegram`、`lark` 和 `discord`：
+网关拿着聊天应用的机密去运行的东西，由 root 在服务器上安装，而不是在仪表盘上安装，这样安装它的人是能先看清它是什么的人。类型有 `telegram`、`lark` 和 `discord`：
 
 ```bash
 sudo lanting channel install telegram            # 最新发布版
@@ -94,11 +94,11 @@ sudo lanting channel update telegram             # 有更新的发布版就安�
 sudo lanting channel remove telegram
 ```
 
-- **它接受什么。** `amplimit/lanting-channel-<kind>` 的发布版：适合本机的 `lanting-channel-<kind>-<arch>-unknown-linux-musl.tar.gz`，以及它的 `.sha256` 和 minisign 签名 `.minisig`；或者用 `--file` 指定你带来的这样一个压缩包，如果有的话旁边放上这两个文件。压缩包必须与校验和一致，签名用兰亭自带的密钥验证，与[能力包](packs.md#installing-a-pack)相同。签名验证不通过或者没有签名的，只有加上 `--unsigned-ok` 才会安装：对文件可以；对官方发布版，只在兰亭还没有自带发布密钥期间可以（适配器从托管模式起的发布版都用 minisign 签名，但当前的兰亭还没有自带密钥：从自带密钥的那个兰亭版本起，验证不通过的官方发布版一律拒绝，不论是否加 `--unsigned-ok`）；永远不会装在一个验证通过的版本之上。签名来自兰亭信任的密钥却验证不通过的，永远不会安装。发布说明可以写明所需的兰亭版本（`Requires Lanting >= X.Y.Z`，按 `lanting update` 的方式读取）；需要更新兰亭的会被拒绝。它的程序必须能在本机运行，并以 `nobody` 身份输出 `lanting-channel-<kind> <version>`（`--version`），版本与发布版一致，而且必须支持托管模式：`--capabilities` 必须以 0 退出，并输出一个 `managed` 为 `1` 的 JSON 对象（`{"managed":1}`）。比托管模式更旧的适配器不认识 `--capabilities`；它会被网关启动，却永远拿不到设置，所以会被拒绝，并说明该怎么做。
+- **它接受什么。** `amplimit/lanting-channel-<kind>` 的发布版：适合本机的 `lanting-channel-<kind>-<arch>-unknown-linux-musl.tar.gz`，以及它的 `.sha256` 和 minisign 签名 `.minisig`；或者用 `--file` 指定你带来的这样一个压缩包，如果有的话旁边放上这两个文件。压缩包必须与校验和一致，签名用兰亭自带的密钥验证，与[能力包](packs.md#installing-a-pack)相同。官方发布版必须用兰亭的发布密钥（id `5BCACC88FF8F6BBB`，0.4.4 起自带；适配器从托管模式起的发布版都用 minisign 签名）通过验证：验证不通过或者没有签名的一律拒绝，不论是否加 `--unsigned-ok`。验证不通过或者没有签名的文件，只有加上 `--unsigned-ok` 才会安装；永远不会装在一个验证通过的版本之上。签名来自兰亭信任的密钥却验证不通过的，永远不会安装。发布说明可以写明所需的兰亭版本（`Requires Lanting >= X.Y.Z`，按 `lanting update` 的方式读取）；需要更新兰亭的会被拒绝。它的程序必须能在本机运行，并以 `nobody` 身份输出 `lanting-channel-<kind> <version>`（`--version`），版本与发布版一致，而且必须支持托管模式：`--capabilities` 必须以 0 退出，并输出一个 `managed` 为 `1` 的 JSON 对象（`{"managed":1}`）。比托管模式更旧的适配器不认识 `--capabilities`；它会被网关启动，却永远拿不到设置，所以会被拒绝，并说明该怎么做。
 - **它做什么。** 它先说明要安装什么（版本、来源、校验和、签名是否验证通过、会重启什么）并询问；`--yes` 表示同意。然后把程序放到 `/usr/local/bin/lanting-channel-<kind>`（属于 root，权限 0755，一次重命名完成；原来的保留为 `lanting-channel-<kind>.old`），把兰亭自带的模板单元（编译在 `lanting` 里，所以随兰亭的发布版而来，不来自任何别的地方）写为 `/usr/local/lib/systemd/system/lanting-channel-<kind>@.service`，让 systemd 重新读取（`systemctl daemon-reload`），并把安装的内容记录在 `/etc/lanting/channels/<kind>.toml`（版本、发布版或文件、压缩包的 sha256、签名）。网关会在一分钟内启动该类型聊天应用的适配器。对模板的本地修改请写在 drop-in 里（`systemctl edit lanting-channel-<kind>@`）：模板变化时会被覆盖。
 - **它重启什么。** `update` 只在最新发布版比已安装的新时才安装它（用 `--version` 或 `--file` 时安装指定的那个）；没有更新的版本时，它把模板更新为当前兰亭自带的版本。之后，运行这个程序且处于 active 状态的每个单元都会被重启并观察，方式与 `lanting update` 观察适配器相同：网关运行的该类型实例（文件在 `/run/lanting/channels/<kind>/` 中的那些），以及 config.toml 的账号运行同一个程序的单元（按 `lanting update` 的方式查找）；别人启动的实例从不重启。正在启动的单元（例如适配器退出后 systemd 正在重新启动它）不会被重启：它会在新程序上启动。网关的单元不处于 active 状态时，它的实例也不会被重启：没有网关它们无法运行，每个实例再次启动时都会用上新程序。实例以状态 75 退出（托管模式的适配器以此要求重新启动），或者在观察期间被网关重启的，会继续观察它的下一次运行，最多两次。在新程序上起不来的，会恢复原来的程序和模板，并在其上重新启动。
 - **删除。** 网关数据库中还有该类型未暂停的聊天应用时（会列出它们：请先暂停或删除），网关还在运行它的实例时，或者另有单元（config.toml 的账号的单元）在运行这个程序时，`remove` 会被拒绝。否则它删除模板，让 systemd 重新读取单元，再删除程序、之前保留的那份和记录。该类型已暂停的聊天应用保持不变；恢复后会显示适配器未安装。
-- **与 `lanting update` 一起。** `sudo lanting update` 在更新网关之后，用同样的步骤把这样安装的每个类型更新到该类型的最新发布版（见[升级](install.md#upgrading)）；它不接受 `--unsigned-ok`，所以验证不通过的官方发布版，只会装在一个用 `--unsigned-ok` 安装的版本之上，而且只在兰亭还没有自带发布密钥期间（表格中会注明）；从文件安装的，留给 `lanting channel update --file`。如果它装上了新的兰亭发布版，由新的 `lanting` 更新模板。
+- **与 `lanting update` 一起。** `sudo lanting update` 在更新网关之后，用同样的步骤把这样安装的每个类型更新到该类型的最新发布版（见[升级](install.md#upgrading)）；验证不通过的官方发布版不会安装，表格中会注明原因；从文件安装的，留给 `lanting channel update --file`。如果它装上了新的兰亭发布版，由新的 `lanting` 更新模板。
 - **一次一个。** `lanting channel` 持有 `lanting update` 持有的锁（程序旁边的 `.lanting-update.flock`），因为两者都会替换适配器的程序；被挡住的一方会说明是哪个命令持有它。
 
 <a id="managed-adapters"></a>
@@ -261,13 +261,13 @@ allow_groups = ["tg:-1001234567890"] # 配合 "allowlist" 使用
 <a id="who-can-reach-a-bot"></a>
 ## 谁能触达机器人
 
-Agent 的设置页面无需 CLI 即可管理其机器人（**who can reach the bot**，仅所有者可用；`GET /agents/{id}/channel-access`）。对于绑定到该 Agent 的每个账号，它可以设置谁能在私聊中给它发消息（`dm_policy`：已放行的人，或任何人），以及在群中的规则（`group_policy`：关闭、已放行的群，或它被加入的任何群）。对 config.toml 中账号的更改会写入它在 config.toml 中的 `[[channels.<channel>.accounts]]` 表，保留文件的其余部分（包括注释）；对网关保存的聊天应用的更改（见[网关保存的聊天应用](#chat-apps-from-the-dashboard)）会写入数据库。两者都立即生效，无需重启（`PUT .../channel-access/policy`，以 `channel_account.policy.changed` 记入审计日志，并附带原值）。写入的内容必须能被加载：如果 config.toml 以其他方式（内联表）定义该账号，或者存在网关无法加载的手动编辑，则文件保持原样、不做任何更改，页面会说明原因。将机器人向任何人开放之前会先确认。启用 `trust_header` 时，这里不能修改这些设置：config.toml 的账号在 config.toml 中修改，网关保存的聊天应用在关闭 `trust_header` 之前无法修改。开启群功能后，所有者会再次收到关闭期间被拒绝的群的通知；群功能关闭时无法放行群。该页面列出：
+Agent 的设置页面无需 CLI 即可管理其机器人（**谁能联系到机器人**，仅所有者可用；`GET /agents/{id}/channel-access`）。对于绑定到该 Agent 的每个账号，它可以设置谁能在私聊中给它发消息（`dm_policy`：已放行的人，或任何人），以及在群中的规则（`group_policy`：关闭、已放行的群，或它被加入的任何群）。对 config.toml 中账号的更改会写入它在 config.toml 中的 `[[channels.<channel>.accounts]]` 表，保留文件的其余部分（包括注释）；对网关保存的聊天应用的更改（见[网关保存的聊天应用](#chat-apps-from-the-dashboard)）会写入数据库。两者都立即生效，无需重启（`PUT .../channel-access/policy`，以 `channel_account.policy.changed` 记入审计日志，并附带原值）。写入的内容必须能被加载：如果 config.toml 以其他方式（内联表）定义该账号，或者存在网关无法加载的手动编辑，则文件保持原样、不做任何更改，页面会说明原因。将机器人向任何人开放之前会先确认。启用 `trust_header` 时，这里不能修改这些设置：config.toml 的账号在 config.toml 中修改，网关保存的聊天应用在关闭 `trust_header` 之前无法修改。开启群功能后，所有者会再次收到关闭期间被拒绝的群的通知；群功能关闭时无法放行群。该页面列出：
 
 - `allow_from` 中的发送者（只能在 config.toml 中修改）；
 - 通过邀请码或连接码、或由所有者放行的发送者，以及每个人是否已连接到兰亭账号（所有者自己的账号会被标注）。**remove** 会从其下一条消息起收回其访问权限（`DELETE .../channel-access/senders`）；所有者自己的已连接账号在连接期间始终保持放行。
 - 为它创建的邀请码。**make an invite code**（1 小时到 30 天）只显示一次邀请码，在已知机器人用户名时还会附带一个 `t.me` 链接；未使用的邀请码可以撤销。连接码属于各自用户本人，不会列出。
 - 可以使用它的群：`allow_groups` 中的群、所有者放行的群（**remove**），以及在 `open` 下它曾被使用过的群（群功能为 `off` 时不使用任何群，但已放行的群会保留，待开启后使用）。整个放行的服务器会标注为服务器，被放行的频道会注明其所属服务器；服务器中的频道按其适配器最近一次报告的名称显示，无论之后是否改过名，也无论它和它的服务器谁先被放行；
-- 它最近拒绝的发送者和群，群以其标题显示，服务器中的频道会附带其服务器，**let in the whole server** 会放行该服务器及其中的所有频道：显示是谁、大约多少次（按得到回复的次数计，每分钟最多 3 次）、最后一次的时间，以及最后所说内容的开头，其中看起来像配对码的部分会被略去。**let in** 放行他们（`POST .../channel-access/senders`），**dismiss** 则将其遗忘。每个账号保留最近发言的 100 个，保留 30 天。通过其他方式已放行的人（`allow_from`、邀请码、所有者的已连接账号）发送无效代码时不会被列出。
+- 它最近拒绝的发送者和群，群以其标题显示，服务器中的频道会附带其服务器，**放行整个服务器**会放行该服务器及其中的所有频道：显示是谁、大约多少次（按得到回复的次数计，每分钟最多 3 次）、最后一次的时间，以及最后所说内容的开头，其中看起来像配对码的部分会被略去。**let in** 放行他们（`POST .../channel-access/senders`），**dismiss** 则将其遗忘。每个账号保留最近发言的 100 个，保留 30 天。通过其他方式已放行的人（`allow_from`、邀请码、所有者的已连接账号）发送无效代码时不会被列出。
 
 也可以按 id 放行发送者。
 
