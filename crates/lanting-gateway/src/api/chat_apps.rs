@@ -4043,6 +4043,12 @@ mod tests {
                 .await
                 .expect("token");
 
+            // The refusals below are looked for in the log. A test on
+            // another thread that first reached the refusal's log line while
+            // this test's subscriber was being set up can have left it off
+            // for every subscriber: work out again which subscribers want it.
+            tracing::callsite::rebuild_interest_cache();
+
             // Over TCP, from loopback as a forwarder would connect, managed
             // or not: refused.
             let local = served(f.state.clone(), None).await;
