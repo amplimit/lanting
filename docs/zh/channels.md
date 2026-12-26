@@ -34,10 +34,10 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 <a id="chat-apps-from-the-dashboard"></a>
 ## 网关保存的聊天应用
 
-除了 config.toml 中的账号，网关还会把运维者通过管理 API（`/settings/chat-apps`，仅限运维者；对应的仪表盘页面之后提供）接入的聊天应用保存在自己的数据库中。两者并存，任何一方的修改都立即生效，无需重启：重新读取 config.toml 时，聊天应用保持不变；修改聊天应用时，config.toml 的账号也保持不变。
+除了 config.toml 中的账号，网关还会把运维者在仪表盘的**聊天应用**页面（见[在仪表盘上](#chat-apps-on-the-dashboard)）或通过管理 API（`/settings/chat-apps`）接入的聊天应用（仅限运维者）保存在自己的数据库中。两者并存，任何一方的修改都立即生效，无需重启：重新读取 config.toml 时，聊天应用保持不变；修改聊天应用时，config.toml 的账号也保持不变。
 
 - **以 config.toml 为准。** config.toml 中有的账号归 config.toml 管。网关在同一渠道、同一 id 下保存的聊天应用会以 `shadowed: true` 列出，只要 config.toml 中还有这个账号，它就不会运行。对于 config.toml 的账号，通过这个 API 只能修改 `dm_policy` 和 `group_policy`，并像 Agent 页面那样写入 config.toml（见[谁能触达机器人](#who-can-reach-a-bot)）；其余设置请在 config.toml 中修改。若 `[[bindings]]` 中有某个聊天应用账号的条目，则以它为准，而不是聊天应用指定的 Agent。
-- **聊天应用包含什么。** 一个 `telegram`、`lark`（Lark 或飞书，仅支持长连接）或 `discord` 账号；一个由 1 到 64 个小写字母、数字、`-` 和 `_` 组成的 id；它绑定的 Agent；与 config.toml 账号相同的策略（`dm_policy`、`allow_from`、`group_policy`、`allow_groups`、`admins`、`bot_username`）；以及平台的非机密设置（Lark：`app_id`，以及 `domain`，取 `lark` 或 `feishu`）。Agent 页面设置其策略的方式与 config.toml 的账号相同，只是写入数据库。
+- **聊天应用包含什么。** 一个 `telegram`、`lark`（Lark 或飞书，仅支持长连接）或 `discord` 账号；一个由 1 到 64 个小写字母、数字、`-` 和 `_` 组成的 id；它绑定的 Agent；与 config.toml 账号相同的策略（`dm_policy`、`allow_from`、`group_policy`、`allow_groups`、`admins`、`bot_username`）；以及平台的非机密设置（Lark：`app_id`，以及 `domain`：`lark`，即 open.larksuite.com 上的国际版，或 `feishu`，即 open.feishu.cn 上的飞书）。Lark 聊天应用必须指明 `domain` 才能创建，因为在其中一个上创建的应用，另一个并不认识：没有默认值。0.4.4 之前创建、没有 `domain` 的聊天应用照旧运行（其适配器按 `lark` 处理），直到设置为止；一旦设置，就不能再去掉。Agent 页面设置其策略的方式与 config.toml 的账号相同，只是写入数据库。
 - **适配器令牌。** 由网关生成，保存为凭据 `channel:<kind>` / `<id>`（用 `LANTING_AGE_KEY` 加密；没有它就无法创建聊天应用），因此适配器的接入方式与 config.toml 的账号相同。只有明确要求时才显示令牌：在创建它的请求或 `POST .../token` 上加 `?show_token=true`，而且只在网关不运行该聊天应用的适配器时才显示；网关运行适配器时，它把令牌交给自己启动的适配器，不向任何人显示（409；见[网关运行的适配器](#adapters-the-gateway-runs)）。按需重新生成的令牌会结束旧令牌接入的会话，旧令牌随即被拒绝。它不会出现在凭据列表中（`GET /credentials`、`lanting credential list`），也不能在那里停用、删除或重新创建：只能由运维者在聊天应用的页面上操作。如果 config.toml 有同一 id 的账号，或者它的某个账号用这个凭据接入，这个令牌就归 config.toml：它会出现在凭据列表中，像其他凭据一样在那里修改。
 - **平台机密**（Telegram 和 Discord 的 `bot_token`、Lark 的 `app_secret`）逐个设置，加密保存为 `channel-app:<kind>` / `<id>.<field>`。任何响应都不会返回它们，只会说明每一项是 `set` 还是 `missing`；它们不会出现在凭据列表中（`GET /credentials`、`lanting credential list`），也不能在那里创建或修改，并且永远不能用来接入适配器。网关会把它们连同设置一起发给以托管模式运行的该聊天应用的适配器：网关运行该适配器时，只发给它运行的那个实例；否则只经由回环或 TLS 连接发送（见[托管模式的适配器](#managed-adapters)）。在适配器能从网关获取设置之前（#519 的后续步骤），请用适配器自己的配置文件和适配器令牌运行它；网关不运行它时，可用 `show_token=true` 取得令牌。
 - **当前版本不认识的策略**（由更新的版本写入）会让聊天应用无法运行；它会以 `unknown_policy: true` 和 `read_only: true` 列出，只能删除。
@@ -45,7 +45,7 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 
 | 请求 | 作用 |
 |------|------|
-| `GET /settings/chat-apps` | 聊天应用可选的类型及其设置和机密；config.toml 的账号（`source: "config"`、`read_only: true`）和聊天应用（`source: "dashboard"`），每一项都带有是否有适配器已连接（`connected`）、各机密是 `set` 还是 `missing`、`revision`、`paused`、`last_error` 和 `last_error_at`；对已连接的适配器，还有它是否以托管模式运行（`managed`）、它最近报告的平台状态（`adapter_state`），以及不给它发送机密的原因（`secrets_withheld`）；每个聊天应用还有 `unit`：网关运行其适配器所用的 systemd 单元（`unit`）、网关是否在运行它（`runs`）、systemd 报告的 `active_state`、`sub_state` 和 `restarts`、查看其日志的命令（`logs`）、网关上次启动或停止它失败时 systemctl 的输出（`error`），以及不运行它的原因和该怎么做（`cannot_run`：`reason`、`says`、`run`） |
+| `GET /settings/chat-apps` | 聊天应用可选的类型及其设置和机密；config.toml 的账号（`source: "config"`、`read_only: true`）和聊天应用（`source: "dashboard"`），每一项都带有是否有适配器已连接（`connected`）、各机密是 `set` 还是 `missing`、`revision`、`paused`、`last_error` 和 `last_error_at`；对已连接的适配器，还有它是否以托管模式运行（`managed`）、它最近报告的平台状态（`adapter_state`），以及不给它发送机密的原因（`secrets_withheld`）；每个聊天应用还有 `unit`：网关运行其适配器所用的 systemd 单元（`unit`）、网关是否在运行它（`runs`）、systemd 报告的 `active_state`、`sub_state` 和 `restarts`、查看其日志的命令（`logs`）、网关上次启动或停止它失败时 systemctl 的输出（`error`），以及不运行它的原因和该怎么做（`cannot_run`：`reason`、`says`、`run`）。此外还有：每种类型在创建任何聊天应用之前，网关能否运行它的适配器（`adapters`：`kind`、`known`（systemd 没有回答时为 false），以及同上的 `cannot_run`，`not_installed` 时附带要运行的 `lanting channel install` 命令）；网关是否有 `LANTING_AGE_KEY`（`secrets_key`）；以及聊天应用可以绑定的 Agent，即网关的每个 Agent 及其所有者的名字（`agents`） |
 | `POST /settings/chat-apps` | 创建聊天应用：`channel`、`account_id`，以及按需提供的 `agent_id`、策略和 `settings`；返回 `{"chat_app"}`（201），给出 `?show_token=true` 时还带 `"adapter_token"`；若 config.toml 已有该账号或该聊天应用已存在，返回 409；网关运行该适配器时，`show_token=true` 也返回 409 |
 | `GET /settings/chat-apps/{channel}/{id}` | 单个：config.toml 有该账号时返回它，否则返回聊天应用 |
 | `PATCH /settings/chat-apps/{channel}/{id}` | 修改给出的字段；`settings` 会整体替换，`null` 清空 `agent_id` 或 `bot_username`；若给出 `revision`，基于旧版本读取所做的修改会被拒绝（409） |
@@ -54,7 +54,18 @@ Agent 只能通过 `[[bindings]]` 绑定给它的渠道账号发送消息。若�
 | `POST .../token` | 新的适配器令牌：返回 `{"chat_app"}`，给出 `?show_token=true` 时还带 `"adapter_token"`（网关运行该适配器时返回 409；网关会用新令牌重启它） |
 | `DELETE /settings/chat-apps/{channel}/{id}` | 删除（204） |
 
+被拒绝的请求（400 或 409）在 `error` 之外还返回 `refusal`：它的 `status`、英文的 `error`，以及 `reason`，其中 `kind` 说明原因，并附带客户端用自己的话说明所需的内容：`unknown_kind`（`kinds`）、`bad_id` 和 `id_too_long`（`max`）、`too_many` 和 `bad_listed`（`field`、`max`）、`bad_bot_username`（`max`）、`settings_not_object`、`secret_in_settings`、`unknown_setting`、`setting_not_text`（`field`）、`bad_setting`（`field`、`max`）、`not_a_choice`（`field`、`choices`）、`setting_missing`（`field`）、`bad_agent`、`no_agent`、`no_key`、`unknown_secret`（`secrets`）、`bad_secret`（`field`、`max`）；以及 409 的 `in_config`、`config_policies_only`、`config_uses_token`（`credential`）、`exists`、`unknown_policy`、`changed` 和 `token_not_shown`。`error` 的内容与之前相同。
+
 每项修改都会记入审计：`chat_app.created`、`chat_app.updated`（附带修改了的字段名）、`chat_app.paused`、`chat_app.resumed`、`chat_app.secret.set`（附带字段）、`chat_app.token.regenerated` 和 `chat_app.deleted`；config.toml 的策略记为 `channel_account.policy.changed`。审计记录中从不包含机密。开启 `trust_header` 时，没有人是运维者：数据库中已有的聊天应用照常运行，但在关闭 `trust_header` 之前，没有人能在仪表盘上管理它们。
+
+<a id="chat-apps-on-the-dashboard"></a>
+### 在仪表盘上
+
+运维者的**聊天应用**页面（`/chat-apps`）按类型（Telegram、Lark / 飞书、Discord）列出聊天应用，config.toml 的账号也在其中，只读。每个类型都会说明它的适配器是否已安装在服务器上；没有安装（或程序缺失、不是只有 root 能修改）时，给出要在服务器上运行的 `sudo lanting channel install <kind>`：仪表盘从不安装任何东西。一段简短的说明告诉你先要在平台上做什么，并链接到适配器自己的步骤：从 BotFather 获得的机器人；带机器人、使用长连接接收事件并订阅了 `im.message.receive_v1` 的 Lark 或飞书应用；机器人开启了“消息内容”特权意图的 Discord 应用。
+
+每个聊天应用显示它的状况（已连接、正在连接、被平台拒绝、无法连接平台、正在启动、未运行、已暂停）、它以哪个 Agent 回复、Lark 应用是 Lark 还是飞书以及它的应用 ID、各个密钥是否已设置，以及谁能给它发消息。妨碍它工作的原因会连同该怎么做一起说明：密钥未设置；密钥未发送，因为网关没有 `LANTING_AGE_KEY`，或者适配器的连接既不是本机回环也不是 TLS；平台拒绝了它的凭证；查看适配器日志的命令；适配器不断退出或不以托管模式运行时，安装其最新版本的命令；适配器最近报告的错误（已去掉其中的机密）。
+
+**添加**会打开一个表单：它的名称（即 id，之后不能修改）、Lark 应用是 Lark 还是飞书（不替运维者做选择）及其应用 ID、密钥、Agent，以及私聊和群组中谁能给它发消息；管理员和机器人用户名折叠在下面。表单在发送之前先做网关所做的检查，被拒绝时用仪表盘自己的话（英文或中文）说明原因。密钥只输入一次：页面此后不再显示它，**编辑**中显示为已设置，可用**替换**输入新的。**暂停**和**恢复**会停止和启动它的适配器；**删除**需要先输入它的名称。页面在可见期间每 10 秒向网关询问一次各聊天应用的状况。
 
 <a id="adapters-the-gateway-runs"></a>
 ### 网关运行的适配器
