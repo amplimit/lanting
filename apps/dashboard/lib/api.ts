@@ -1119,6 +1119,144 @@ export type PackDisabled = {
   restart: PackRestart;
 };
 
+/** The kinds of chat app the gateway runs (issue #519). */
+export type ChatAppKindName = "telegram" | "lark" | "discord";
+
+/** A platform's field of a kind that is not secret. */
+export type ChatAppSetting = {
+  name: string;
+  /** A new chat app needs it; one made before it was needed runs without it until it is set. */
+  required: boolean;
+  /** The values it takes; empty, any text. None is chosen for the operator. */
+  choices: string[];
+};
+
+export type ChatAppKind = { kind: string; settings: ChatAppSetting[]; secrets: string[] };
+
+/** Why the gateway does not run an adapter, and the command that lets it, when there is one. */
+export type ChatAppCannotRun = {
+  reason: "not_root" | "not_systemd_unit" | "not_installed" | "no_binary" | "binary_unsafe" | "foreign" | string;
+  says: string;
+  run: string | null;
+};
+
+/** Of each kind, whether the gateway can run its adapters. Absent before 0.4.4. */
+export type ChatAppAdapter = { kind: string; known: boolean; cannot_run: ChatAppCannotRun | null };
+
+/** The systemd unit the gateway runs a chat app's adapter as. */
+export type ChatAppUnit = {
+  unit: string;
+  runs: boolean;
+  active_state: string | null;
+  sub_state: string | null;
+  restarts: number | null;
+  logs: string;
+  error: string | null;
+  cannot_run: ChatAppCannotRun | null;
+};
+
+export type ChatAppView = {
+  channel: string;
+  account_id: string;
+  /** `config`: config.toml's account; `dashboard`: kept by the gateway. */
+  source: "config" | "dashboard";
+  read_only: boolean;
+  unknown_policy: boolean;
+  shadowed: boolean;
+  agent_id: string | null;
+  dm_policy: "allowlist" | "open" | string;
+  allow_from: string[];
+  group_policy: "off" | "allowlist" | "open" | string;
+  allow_groups: string[];
+  admins: string[];
+  bot_username: string | null;
+  settings: Record<string, string>;
+  /** For each of the platform's secrets, whether it is set; never its value. */
+  secrets: Record<string, "set" | "missing">;
+  paused: boolean;
+  revision: number | null;
+  connected: boolean;
+  managed: boolean;
+  adapter_state: "connecting" | "connected" | "auth_failed" | "failed" | null;
+  secrets_withheld: string | null;
+  last_error: string | null;
+  last_error_at: string | null;
+  unit: ChatAppUnit | null;
+  created_at: string | null;
+  updated_at: string | null;
+};
+
+/** An agent a chat app can be bound to, and whose it is. */
+export type ChatAppAgent = { id: string; name: string; owner: string | null };
+
+/** `/settings/chat-apps`: the chat apps, and what the page needs to add one. */
+export type ChatAppsView = {
+  kinds: ChatAppKind[];
+  adapters?: ChatAppAdapter[];
+  secrets_key?: boolean;
+  agents?: ChatAppAgent[];
+  accounts: ChatAppView[];
+};
+
+/** What a chat app is made with; its secrets are set after, one by one. */
+export type NewChatApp = {
+  channel: string;
+  account_id: string;
+  agent_id: string | null;
+  dm_policy: "allowlist" | "open";
+  allow_from: string[];
+  group_policy: "off" | "allowlist" | "open";
+  allow_groups: string[];
+  admins: string[];
+  bot_username: string | null;
+  settings: Record<string, string>;
+};
+
+/** What changes of a chat app: what is left out stays; `settings` replaces them all. */
+export type ChatAppChange = Partial<Omit<NewChatApp, "channel" | "account_id">> & { revision?: number };
+
+/** Why a chat app, or a change to one, was refused, for the dashboard to say in its own words. */
+export type ChatAppReason =
+  | { kind: "unknown_kind"; kinds: string[] }
+  | { kind: "bad_id"; max: number }
+  | { kind: "id_too_long"; max: number }
+  | { kind: "too_many"; field: string; max: number }
+  | { kind: "bad_listed"; field: string; max: number }
+  | { kind: "bad_bot_username"; max: number }
+  | { kind: "settings_not_object" }
+  | { kind: "secret_in_settings"; field: string }
+  | { kind: "unknown_setting"; field: string }
+  | { kind: "setting_not_text"; field: string }
+  | { kind: "bad_setting"; field: string; max: number }
+  | { kind: "not_a_choice"; field: string; choices: string[] }
+  | { kind: "setting_missing"; field: string }
+  | { kind: "bad_agent" }
+  | { kind: "no_agent" }
+  | { kind: "no_key" }
+  | { kind: "unknown_secret"; secrets: string[] }
+  | { kind: "bad_secret"; field: string; max: number }
+  | { kind: "in_config" }
+  | { kind: "config_policies_only" }
+  | { kind: "config_uses_token"; credential: string }
+  | { kind: "exists" }
+  | { kind: "unknown_policy" }
+  | { kind: "changed" }
+  | { kind: "token_not_shown" };
+
+/** A chat app refused (400 or 409): `error` in English, as the API says it. */
+export type ChatAppRefusal = { status: number; error: string; reason: ChatAppReason };
+
+/** The refusal an answer about a chat app carries (`refusal`, beside `error`), if it does. */
+export function chatAppRefusal(e: unknown): ChatAppRefusal | null {
+  if (!(e instanceof ApiError)) return null;
+  try {
+    const body = JSON.parse(e.body) as { refusal?: ChatAppRefusal };
+    return body.refusal && typeof body.refusal.reason?.kind === "string" ? body.refusal : null;
+  } catch {
+    return null;
+  }
+}
+
 /** What enabling wrote in the agent's config, under `packs`, by pack. */
 export type PackEnabledEntry = {
   version: string;
@@ -2009,6 +2147,35 @@ export const api = {
       request<PackEnabled>(`/agents/${agentId}/packs/${encodeURIComponent(name)}`, { method: "PUT" }),
     disable: (agentId: string, name: string) =>
       request<PackDisabled>(`/agents/${agentId}/packs/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  },
+  /** The chat apps the gateway runs (issue #519): the operator's. Adapters are installed with `lanting channel install`, never from here. */
+  chatApps: {
+    list: () => request<ChatAppsView>("/settings/chat-apps"),
+    create: (app: NewChatApp) =>
+      request<{ chat_app: ChatAppView }>("/settings/chat-apps", { method: "POST", body: JSON.stringify(app) }),
+    update: (channel: string, id: string, change: ChatAppChange) =>
+      request<ChatAppView>(`/settings/chat-apps/${encodeURIComponent(channel)}/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify(change),
+      }),
+    /** Replaces the secret; it is never given back. */
+    setSecret: (channel: string, id: string, field: string, value: string) =>
+      request<{ field: string; state: "set"; revision: number }>(
+        `/settings/chat-apps/${encodeURIComponent(channel)}/${encodeURIComponent(id)}/secrets/${encodeURIComponent(field)}`,
+        { method: "PUT", body: JSON.stringify({ value }) },
+      ),
+    pause: (channel: string, id: string) =>
+      request<ChatAppView>(`/settings/chat-apps/${encodeURIComponent(channel)}/${encodeURIComponent(id)}/pause`, {
+        method: "POST",
+      }),
+    resume: (channel: string, id: string) =>
+      request<ChatAppView>(`/settings/chat-apps/${encodeURIComponent(channel)}/${encodeURIComponent(id)}/resume`, {
+        method: "POST",
+      }),
+    remove: (channel: string, id: string) =>
+      request<void>(`/settings/chat-apps/${encodeURIComponent(channel)}/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
   },
   /** Updating Lanting and backing it up (issue #501): the operator's. */
   // Each with a time limit, as the gateway may be restarting: a request

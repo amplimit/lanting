@@ -1,4 +1,5 @@
 import audit from "./audit";
+import chatApps from "./chatApps";
 import common from "./common";
 import errors from "./errors";
 import sidebar from "./sidebar";
@@ -25,6 +26,7 @@ import widgets from "./widgets";
 
 const en = {
   audit,
+  chatApps,
   common,
   errors,
   sidebar,
