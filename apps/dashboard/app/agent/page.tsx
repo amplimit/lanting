@@ -27,7 +27,7 @@ import { openChat, type ChatHandle } from "@/lib/websocket";
 import { EMPTY_DRAFT, forgetOldDrafts, keepDraft, NEW_CHAT, readDraft } from "@/lib/drafts";
 import { Markdown } from "@/components/Markdown";
 import { RestoredNote, RestoreFilesDialog, type FilesAnswer } from "@/components/RestoreFiles";
-import { useCopy } from "@/components/Widgets";
+import { useCopy, useFollowedHeight } from "@/components/Widgets";
 import type {
   Attachment,
   ChoiceButton,
@@ -3366,6 +3366,7 @@ function Fold({
 }) {
   const [open, setOpen] = useState(opened);
   const [made, setMade] = useState(opened);
+  const { box, content } = useFollowedHeight(open);
   const id = useId();
   return (
     <div className={className} style={style}>
@@ -3385,8 +3386,12 @@ function Fold({
         <ChevronRight size={14} className="fold-arrow shrink-0" data-open={open} aria-hidden="true" />
         {head}
       </button>
-      <div id={id} className="fold" data-open={open} inert={!open}>
-        <div>{made && children}</div>
+      <div ref={box} id={id} className="fold" data-open={open} inert={!open}>
+        <div>
+          <div ref={content} className="fold-content">
+            {made && children}
+          </div>
+        </div>
       </div>
     </div>
   );

@@ -223,8 +223,10 @@
     *::before,
     *::after {
       animation-duration: 0.01ms !important;
+      animation-delay: 0s !important;
       animation-iteration-count: 1 !important;
       transition-duration: 0.01ms !important;
+      transition-delay: 0s !important;
       scroll-behavior: auto !important;
     }
   }
@@ -797,6 +799,12 @@
 .fold > * {
   min-height: 0;
   overflow: hidden;
+}
+/* What it holds keeps its margins inside, so its height is the open fold's:
+ * growing or shrinking while open, the fold follows with a short motion
+ * (useFollowedHeight in components/Widgets.tsx). */
+.fold-content {
+  display: flow-root;
 }
 .fold-arrow {
   transition: transform 200ms cubic-bezier(0.2, 0, 0, 1);
@@ -1596,7 +1604,8 @@
   /* Without motion both stand still: the dot full, the ring a quarter marked. */
   @media (prefers-reduced-motion: reduce) {
     .breathing-dot,
-    .spinner {
+    .spinner,
+    .run-step-dot::before {
       animation: none;
     }
   }
@@ -1741,6 +1750,12 @@
   .run-panel {
     border-top: 1px solid var(--color-border-default);
   }
+  .run-panel .pill {
+    transition:
+      background-color 200ms ease,
+      border-color 200ms ease,
+      color 200ms ease;
+  }
   .run-steps {
     margin: 0;
     padding: 0;
@@ -1767,6 +1782,12 @@
     width: 1px;
     background-color: var(--color-border-default);
   }
+  /*
+   * A step's mark and name change with a short motion when the page sees
+   * them change (transitions, and animations under data-moved); a page
+   * opened on a run shows its steps as they are. Steps that change at the
+   * same time move one after the other, each --step-after the first.
+   */
   .run-step-mark {
     display: grid;
     place-items: center;
@@ -1776,6 +1797,17 @@
     border: 1px solid var(--color-border-input);
     color: var(--color-body);
     background-color: var(--color-surface);
+    /* The dashed ring of a step to come turns solid in its turn, not before. */
+    transition:
+      border-color 200ms ease,
+      border-style 0s,
+      background-color 200ms ease,
+      color 200ms ease;
+    transition-behavior: allow-discrete;
+    transition-delay: var(--step-after, 0ms);
+  }
+  .run-step-mark > * {
+    grid-area: 1 / 1;
   }
   .run-steps > li[data-status="done"] .run-step-mark {
     border-color: var(--color-success-border);
@@ -1794,10 +1826,80 @@
   .run-steps > li[data-status="pending"] .run-step-mark {
     border-style: dashed;
   }
+  /* The step at work: a dot that grows in, breathes, and shrinks away as
+   * the step's end is drawn over it. */
+  .run-step-dot {
+    width: 6px;
+    height: 6px;
+    opacity: 0;
+    transform: scale(0);
+    transition:
+      opacity 160ms ease,
+      transform 200ms cubic-bezier(0.2, 0, 0, 1);
+    transition-delay: var(--step-after, 0ms);
+  }
+  .run-step-dot::before {
+    content: "";
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    background-color: currentColor;
+  }
+  .run-steps > li[data-status="running"] .run-step-dot {
+    opacity: 1;
+    transform: none;
+  }
+  .run-steps > li[data-status="running"] .run-step-dot::before {
+    animation: lanting-breathe 1.6s ease-in-out infinite;
+  }
+  .run-step-glyph {
+    display: block;
+  }
+  /* Seen to end: the mark swells a little, its check, cross or dash drawn
+   * stroke by stroke. */
+  .run-steps > li[data-moved] .run-step-glyph path {
+    stroke-dasharray: 1 2;
+    animation: run-step-draw 240ms cubic-bezier(0.2, 0, 0, 1) both;
+    animation-delay: calc(var(--step-after, 0ms) + 80ms + var(--stroke-after, 0ms));
+  }
+  .run-steps > li[data-moved][data-status="done"] .run-step-mark,
+  .run-steps > li[data-moved][data-status="failed"] .run-step-mark,
+  .run-steps > li[data-moved][data-status="skipped"] .run-step-mark {
+    animation: run-step-end 280ms cubic-bezier(0.2, 0, 0, 1) both;
+    animation-delay: var(--step-after, 0ms);
+  }
+  /* Seen to start: a ring goes out from its mark, once. */
+  .run-steps > li[data-moved][data-status="running"] .run-step-mark {
+    animation: run-step-start 300ms ease-out both;
+    animation-delay: var(--step-after, 0ms);
+  }
+  /* The line to the next step fills from a step done, down. */
+  .run-steps > li:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 9.5px;
+    top: 22px;
+    bottom: 2px;
+    width: 1px;
+    background-color: var(--color-success-border);
+    transform: scaleY(0);
+    transform-origin: top;
+    transition: transform 240ms cubic-bezier(0.2, 0, 0, 1);
+    transition-delay: calc(var(--step-after, 0ms) + 120ms);
+  }
+  .run-steps > li[data-status="done"]:not(:last-child)::after,
+  .run-steps > li[data-status="skipped"]:not(:last-child)::after {
+    transform: none;
+  }
   .run-step-name {
     display: block;
     line-height: 20px;
     color: var(--color-text);
+    transition:
+      color 200ms ease,
+      font-weight 200ms ease;
+    transition-delay: var(--step-after, 0ms);
   }
   .run-steps > li[data-status="running"] .run-step-name {
     color: var(--color-heading);
@@ -1834,6 +1936,23 @@
   .run-error {
     margin-top: 8px;
     max-height: 200px;
+  }
+  /* How a run ended, seen as it ends: the room for it opens as it rises
+   * into place, its button a moment after. */
+  .run-end {
+    display: grid;
+    grid-template-rows: 1fr;
+    animation: run-end-open 280ms cubic-bezier(0.2, 0, 0, 1) both;
+  }
+  .run-end > * {
+    min-height: 0;
+    overflow: hidden;
+  }
+  .run-end .notice {
+    animation: run-end-in 240ms cubic-bezier(0.2, 0, 0, 1) both;
+  }
+  .run-end .notice .btn-primary {
+    animation: lanting-fade 200ms ease-out 60ms both;
   }
 
   .backup-item {
@@ -1899,5 +2018,47 @@
     justify-content: flex-end;
     padding: 2px 4px;
     border-top: 1px solid var(--color-border-default);
+  }
+}
+
+@keyframes run-step-draw {
+  0% {
+    stroke-dashoffset: 1;
+    opacity: 0;
+  }
+  1% {
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+@keyframes run-step-end {
+  0%,
+  100% {
+    transform: none;
+  }
+  45% {
+    transform: scale(1.15);
+  }
+}
+@keyframes run-step-start {
+  from {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-purple) 40%, transparent);
+  }
+  to {
+    box-shadow: 0 0 0 6px transparent;
+  }
+}
+@keyframes run-end-open {
+  from {
+    grid-template-rows: 0fr;
+  }
+}
+@keyframes run-end-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
   }
 }

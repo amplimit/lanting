@@ -101,6 +101,84 @@ export function Commands({ lines, label, all = true }: { lines: string[]; label?
   );
 }
 
+/** How long a fold's height follows what it holds, and how; as `.fold` in globals.css. */
+const FOLLOW_MS = 200;
+const FOLLOW_EASING = "cubic-bezier(0.2, 0, 0, 1)";
+/** After a fold opens or closes, its own transition moves it: so long, nothing else does. */
+const TOGGLE_MS = 250;
+
+/**
+ * A fold's height following what it holds while it is open: grown or shrunk
+ * with a short motion rather than at once. Opening and closing are the
+ * `.fold` transition's; a change of width (the window resized) and a fold
+ * inside that moves are followed at once, as is everything without motion.
+ * `box` is the `.fold`, `content` the one element it holds, inside its
+ * clipping child.
+ */
+export function useFollowedHeight(open: boolean): {
+  box: React.RefObject<HTMLDivElement | null>;
+  content: React.RefObject<HTMLDivElement | null>;
+} {
+  const box = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const opened = useRef<boolean>(open);
+  const toggledAt = useRef<number>(0);
+  const moving = useRef<Animation | null>(null);
+  useEffect(() => {
+    if (opened.current === open) return;
+    opened.current = open;
+    toggledAt.current = performance.now();
+    moving.current?.cancel();
+    moving.current = null;
+  }, [open]);
+  useEffect(() => {
+    const outer = box.current;
+    const inner = content.current;
+    if (!outer || !inner || typeof ResizeObserver === "undefined") return;
+    const still = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let height = inner.offsetHeight;
+    let width = inner.offsetWidth;
+    const observer = new ResizeObserver(() => {
+      const next = inner.offsetHeight;
+      const nextWidth = inner.offsetWidth;
+      const resized = nextWidth !== width;
+      const from = moving.current ? outer.getBoundingClientRect().height : height;
+      height = next;
+      width = nextWidth;
+      if (from === next) return;
+      moving.current?.cancel();
+      moving.current = null;
+      const foldInside = inner
+        .getAnimations({ subtree: true })
+        .some((a) => a.effect instanceof KeyframeEffect && a.effect.target instanceof Element && a.effect.target.matches(".fold, .run-end"));
+      if (
+        !opened.current ||
+        still.matches ||
+        resized ||
+        foldInside ||
+        performance.now() - toggledAt.current < TOGGLE_MS
+      ) {
+        return;
+      }
+      const motion = outer.animate([{ height: `${from}px` }, { height: `${next}px` }], {
+        duration: FOLLOW_MS,
+        easing: FOLLOW_EASING,
+      });
+      motion.onfinish = () => {
+        if (moving.current === motion) moving.current = null;
+      };
+      moving.current = motion;
+    });
+    observer.observe(inner);
+    return () => {
+      observer.disconnect();
+      moving.current?.cancel();
+      moving.current = null;
+    };
+  }, []);
+  return { box, content };
+}
+
 /** A part that opens and closes, under a head that says what it holds. */
 export function Fold({
   head,
@@ -115,6 +193,7 @@ export function Fold({
 }) {
   const id = useId();
   const [open, setOpen] = useState(initial);
+  const { box, content } = useFollowedHeight(open);
   return (
     <div>
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
@@ -131,8 +210,12 @@ export function Fold({
         </button>
         {aside}
       </div>
-      <div id={id} className="fold" data-open={open} inert={!open}>
-        <div>{children}</div>
+      <div ref={box} id={id} className="fold" data-open={open} inert={!open}>
+        <div>
+          <div ref={content} className="fold-content">
+            {children}
+          </div>
+        </div>
       </div>
     </div>
   );
