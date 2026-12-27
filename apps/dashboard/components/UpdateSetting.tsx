@@ -7,8 +7,8 @@
  * while the update restarts the gateway.
  */
 
-import { useCallback, useEffect, useEffectEvent, useId, useRef, useState } from "react";
-import { Check, ChevronRight, ExternalLink, Minus, X } from "lucide-react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
+import { ChevronRight, ExternalLink } from "lucide-react";
 import { useFormatter, useTranslations } from "use-intl";
 import { confirmed } from "@/components/Confirm";
 import { Markdown } from "@/components/Markdown";
@@ -369,20 +369,26 @@ export function UpdateSetting() {
             </p>
           )}
         </div>
-        {looked.newer && looked.latest && <Notes view={view} />}
+        {looked.latest && (
+          <Leaving shown={looked.newer}>
+            <Notes view={view} />
+          </Leaving>
+        )}
         <Components view={view} />
         <div className="mt-4 flex flex-wrap items-center gap-3">
-          {looked.newer && looked.latest && dashboard.enabled && (
-            <button
-              type="button"
-              className="btn-primary"
-              disabled={busy || !dashboard.available}
-              onClick={() => void begin("update")}
-            >
-              {starting === "update"
-                ? t("update.start.starting")
-                : t("update.start.button", { version: tagged(looked.latest) })}
-            </button>
+          {looked.latest && dashboard.enabled && (
+            <Leaving shown={looked.newer} gap="0.75rem">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy || !dashboard.available}
+                onClick={() => void begin("update")}
+              >
+                {starting === "update"
+                  ? t("update.start.starting")
+                  : t("update.start.button", { version: tagged(looked.latest) })}
+              </button>
+            </Leaving>
           )}
           <button type="button" className="btn-ghost inline-flex items-center gap-2" disabled={checking} onClick={() => void check()}>
             {checking && <Spinner />}
@@ -408,6 +414,7 @@ export function UpdateSetting() {
         )}
         {updateRun && (
           <RunPanel
+            key={updateRun.run_id}
             run={updateRun}
             current={view.current}
             who={who}
@@ -460,6 +467,7 @@ export function UpdateSetting() {
         )}
         {backupRun && (
           <RunPanel
+            key={backupRun.run_id}
             run={backupRun}
             current={view.current}
             who={who}
@@ -847,6 +855,9 @@ function RunPanel({
   const heading = useRef<HTMLHeadingElement>(null);
   const detailsId = useId();
   const [opened, setOpened] = useState(false);
+  // Seen going here: its end, when it comes, arrives with a motion.
+  const [watched, setWatched] = useState(live);
+  if (live && !watched) setWatched(true);
   useEffect(() => {
     if (focus === run.run_id) heading.current?.focus();
   }, [focus, run.run_id]);
@@ -864,7 +875,25 @@ function RunPanel({
   const when = format.relativeTime(new Date(run.started_at), now);
   // Ended over a day ago: a line, opened on asking.
   const longAgo = !live && now - new Date(run.updated_at).getTime() > ENDED_LONG_AGO_MS;
-  const shown = !longAgo || opened;
+  const details = (
+    <>
+      {!live && (
+        <Arrival moves={watched}>
+          <Ended run={run} current={current} backups={backups} />
+        </Arrival>
+      )}
+      <div className="mt-3">
+        <Fold head={<span className="text-xs font-medium">{t("steps")}</span>} open={live}>
+          <Steps run={run} now={now} />
+        </Fold>
+      </div>
+      <div className="mt-2">
+        <Fold head={<span className="text-xs font-medium">{t("log")}</span>}>
+          <Log lines={run.log} />
+        </Fold>
+      </div>
+    </>
+  );
   return (
     <div className="run-panel mt-5 pt-4">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -896,25 +925,89 @@ function RunPanel({
         {live && <GoingState run={run} lost={lost} />}
       </div>
       {live && <GoingMore run={run} lost={lost} onAskAgain={onAskAgain} />}
-      {shown && (
-        <div id={detailsId}>
-          {!live && <Ended run={run} current={current} backups={backups} />}
-          <div className="mt-3">
-            {live ? (
-              <Steps run={run} now={now} />
-            ) : (
-              <Fold head={<span className="text-xs font-medium">{t("steps")}</span>}>
-                <Steps run={run} now={now} />
-              </Fold>
-            )}
-          </div>
-          <div className="mt-2">
-            <Fold head={<span className="text-xs font-medium">{t("log")}</span>}>
-              <Log lines={run.log} />
-            </Fold>
-          </div>
+      {longAgo ? (
+        <div id={detailsId} className="fold" data-open={opened} inert={!opened}>
+          <div>{details}</div>
         </div>
+      ) : (
+        <div id={detailsId}>{details}</div>
       )}
+    </div>
+  );
+}
+
+/** Longer than any motion of the page's: a part that moves stops moving by then, its end heard of or not. */
+const MOTION_DONE_MS = 600;
+
+/** What comes at a run's end while it is watched: it opens into place, then stands as anything else. */
+function Arrival({ moves, children }: { moves: boolean; children: React.ReactNode }) {
+  const [moving, setMoving] = useState(moves);
+  useEffect(() => {
+    if (!moving) return;
+    const timer = setTimeout(() => setMoving(false), MOTION_DONE_MS);
+    return () => clearTimeout(timer);
+  }, [moving]);
+  return (
+    <div
+      className={moving ? "run-end" : undefined}
+      onAnimationEnd={(e) => {
+        if (e.target === e.currentTarget) setMoving(false);
+      }}
+    >
+      <div>{children}</div>
+    </div>
+  );
+}
+
+/**
+ * What goes away while the page is shown (the release just installed, and
+ * the button to install it): it folds up as it fades, then is gone. In a
+ * row it narrows, alone on its line it lowers; `gap` is the room the row
+ * keeps between its parts, taken away with it.
+ */
+function Leaving({ shown, gap, children }: { shown: boolean; gap?: string; children: React.ReactNode }) {
+  const [present, setPresent] = useState(shown);
+  const [leaving, setLeaving] = useState(false);
+  const [axis, setAxis] = useState<"x" | "y" | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+  if (shown && (!present || leaving)) {
+    setPresent(true);
+    setLeaving(false);
+    setAxis(null);
+  }
+  if (!shown && present && !leaving) setLeaving(true);
+  useLayoutEffect(() => {
+    if (!leaving || !box.current) return;
+    // Beside the next part when the two share a line.
+    const next = box.current.nextElementSibling?.getBoundingClientRect();
+    const own = box.current.getBoundingClientRect();
+    setAxis(next && next.top < own.bottom && own.top < next.bottom ? "x" : "y");
+  }, [leaving]);
+  useEffect(() => {
+    if (!leaving) return;
+    const timer = setTimeout(() => {
+      setPresent(false);
+      setLeaving(false);
+      setAxis(null);
+    }, MOTION_DONE_MS);
+    return () => clearTimeout(timer);
+  }, [leaving]);
+  if (!present) return null;
+  return (
+    <div
+      ref={box}
+      className="leave"
+      data-axis={axis ?? undefined}
+      inert={leaving}
+      style={gap ? ({ "--leave-gap": gap } as React.CSSProperties) : undefined}
+      onAnimationEnd={(e) => {
+        if (e.target !== e.currentTarget) return;
+        setPresent(false);
+        setLeaving(false);
+        setAxis(null);
+      }}
+    >
+      <div>{children}</div>
     </div>
   );
 }
@@ -1113,6 +1206,19 @@ function Ended({ run, current, backups }: { run: UpdateRun; current: string; bac
 /** A step to come: not in the run's steps yet. */
 type Planned = { id: RunStepId; status: "pending" };
 
+type StepStatus = RunStep["status"] | Planned["status"];
+
+/** Between steps that changed at the same time, each moves this much after the one before; together at most `STEPS_SPREAD_MS`. */
+const STEP_STAGGER_MS = 180;
+const STEPS_SPREAD_MS = 540;
+
+/**
+ * The steps' states as last shown, and those that changed then, each with
+ * how long after the first of them it moves: what the page sees change,
+ * not the states it opened on.
+ */
+type Seen = { states: Record<string, StepStatus>; moved: Record<string, number> };
+
 /** The steps taken, and while the run goes, those to come. */
 function Steps({ run, now }: { run: UpdateRun; now: number }) {
   const t = useTranslations("settings.run");
@@ -1124,40 +1230,85 @@ function Steps({ run, now }: { run: UpdateRun; now: number }) {
     planned = order.slice(last + 1).filter((id) => !taken.some((s) => s.id === id)).map((id) => ({ id, status: "pending" }));
   }
   const rows: (RunStep | Planned)[] = [...taken, ...planned];
+  // A step's key is its id, and which time it is taken: a step to come keeps
+  // it once taken, whatever comes before it.
+  const counted: Record<string, number> = {};
+  const keys = rows.map((s) => {
+    counted[s.id] = (counted[s.id] ?? 0) + 1;
+    return `${s.id}-${counted[s.id]}`;
+  });
+  const [seen, setSeen] = useState<Seen>(() => ({
+    states: Object.fromEntries(keys.map((k, i) => [k, rows[i].status])),
+    moved: {},
+  }));
+  const changed = keys.filter((k, i) => seen.states[k] !== rows[i].status);
+  if (changed.length > 0) {
+    const stagger = changed.length > 1 ? Math.min(STEP_STAGGER_MS, STEPS_SPREAD_MS / (changed.length - 1)) : 0;
+    setSeen({
+      states: Object.fromEntries(keys.map((k, i) => [k, rows[i].status])),
+      moved: Object.fromEntries(changed.map((k, i) => [k, Math.round(i * stagger)])),
+    });
+  }
   return (
     <ol className="run-steps">
       {rows.map((s, i) => {
-        const done = "started_at" in s;
-        const spent = done ? seconds(s, now) : null;
+        const begun = "started_at" in s;
+        const spent = begun ? seconds(s, now) : null;
         const length =
           spent === null
             ? null
             : spent < 60
               ? t("took", { seconds: spent })
               : t("tookMinutes", { minutes: Math.floor(spent / 60), seconds: spent % 60 });
+        const after = seen.moved[keys[i]];
         return (
-          <li key={`${s.id}-${i}`} data-status={s.status}>
+          <li
+            key={keys[i]}
+            data-status={s.status}
+            data-moved={after !== undefined || undefined}
+            style={after ? ({ "--step-after": `${after}ms` } as React.CSSProperties) : undefined}
+          >
             <span className="run-step-mark" aria-hidden="true">
+              <span className="run-step-dot" />
               {s.status === "done" ? (
-                <Check size={12} strokeWidth={2.5} />
+                <StepGlyph strokes={["M4.5 12.5l5 5L19.5 7"]} />
               ) : s.status === "failed" ? (
-                <X size={12} strokeWidth={2.5} />
+                <StepGlyph strokes={["M17 7 7 17", "M7 7l10 10"]} />
               ) : s.status === "skipped" ? (
-                <Minus size={12} strokeWidth={2.5} />
-              ) : s.status === "running" ? (
-                <span className="breathing-dot" />
+                <StepGlyph strokes={["M6 12h12"]} />
               ) : null}
             </span>
             <span className="min-w-0">
               <span className="run-step-name">{t(`step.${s.id}`)}</span>
               <span className="sr-only"> ({t(`stepState.${s.status}`)})</span>
-              {done && s.detail && <span className="run-step-detail">{s.detail}</span>}
+              {begun && s.detail && <span className="run-step-detail">{s.detail}</span>}
             </span>
             <span className="run-step-time tabular">{length}</span>
           </li>
         );
       })}
     </ol>
+  );
+}
+
+/** A step's mark, its strokes drawn in turn when the step is seen to end. */
+function StepGlyph({ strokes }: { strokes: string[] }) {
+  return (
+    <svg
+      className="run-step-glyph"
+      width="12"
+      height="12"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      {strokes.map((d, i) => (
+        <path key={d} d={d} pathLength={1} style={i > 0 ? ({ "--stroke-after": `${i * 90}ms` } as React.CSSProperties) : undefined} />
+      ))}
+    </svg>
   );
 }
 
