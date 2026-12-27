@@ -136,30 +136,29 @@ export function useFollowedHeight(open: boolean): {
     const inner = content.current;
     if (!outer || !inner || typeof ResizeObserver === "undefined") return;
     const still = window.matchMedia("(prefers-reduced-motion: reduce)");
-    let height = inner.offsetHeight;
-    let width = inner.offsetWidth;
-    const observer = new ResizeObserver(() => {
-      const next = inner.offsetHeight;
-      const nextWidth = inner.offsetWidth;
-      const resized = nextWidth !== width;
-      const from = moving.current ? outer.getBoundingClientRect().height : height;
+    // Layout sizes, as the motion sets them: whole and fractional pixels
+    // alike, and not scaled by a transform of a part around the fold.
+    const laidOut = (el: Element): { height: number; width: number } => {
+      const style = getComputedStyle(el);
+      return { height: parseFloat(style.height) || 0, width: parseFloat(style.width) || 0 };
+    };
+    let { height, width } = laidOut(inner);
+    const observer = new ResizeObserver((entries) => {
+      const measured = entries[0]?.borderBoxSize?.[0];
+      const next = measured ? measured.blockSize : laidOut(inner).height;
+      const nextWidth = measured ? measured.inlineSize : laidOut(inner).width;
+      const resized = Math.abs(nextWidth - width) >= 0.5;
+      const from = moving.current ? laidOut(outer).height : height;
       height = next;
       width = nextWidth;
-      if (from === next) return;
       moving.current?.cancel();
       moving.current = null;
+      if (Math.abs(from - next) < 0.5) return;
+      if (!opened.current || still.matches || resized || performance.now() - toggledAt.current < TOGGLE_MS) return;
       const foldInside = inner
         .getAnimations({ subtree: true })
-        .some((a) => a.effect instanceof KeyframeEffect && a.effect.target instanceof Element && a.effect.target.matches(".fold, .run-end"));
-      if (
-        !opened.current ||
-        still.matches ||
-        resized ||
-        foldInside ||
-        performance.now() - toggledAt.current < TOGGLE_MS
-      ) {
-        return;
-      }
+        .some((a) => a.effect instanceof KeyframeEffect && a.effect.target instanceof Element && a.effect.target.matches(".fold"));
+      if (foldInside) return;
       const motion = outer.animate([{ height: `${from}px` }, { height: `${next}px` }], {
         duration: FOLLOW_MS,
         easing: FOLLOW_EASING,

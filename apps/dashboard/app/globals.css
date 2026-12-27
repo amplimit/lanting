@@ -1944,15 +1944,43 @@
     grid-template-rows: 1fr;
     animation: run-end-open 280ms cubic-bezier(0.2, 0, 0, 1) both;
   }
+  /* Only the room is clipped, with a margin a focus ring fits in. */
   .run-end > * {
     min-height: 0;
     overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 4px;
   }
   .run-end .notice {
     animation: run-end-in 240ms cubic-bezier(0.2, 0, 0, 1) both;
   }
   .run-end .notice .btn-primary {
     animation: lanting-fade 200ms ease-out 60ms both;
+  }
+  /* What goes away while the page is shown (Leaving in UpdateSetting.tsx):
+   * it narrows in a row, or lowers alone on its line, as it fades, taking
+   * the row's gap beside it (--leave-gap) with it. */
+  .leave {
+    display: grid;
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr;
+  }
+  .leave > * {
+    display: grid;
+    min-width: 0;
+    min-height: 0;
+  }
+  .leave[data-axis] > * {
+    overflow: hidden;
+  }
+  .leave[data-axis="x"] > * {
+    white-space: nowrap;
+  }
+  .leave[data-axis="x"] {
+    animation: leave-x 220ms cubic-bezier(0.2, 0, 0, 1) both;
+  }
+  .leave[data-axis="y"] {
+    animation: leave-y 220ms cubic-bezier(0.2, 0, 0, 1) both;
   }
 
   .backup-item {
@@ -2060,5 +2088,19 @@
   from {
     opacity: 0;
     transform: translateY(6px) scale(0.98);
+  }
+}
+@keyframes leave-x {
+  to {
+    grid-template-columns: 0fr;
+    margin-inline-end: calc(-1 * var(--leave-gap, 0px));
+    opacity: 0;
+  }
+}
+@keyframes leave-y {
+  to {
+    grid-template-rows: 0fr;
+    margin-block-end: calc(-1 * var(--leave-gap, 0px));
+    opacity: 0;
   }
 }

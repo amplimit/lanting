@@ -7,7 +7,7 @@
  * while the update restarts the gateway.
  */
 
-import { useCallback, useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { ChevronRight, ExternalLink } from "lucide-react";
 import { useFormatter, useTranslations } from "use-intl";
 import { confirmed } from "@/components/Confirm";
@@ -369,20 +369,26 @@ export function UpdateSetting() {
             </p>
           )}
         </div>
-        {looked.newer && looked.latest && <Notes view={view} />}
+        {looked.latest && (
+          <Leaving shown={looked.newer}>
+            <Notes view={view} />
+          </Leaving>
+        )}
         <Components view={view} />
         <div className="mt-4 flex flex-wrap items-center gap-3">
-          {looked.newer && looked.latest && dashboard.enabled && (
-            <button
-              type="button"
-              className="btn-primary"
-              disabled={busy || !dashboard.available}
-              onClick={() => void begin("update")}
-            >
-              {starting === "update"
-                ? t("update.start.starting")
-                : t("update.start.button", { version: tagged(looked.latest) })}
-            </button>
+          {looked.latest && dashboard.enabled && (
+            <Leaving shown={looked.newer} gap="0.75rem">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy || !dashboard.available}
+                onClick={() => void begin("update")}
+              >
+                {starting === "update"
+                  ? t("update.start.starting")
+                  : t("update.start.button", { version: tagged(looked.latest) })}
+              </button>
+            </Leaving>
           )}
           <button type="button" className="btn-ghost inline-flex items-center gap-2" disabled={checking} onClick={() => void check()}>
             {checking && <Spinner />}
@@ -930,14 +936,75 @@ function RunPanel({
   );
 }
 
+/** Longer than any motion of the page's: a part that moves stops moving by then, its end heard of or not. */
+const MOTION_DONE_MS = 600;
+
 /** What comes at a run's end while it is watched: it opens into place, then stands as anything else. */
 function Arrival({ moves, children }: { moves: boolean; children: React.ReactNode }) {
   const [moving, setMoving] = useState(moves);
+  useEffect(() => {
+    if (!moving) return;
+    const timer = setTimeout(() => setMoving(false), MOTION_DONE_MS);
+    return () => clearTimeout(timer);
+  }, [moving]);
   return (
     <div
       className={moving ? "run-end" : undefined}
       onAnimationEnd={(e) => {
         if (e.target === e.currentTarget) setMoving(false);
+      }}
+    >
+      <div>{children}</div>
+    </div>
+  );
+}
+
+/**
+ * What goes away while the page is shown (the release just installed, and
+ * the button to install it): it folds up as it fades, then is gone. In a
+ * row it narrows, alone on its line it lowers; `gap` is the room the row
+ * keeps between its parts, taken away with it.
+ */
+function Leaving({ shown, gap, children }: { shown: boolean; gap?: string; children: React.ReactNode }) {
+  const [present, setPresent] = useState(shown);
+  const [leaving, setLeaving] = useState(false);
+  const [axis, setAxis] = useState<"x" | "y" | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+  if (shown && (!present || leaving)) {
+    setPresent(true);
+    setLeaving(false);
+    setAxis(null);
+  }
+  if (!shown && present && !leaving) setLeaving(true);
+  useLayoutEffect(() => {
+    if (!leaving || !box.current) return;
+    // Beside the next part when the two share a line.
+    const next = box.current.nextElementSibling?.getBoundingClientRect();
+    const own = box.current.getBoundingClientRect();
+    setAxis(next && next.top < own.bottom && own.top < next.bottom ? "x" : "y");
+  }, [leaving]);
+  useEffect(() => {
+    if (!leaving) return;
+    const timer = setTimeout(() => {
+      setPresent(false);
+      setLeaving(false);
+      setAxis(null);
+    }, MOTION_DONE_MS);
+    return () => clearTimeout(timer);
+  }, [leaving]);
+  if (!present) return null;
+  return (
+    <div
+      ref={box}
+      className="leave"
+      data-axis={axis ?? undefined}
+      inert={leaving}
+      style={gap ? ({ "--leave-gap": gap } as React.CSSProperties) : undefined}
+      onAnimationEnd={(e) => {
+        if (e.target !== e.currentTarget) return;
+        setPresent(false);
+        setLeaving(false);
+        setAxis(null);
       }}
     >
       <div>{children}</div>
