@@ -1623,206 +1623,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lanting-cli"
-version = "0.4.3"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "chrono",
- "clap",
- "flate2",
- "lanting-core",
- "lanting-db",
- "libc",
- "minisign-verify",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "sqlx",
- "tar",
- "tempfile",
- "tokio",
- "toml 1.2.3+spec-1.1.0",
- "uuid",
-]
-
-[[package]]
-name = "lanting-core"
-version = "0.4.3"
-dependencies = [
- "chrono",
- "jiff",
- "regex",
- "serde",
- "serde_json",
- "serde_norway",
- "sha2 0.11.3",
- "thiserror 2.0.21",
- "toml 1.2.3+spec-1.1.0",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "lanting-db"
-version = "0.4.3"
-dependencies = [
- "chrono",
- "getrandom 0.4.3",
- "lanting-core",
- "libsqlite3-sys",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "sqlx",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "lanting-gateway"
-version = "0.4.3"
-dependencies = [
- "age",
- "aho-corasick",
- "anyhow",
- "arc-swap",
- "argon2",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "calamine",
- "chrono",
- "encoding_rs",
- "flate2",
- "futures-util",
- "getrandom 0.4.3",
- "lanting-core",
- "lanting-db",
- "lanting-proto",
- "lanting-spawner",
- "hayro",
- "heifer",
- "htmd",
- "http-body-util",
- "hyper",
- "hyper-util",
- "image",
- "jiff",
- "libc",
- "memchr",
- "notify",
- "oauth2",
- "pdf-extract",
- "quick-xml",
- "rcgen",
- "regex",
- "reqwest",
- "rmcp",
- "rust-embed",
- "rustls",
- "rustls-native-certs",
- "secrecy",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "sqlx",
- "tar",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "tokio-util",
- "toml 1.2.3+spec-1.1.0",
- "toml_edit",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "x509-parser",
- "zip",
-]
-
-[[package]]
-name = "lanting-init"
-version = "0.4.3"
-dependencies = [
- "lanting-spawner",
- "libc",
-]
-
-[[package]]
-name = "lanting-proto"
-version = "0.4.3"
-dependencies = [
- "chrono",
- "lanting-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "lanting-runtime"
-version = "0.4.3"
-dependencies = [
- "anyhow",
- "arc-swap",
- "async-trait",
- "chrono",
- "clap",
- "flate2",
- "futures-util",
- "lanting-core",
- "lanting-db",
- "lanting-proto",
- "jiff",
- "landlock",
- "libc",
- "regex",
- "reqwest",
- "rmcp",
- "seccompiler",
- "serde",
- "serde_json",
- "serde_norway",
- "sha2 0.11.3",
- "sqlx",
- "sse-stream",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "lanting-spawner"
-version = "0.4.3"
-dependencies = [
- "async-trait",
- "lanting-core",
- "landlock",
- "libc",
- "serde",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "hayro"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2659,6 +2459,206 @@ dependencies = [
  "enumflags2",
  "libc",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lanting-cli"
+version = "0.4.4"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "flate2",
+ "lanting-core",
+ "lanting-db",
+ "libc",
+ "minisign-verify",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
+name = "lanting-core"
+version = "0.4.4"
+dependencies = [
+ "chrono",
+ "jiff",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "toml 1.2.3+spec-1.1.0",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "lanting-db"
+version = "0.4.4"
+dependencies = [
+ "chrono",
+ "getrandom 0.4.3",
+ "lanting-core",
+ "libsqlite3-sys",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "lanting-gateway"
+version = "0.4.4"
+dependencies = [
+ "age",
+ "aho-corasick",
+ "anyhow",
+ "arc-swap",
+ "argon2",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "calamine",
+ "chrono",
+ "encoding_rs",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hayro",
+ "heifer",
+ "htmd",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "image",
+ "jiff",
+ "lanting-core",
+ "lanting-db",
+ "lanting-proto",
+ "lanting-spawner",
+ "libc",
+ "memchr",
+ "notify",
+ "oauth2",
+ "pdf-extract",
+ "quick-xml",
+ "rcgen",
+ "regex",
+ "reqwest",
+ "rmcp",
+ "rust-embed",
+ "rustls",
+ "rustls-native-certs",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "toml 1.2.3+spec-1.1.0",
+ "toml_edit",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "x509-parser",
+ "zip",
+]
+
+[[package]]
+name = "lanting-init"
+version = "0.4.4"
+dependencies = [
+ "lanting-spawner",
+ "libc",
+]
+
+[[package]]
+name = "lanting-proto"
+version = "0.4.4"
+dependencies = [
+ "chrono",
+ "lanting-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "lanting-runtime"
+version = "0.4.4"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "async-trait",
+ "chrono",
+ "clap",
+ "flate2",
+ "futures-util",
+ "jiff",
+ "landlock",
+ "lanting-core",
+ "lanting-db",
+ "lanting-proto",
+ "libc",
+ "regex",
+ "reqwest",
+ "rmcp",
+ "seccompiler",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2 0.11.3",
+ "sqlx",
+ "sse-stream",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "lanting-spawner"
+version = "0.4.4"
+dependencies = [
+ "async-trait",
+ "landlock",
+ "lanting-core",
+ "libc",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -10,13 +10,10 @@ use anyhow::{Context as _, bail};
 use base64::Engine as _;
 
 /// The minisign public keys that sign Lanting's official releases, each as
-/// the second line of its `minisign.pub`.
-///
-/// PLACEHOLDER: no release key has been made yet, so the list is empty and
-/// no release verifies: installing one needs `--unsigned-ok`, and the
-/// message says why. The key is added here once it is made, and signs the
-/// releases from then on.
-pub const TRUSTED_KEYS: &[&str] = &[];
+/// the second line of its `minisign.pub`: the release key, of id
+/// `5BCACC88FF8F6BBB`. An official release that does not verify with one of
+/// them is refused, `--unsigned-ok` or not.
+pub const TRUSTED_KEYS: &[&str] = &["RWS7a4//iMzKWzKTcFT0tsbU95UnmhjCdfdRahu5Yd/H3VOZJ1et6yEG"];
 
 /// What a file's signature showed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +117,8 @@ mod tests {
             );
             assert!(id_of(key).is_some(), "{key}");
         }
+        let ids: Vec<Option<String>> = TRUSTED_KEYS.iter().map(|key| id_of(key)).collect();
+        assert_eq!(ids, [Some("5BCACC88FF8F6BBB".to_string())]);
         assert_eq!(id_of(test_key()).as_deref(), Some(TEST_KEY_ID));
     }
 

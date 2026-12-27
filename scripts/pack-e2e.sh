@@ -138,7 +138,7 @@ ok "refused to a user who is not root"
 
 log "signed with a key this Lanting does not trust: refused without --unsigned-ok"
 fails "$out" "$lanting" pack install "$signed" --yes
-says "$out" "no release key yet"
+says "$out" "which is not one Lanting trusts"
 says "$out" "--unsigned-ok"
 nothing_installed
 ok "refused without --unsigned-ok"

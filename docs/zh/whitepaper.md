@@ -102,4 +102,4 @@ Token 上限由网关在调用发出之前执行：按 key、按共用 key 的�
 | [GHSA-7vpq-r87r-87h5](https://github.com/amplimit/lanting/security/advisories/GHSA-7vpq-r87r-87h5) | 高 | 2026-11-11 | 0.1.0 及以前 | 0.1.1 | 身份请求头被接受自任意地址 |
 | [GHSA-59wp-jv6c-7xcj](https://github.com/amplimit/lanting/security/advisories/GHSA-59wp-jv6c-7xcj) | 中 | 2026-11-11 | 0.1.0 及以前 | 0.1.1 | Agent 运行时逃出了自己的 cgroup 限制 |
 
-发布包由 GitHub Actions 构建，每个归档都附有 SHA-256 校验值，安装脚本和 `lanting update` 都会校验。校验值只能证明下载的文件是完整的；发布包没有签名。
+发布包由 GitHub Actions 构建，每个归档都附有 SHA-256 校验值，安装脚本和 `lanting update` 都会校验。校验值只能证明下载的文件是完整的；兰亭自己的发布包没有签名。`lanting pack` 和 `lanting channel` 安装的能力包和聊天应用适配器的发布版用 minisign 签名，并用 `lanting` 自带的发布密钥验证（0.4.4 起），这能证明文件就是密钥持有者签名的那个。
