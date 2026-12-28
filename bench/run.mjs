@@ -21,7 +21,7 @@ const token = (await api("GET", "/me")).ws_token;
 const agents = [];
 async function grow(n, limits) {
   while (agents.length < n) {
-    const id = await startAgent(`bench-${mode}-${agents.length + 1}`, limits);
+    const id = await startAgent(`bench-${mode}-${process.pid}-${agents.length + 1}`, limits);
     agents.push({ id, chat: await Chat.open(id, token) });
   }
 }

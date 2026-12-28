@@ -23,7 +23,7 @@ swapoff -a
 
 BENCH_CPUS=$(lscpu -p=CPU,CORE | grep -v '^#' | awk -F, '!seen[$2]++ {a[++n]=$1; next} {b[++m]=$1} END {for(i=1;i<=n;i++)print a[i]; for(i=1;i<=m;i++)print b[i]}' | head -n "$cores" | paste -sd,)
 export BENCH_CPUS
-{ lscpu; lscpu -e; free -m; uname -r; lanting --version; echo "tier ${mem} MB ${cores} cores, CPUs $BENCH_CPUS"; } | tee "$out/host.txt"
+{ lscpu; lscpu -e; free -m; uname -r; lanting --version; echo "nofile $(ulimit -Sn) hard $(ulimit -Hn)"; echo "calibration $(for _ in 1 2 3; do node -e 'const t=performance.now();let x=0;for(let i=0;i<3e8;i++)x=(x*31+i)|0;console.log(Math.round(performance.now()-t))'; done | sort -n | head -1) ms"; echo "tier ${mem} MB ${cores} cores, CPUs $BENCH_CPUS"; } | tee "$out/host.txt"
 
 "$PACK_DIR/setup.sh"
 cat > /opt/lanting/playwright-cli/cli.config.json <<'JSON'
@@ -61,7 +61,9 @@ if [ -L /opt/lanting/node/bin/node ]; then
 fi
 
 node bench/mock-llm.mjs 2>"$out/mock.log" & mock=$!
-taskset -c "$BENCH_CPUS" lanting start >"$out/gateway.log" 2>&1 & gateway=$!
+# The gateway holds about five descriptors an agent and one a model call: the
+# usual 1024 runs out between 150 and 200 agents.
+(ulimit -n 65536; exec taskset -c "$BENCH_CPUS" lanting start) >"$out/gateway.log" 2>&1 & gateway=$!
 trap 'kill $gateway $mock 2>/dev/null || true' EXIT
 for _ in $(seq 60); do curl -fs http://127.0.0.1:8080/healthz >/dev/null && break; sleep 1; done
 lanting credential add anthropic sk-ant-mock
