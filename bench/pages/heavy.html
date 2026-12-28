@@ -1,0 +1,22 @@
+<!doctype html><meta charset="utf-8"><title>LOADING</title>
+<style>td{border:1px solid #ccc;padding:2px}canvas{width:300px}</style>
+<h1>A dashboard</h1><button id="go">refresh</button><div id="charts"></div><table></table>
+<script>
+// A synthetic heavy single-page app: 3,000 rows of 8 cells, about 200 MB
+// of objects and buffers held by the script, 12 canvases that redraw twice
+// a second, and about a second of script on load and on each refresh.
+const spin = (ms) => { const t = performance.now(); let x = 0; while (performance.now() - t < ms) x += Math.sqrt(x + 1); return x; };
+const store = [];
+for (let i = 0; i < 400000; i++) store.push({ id: i, name: `customer ${i}`, tags: [i % 7, i % 11], total: i * 1.37 });
+const buffers = Array.from({ length: 16 }, () => new Uint8Array(8 << 20).fill(1));
+const table = document.querySelector("table");
+for (let r = 0; r < 3000; r++) {
+  const tr = table.insertRow();
+  for (let c = 0; c < 8; c++) tr.insertCell().textContent = `${store[r * 8 + c].name} ${c}`;
+}
+const canvases = Array.from({ length: 12 }, () => { const c = document.createElement("canvas"); c.width = 1200; c.height = 600; document.querySelector("#charts").append(c); return c; });
+const draw = () => canvases.forEach((c, k) => { const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, 1200, 600); g.beginPath(); for (let x = 0; x < 1200; x += 4) g.lineTo(x, 300 + 200 * Math.sin((x + k * 50 + Date.now() / 20) / 60)); g.stroke(); });
+spin(1000); draw(); setInterval(draw, 500);
+document.querySelector("#go").onclick = () => { spin(1000); document.title = `CLICKED ${store.length + buffers.length}`; };
+document.title = "READY";
+</script>

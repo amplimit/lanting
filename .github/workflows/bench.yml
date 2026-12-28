@@ -1,0 +1,51 @@
+name: capacity bench
+
+# Temporary: how many chats and browsers a small host carries. Runs only
+# for this branch.
+on:
+  push:
+    branches: ['bench/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: ${{ matrix.tier }} #${{ matrix.rep }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [8g-4c]
+        rep: [1]
+        include:
+          - { tier: 8g-4c, mem: 8192, cores: 4 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: amplimit/lanting-pack-browser
+          path: pack-browser
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: install the latest release
+        run: LANTING_PREBUILT=1 LANTING_SKIP_SYSTEMD=1 LANTING_SKIP_SETUP=1 ./install.sh
+      - name: bench
+        run: |
+          sudo env "PATH=$PATH" CI=true BENCH_DIR="$RUNNER_TEMP/bench" PACK_DIR="$PWD/pack-browser" \
+            BENCH_TIER=${{ matrix.tier }} BENCH_REP=${{ matrix.rep }} \
+            ./bench/host.sh ${{ matrix.mem }} ${{ matrix.cores }}
+      - name: gateway log tail
+        if: always()
+        run: grep -E "WARN|ERROR" "$RUNNER_TEMP/bench/gateway.log" | tail -30 | cut -c1-400 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.tier }}-${{ matrix.rep }}
+          path: ${{ runner.temp }}/bench

@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>LOADING</title>
+<h1>An article</h1><button id="go">more</button><main></main>
+<script>
+// About what a documentation or news page holds: 400 paragraphs, 200 links.
+const main = document.querySelector("main");
+for (let i = 0; i < 400; i++) {
+  const p = document.createElement("p");
+  p.textContent = `Paragraph ${i}. ` + "Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(6);
+  if (i % 2) { const a = document.createElement("a"); a.href = `#${i}`; a.textContent = `link ${i}`; p.append(a); }
+  main.append(p);
+}
+document.querySelector("#go").onclick = () => { document.title = "CLICKED"; };
+document.title = "READY";
+</script>
