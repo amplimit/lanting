@@ -5,7 +5,7 @@
 //
 // The model is bench/mock-llm.mjs, so every figure is Lanting's and the
 // tools' own. Results: JSON lines in $BENCH_OUT, and a table on stdout.
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { Chat, api, cpuShare, cpuTimes, pct, sample, sleep, startAgent } from "./lib.mjs";
 
 const [mode, list] = process.argv.slice(2);
@@ -14,6 +14,8 @@ const DELAY = Number(process.env.MOCK_DELAY_MS ?? 1500);
 const SECONDS = Number(process.env.BENCH_SECONDS ?? 40);
 const CPUS = (process.env.BENCH_CPUS ?? "0,1,2,3").split(",").map(Number);
 const PAGES = process.env.BENCH_PAGES ?? "/opt/lanting/playwright-cli/bench";
+// Read as root: the workspaces of the agents.
+const WORK = process.env.BENCH_WORKSPACES ?? "/root/.local/share/lanting/agents";
 const token = (await api("GET", "/me")).ws_token;
 
 const agents = [];
@@ -65,15 +67,16 @@ if (mode === "chat") {
         `playwright-cli open file://${PAGES}/${page}.html > open.txt 2>&1; tail -c 600 open.txt; grep -q READY open.txt || playwright-cli eval 'document.title'`,
         "playwright-cli click '#go' > click.txt 2>&1; playwright-cli eval 'document.title' | tee title.txt",
         "playwright-cli snapshot > snap.txt 2>&1; tail -c 200 snap.txt",
-        "grep -q CLICKED title.txt && echo BENCH_OK > ok.txt || rm -f ok.txt; cat open.txt click.txt title.txt | tail -c 500 > last.txt",
+        "rm -f ok.txt; grep -q CLICKED title.txt && echo BENCH_OK > ok.txt; cat open.txt click.txt title.txt | tail -c 500 > last.txt",
       ];
       let peak = base;
       let on = true;
       const watch = (async () => { while (on) { const s = sample(); if (s.agents_hard_mb > peak.agents_hard_mb) peak = s; await sleep(250); } })();
       const results = await Promise.all(agents.slice(0, n).map(async ({ id, chat }) => {
         const r = await chat.run(flow);
-        const ok = await api("GET", `/agents/${id}/workspace/file?path=ok.txt`).then((t) => JSON.stringify(t).includes("BENCH_OK"), () => false);
-        const last = ok ? "" : await api("GET", `/agents/${id}/workspace/file?path=last.txt`).then((t) => JSON.stringify(t), (e) => String(e));
+        const file = (f) => { try { return readFileSync(`${WORK}/${id}/workspace/${f}`, "utf8"); } catch (e) { return String(e); } };
+        const ok = file("ok.txt").startsWith("BENCH_OK");
+        const last = ok ? "" : file("last.txt");
         return { ...r, ok, last };
       }));
       const cpu = cpuShare(before, cpuTimes(CPUS));

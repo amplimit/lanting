@@ -30,7 +30,7 @@ export function decide(request) {
   return { text: "ok" };
 }
 
-createServer((req, res) => {
+const server = createServer((req, res) => {
   const chunks = [];
   req.on("data", (c) => chunks.push(c));
   req.on("end", () => {
@@ -61,4 +61,8 @@ createServer((req, res) => {
       );
     }, DELAY);
   });
-}).listen(PORT, "127.0.0.1", () => console.error(`mock LLM on ${PORT}, ${DELAY} ms`));
+});
+// Node closes idle connections after 5 s, which would fail the gateway's
+// next call on one of them: a fault of the mock, not of Lanting.
+server.keepAliveTimeout = 600_000;
+server.listen(PORT, "127.0.0.1", () => console.error(`mock LLM on ${PORT}, ${DELAY} ms`));

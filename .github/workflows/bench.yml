@@ -21,10 +21,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tier: [8g-4c]
+        tier: [4g-2c, 4g-4c, 8g-4c, 16g-4c]
         rep: [1]
         include:
+          - { tier: 4g-2c, mem: 4096, cores: 2 }
+          - { tier: 4g-4c, mem: 4096, cores: 4 }
           - { tier: 8g-4c, mem: 8192, cores: 4 }
+          - { tier: 16g-4c, mem: host, cores: 4 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -43,7 +46,7 @@ jobs:
             ./bench/host.sh ${{ matrix.mem }} ${{ matrix.cores }}
       - name: gateway log tail
         if: always()
-        run: grep -vE 'ws read error|reader loop' "$RUNNER_TEMP/bench/gateway.log" | grep -E 'WARN|ERROR' | tail -30 | cut -c1-400 || true
+        run: grep -vE 'ws read error|reader loop' "$RUNNER_TEMP/bench/gateway.log" | grep -E 'WARN|ERROR' | tail -5 | cut -c1-400 || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:

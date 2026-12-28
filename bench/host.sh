@@ -3,7 +3,7 @@
 # away (it writes /opt/lanting and root's Lanting config). `lanting` must be
 # installed and the browser pack's repository be at $PACK_DIR.
 #
-#   bench/host.sh <memory of the host to stand in for, in MB> <cores>
+#   bench/host.sh <memory of the host to stand in for, in MB, or "host"> <cores>
 #
 # The memory is stood in for by `[agents] memory_total_mb`: the host's less
 # the 1024 MB Lanting leaves the system by default. The cores by the CPU
@@ -13,6 +13,7 @@ set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "run it as root" >&2; exit 2; }
 [ "${CI:-}" = true ] || [ "${LANTING_BENCH_THROWAWAY:-}" = 1 ] || { echo "only on a machine to throw away" >&2; exit 2; }
 mem=$1 cores=$2
+[ "$mem" != host ] || mem=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
 cd "$(dirname "$0")/.."
 out="${BENCH_DIR:-/tmp/bench}"; mkdir -p "$out"
 export BENCH_OUT="$out/results.jsonl" HOME=/root LANTING_AGE_KEY=bench MOCK_DELAY_MS="${MOCK_DELAY_MS:-1500}" LANTING_MAX_AGENTS_PER_USER=1000
@@ -65,5 +66,5 @@ lanting model add anthropic:claude-sonnet-4-6
 grep -q "agent spawner: NamespaceSpawner" "$out/gateway.log" || { tail -30 "$out/gateway.log"; echo "agents are not isolated" >&2; exit 2; }
 
 node bench/run.mjs chat "${BENCH_CHATS:-1,25,50,100,200}"
-node bench/run.mjs browser "${BENCH_BROWSERS:-1,2,4,6,8,12,16,24}"
+node bench/run.mjs browser "${BENCH_BROWSERS:-1,2,3,4,6,8,10,12,16,20,24,32,40}"
 cat /sys/fs/cgroup/lanting/memory.max /sys/fs/cgroup/lanting/memory.events | tee -a "$out/host.txt"
