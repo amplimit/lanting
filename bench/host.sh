@@ -30,13 +30,13 @@ cp bench/pages/*.html /opt/lanting/playwright-cli/bench/
 chmod -R a+rX /opt/lanting/playwright-cli/bench /opt/lanting/playwright-cli/cli.config.json
 
 lanting setup --non-interactive >/dev/null
+# setup writes an [agents] table of its own.
+sed -i -E "s/^#? *memory_total_mb *=.*/memory_total_mb = $((mem - 1024))/" /root/.config/lanting/config.toml
+grep -qx "memory_total_mb = $((mem - 1024))" /root/.config/lanting/config.toml || { echo "memory_total_mb not set" >&2; exit 2; }
 cat >> /root/.config/lanting/config.toml <<TOML
 
 [llm.base_url]
 anthropic = "http://127.0.0.1:18090"
-
-[agents]
-memory_total_mb = $((mem - 1024))
 
 [[extra_mounts]]
 path = "/opt/lanting/node"
