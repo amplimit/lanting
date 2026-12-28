@@ -43,7 +43,7 @@ jobs:
             ./bench/host.sh ${{ matrix.mem }} ${{ matrix.cores }}
       - name: gateway log tail
         if: always()
-        run: grep -E "WARN|ERROR" "$RUNNER_TEMP/bench/gateway.log" | tail -30 | cut -c1-400 || true
+        run: grep -vE 'ws read error|reader loop' "$RUNNER_TEMP/bench/gateway.log" | grep -E 'WARN|ERROR' | tail -30 | cut -c1-400 || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:

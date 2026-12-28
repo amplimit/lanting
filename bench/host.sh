@@ -15,7 +15,7 @@ set -euo pipefail
 mem=$1 cores=$2
 cd "$(dirname "$0")/.."
 out="${BENCH_DIR:-/tmp/bench}"; mkdir -p "$out"
-export BENCH_OUT="$out/results.jsonl" HOME=/root LANTING_AGE_KEY=bench MOCK_DELAY_MS="${MOCK_DELAY_MS:-1500}"
+export BENCH_OUT="$out/results.jsonl" HOME=/root LANTING_AGE_KEY=bench MOCK_DELAY_MS="${MOCK_DELAY_MS:-1500}" LANTING_MAX_AGENTS_PER_USER=1000
 
 BENCH_CPUS=$(lscpu -p=CPU,CORE | grep -v '^#' | awk -F, '!seen[$2]++ {a[++n]=$1; next} {b[++m]=$1} END {for(i=1;i<=n;i++)print a[i]; for(i=1;i<=m;i++)print b[i]}' | head -n "$cores" | paste -sd,)
 export BENCH_CPUS
@@ -64,6 +64,6 @@ lanting credential add anthropic sk-ant-mock
 lanting model add anthropic:claude-sonnet-4-6
 grep -q "agent spawner: NamespaceSpawner" "$out/gateway.log" || { tail -30 "$out/gateway.log"; echo "agents are not isolated" >&2; exit 2; }
 
-node bench/run.mjs chat "${BENCH_CHATS:-1,25,50,100}"
+node bench/run.mjs chat "${BENCH_CHATS:-1,25,50,100,200}"
 node bench/run.mjs browser "${BENCH_BROWSERS:-1,2,4,6,8,12,16,24}"
 cat /sys/fs/cgroup/lanting/memory.max /sys/fs/cgroup/lanting/memory.events | tee -a "$out/host.txt"
