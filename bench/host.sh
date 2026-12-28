@@ -18,6 +18,9 @@ cd "$(dirname "$0")/.."
 out="${BENCH_DIR:-/tmp/bench}"; mkdir -p "$out"
 export BENCH_OUT="$out/results.jsonl" HOME=/root LANTING_AGE_KEY=bench MOCK_DELAY_MS="${MOCK_DELAY_MS:-1500}" LANTING_MAX_AGENTS_PER_USER=1000
 
+# GitHub's runners have 3 GB of swap, which hides where memory runs out.
+swapoff -a
+
 BENCH_CPUS=$(lscpu -p=CPU,CORE | grep -v '^#' | awk -F, '!seen[$2]++ {a[++n]=$1; next} {b[++m]=$1} END {for(i=1;i<=n;i++)print a[i]; for(i=1;i<=m;i++)print b[i]}' | head -n "$cores" | paste -sd,)
 export BENCH_CPUS
 { lscpu; lscpu -e; free -m; uname -r; lanting --version; echo "tier ${mem} MB ${cores} cores, CPUs $BENCH_CPUS"; } | tee "$out/host.txt"
@@ -65,6 +68,7 @@ lanting credential add anthropic sk-ant-mock
 lanting model add anthropic:claude-sonnet-4-6
 grep -q "agent spawner: NamespaceSpawner" "$out/gateway.log" || { tail -30 "$out/gateway.log"; echo "agents are not isolated" >&2; exit 2; }
 
-node bench/run.mjs chat "${BENCH_CHATS:-1,25,50,100,200}"
-node bench/run.mjs browser "${BENCH_BROWSERS:-1,2,3,4,6,8,10,12,16,20,24,32,40}"
+node bench/run.mjs chat "${BENCH_CHATS:-1,50,100,150,200}"
+BENCH_PAGE=light node bench/run.mjs browser "${BENCH_LIGHT:-1,2,4,8,12,14,16,18,20,24,32,40}"
+BENCH_PAGE=heavy node bench/run.mjs browser "${BENCH_HEAVY:-1,2,3,4,5,6,7,8,9,10,12,14,16,18,20}"
 cat /sys/fs/cgroup/lanting/memory.max /sys/fs/cgroup/lanting/memory.events | tee -a "$out/host.txt"

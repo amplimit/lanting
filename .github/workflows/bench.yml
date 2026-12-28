@@ -17,12 +17,12 @@ jobs:
   bench:
     name: ${{ matrix.tier }} #${{ matrix.rep }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         tier: [4g-2c, 4g-4c, 8g-4c, 16g-4c]
-        rep: [1]
+        rep: [1, 2, 3]
         include:
           - { tier: 4g-2c, mem: 4096, cores: 2 }
           - { tier: 4g-4c, mem: 4096, cores: 4 }
