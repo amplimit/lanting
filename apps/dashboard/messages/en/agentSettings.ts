@@ -519,6 +519,13 @@ const agentSettings = {
     outdated: "Enabled at {version}, and {installed} is installed: disable and enable it again for the skills of {installed}.",
     missing: "no longer installed",
     missingBody: "It gives the agent no MCP servers any more; its skills stay in the workspace until it is disabled.",
+    network: {
+      off: "This agent has no network access, so the {pack} pack's tools cannot reach the internet. <link>Turn on its network access</link>; the change applies once the agent restarts.",
+      denied:
+        "This agent has no network access, so the {pack} pack's tools cannot reach the internet. Your role does not allow turning it on: ask your team's administrator or the gateway's operator.",
+      allowlist:
+        "This agent reaches allowed domains only: each new domain the {pack} pack's tools need waits for your answer in the chat. You can allow domains in advance under <link>network access</link>.",
+    },
     enable: "enable",
     enabling: "enabling…",
     disable: "disable",
@@ -538,6 +545,8 @@ const agentSettings = {
         "{names} would like the owner's chats and do not get them: only the agent's owner turns them on, in the agent's MCP settings.",
       restarts: "Restarts the agent, which is running: a reply under way is cut off.",
       stopped: "The agent is not running: it gets all of this when it starts.",
+      networkStays: "Enabling the pack does not turn it on: you do, under tools and permissions.",
+      networkAll: "Leaves the agent's network access as it is: every public address, which the pack's tools can use.",
       installsNothing: "Installs nothing on the server: the pack's files are in every agent's sandbox already.",
     },
     refused: {
@@ -608,6 +617,7 @@ const agentSettings = {
       servers: "MCP servers that run: {names}.",
       serverOff: "<code>{name}</code> does not run: {why}",
       chatsOff: "Without the owner's chats: {names}.",
+      offline: "Its tools cannot reach the internet: the agent has no network access.",
       restarted: "The agent was restarted.",
       notRunning: "The agent was not running: it gets this when it starts.",
       restartFailed: "The agent could not be restarted: {why}",

@@ -293,6 +293,8 @@ export type AgentWebView = {
   /** Added from the owner: their role's and their own lists, the operator's blocks. */
   inherited_allowed_domains: string[];
   inherited_blocked_domains: string[];
+  /** The packs enabled for the agent whose tools need the network from its sandbox. Absent before issue #545. */
+  network_packs?: string[];
 };
 
 /** `[images]`, `[transcription]` and `[video]` of config.toml. */
@@ -978,6 +980,17 @@ export type PackSetting = {
   set: boolean;
 };
 
+/**
+ * An agent's network access, for a pack whose tools need it (issue #545):
+ * none, allowed domains through the proxy, which asks the owner about each
+ * new one, or every public address.
+ */
+export type PackNetwork = {
+  access: "off" | "allowlist" | "all";
+  /** The agent's owner may turn it on: their role allows it. */
+  permitted: boolean;
+};
+
 /** An agent a pack is enabled for. */
 export type PackAgent = {
   id: string;
@@ -990,6 +1003,8 @@ export type PackAgent = {
   outdated: boolean;
   /** The pack's MCP servers that do not run for the agent, and why. */
   mcp_servers_off: Record<string, string>;
+  /** For a pack whose tools need the network. Absent before issue #545. */
+  network?: PackNetwork | null;
 };
 
 export type PackLimits = { memory_mb?: number; pids_max?: number };
@@ -1006,6 +1021,8 @@ export type PackView = {
   installed_by: string;
   /** The least an agent it is enabled for needs. */
   limits: PackLimits;
+  /** Its tools need the network from the agent's sandbox. Absent before issue #545. */
+  network?: boolean;
   skills: string[];
   /** In every agent's sandbox, read-only. */
   mounts: string[];
@@ -1044,6 +1061,8 @@ export type PackPlan = {
   mcp_servers: string[];
   kept_mcp_servers: string[];
   chats_off: string[];
+  /** For a pack whose tools need the network: enabling leaves the access as it is. Absent before issue #545. */
+  network?: PackNetwork | null;
   /** The agent runs: enabling restarts it. */
   restarts: boolean;
   refused: PackRefusal | null;
@@ -1105,6 +1124,8 @@ export type PackEnabled = {
   mcp_turned_on: boolean;
   chats_off: string[];
   mcp_servers_off: Record<string, string>;
+  /** For a pack whose tools need the network. Absent before issue #545. */
+  network?: PackNetwork | null;
   restart: PackRestart;
 };
 
