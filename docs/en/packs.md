@@ -25,7 +25,7 @@ Each pack carries `pack.toml` at its top: what it needs, which Lanting applies w
 | `description` | `{ en = "...", zh = "..." }`, `zh` optional |
 | `installer`, `uninstaller` | Scripts in the pack, run as root to install (and update) and to remove; no process they start outlives them, so a service is a systemd unit they install ([how they run](#installing-a-pack)) |
 | `skills` | Paths in the pack, each a `SKILL.md` or a directory holding one, placed in the workspace of an agent the pack is enabled for |
-| `network` | `true` when the pack's tools need the network from the agent's sandbox, as a browser does (default `false`). It grants nothing: Lanting says so where the agent has no network access or only allowed domains ([Network access](#network-access)). Lanting 0.4.4 and earlier refuse the key, so a pack that has it sets `lanting` to a later version |
+| `network` | `true` when the pack's tools need the network from the agent's sandbox, as a browser does (default `false`). It grants nothing: Lanting says so where the agent has no network access or only allowed domains ([Network access](#network-access)). The key needs Lanting 0.4.5: earlier releases refuse it, so a pack that has it sets `lanting = "0.4.5"` or later |
 | `[limits]` | `memory_mb`, `pids_max`: the least an agent the pack is enabled for needs |
 | `[[mounts]]` | `path` below `/opt/lanting` or `/usr/share/lanting`, read-only, seen by every agent as `[[extra_mounts]]` are |
 | `[[tmpfs]]` | `path = "/dev/shm"`, `size_mb` up to 2048 and no more than `limits.memory_mb`, which its pages count against |
