@@ -89,6 +89,10 @@ pub struct AgentWebView {
     /// their own and the operator's blocked domains.
     pub inherited_allowed_domains: Vec<String>,
     pub inherited_blocked_domains: Vec<String>,
+    /// The packs enabled for the agent whose tools need the network from
+    /// its sandbox (issue #545): its owner, who alone reads this, may not
+    /// read the installed packs.
+    pub network_packs: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -192,6 +196,10 @@ async fn view(state: &AppState, agent: &Agent) -> Result<AgentWebView, ApiError>
         blocked_domains: own_domains(agent, "blocked_domains"),
         inherited_allowed_domains: owner.network_policy.allowed_domains,
         inherited_blocked_domains: owner.network_policy.blocked_domains,
+        network_packs: crate::api::packs::needing_network(
+            &agent.config,
+            &state.mounts.packs.snapshot(),
+        ),
     })
 }
 

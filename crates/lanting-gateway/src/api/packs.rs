@@ -13,6 +13,11 @@
 //! - `GET /agents/{id}/packs/{name}`: what enabling the pack would do, or
 //!   why it would be refused, worked out as enabling works it out, for the
 //!   operator to see before confirming.
+//!
+//!   For a pack whose tools need the network from the agent's sandbox
+//!   (`network` in its manifest), this, `PUT` and the list say what network
+//!   access the agent has ([`Network`]). Enabling is not refused for want
+//!   of it and never turns it on: that is the agent owner's to do.
 //! - `PUT /agents/{id}/packs/{name}`: enable an installed pack for an agent:
 //!   its skills placed in the agent's workspace, the agent's limits raised
 //!   to the pack's least where they are lower, MCP turned on in its own
@@ -109,6 +114,78 @@ pub fn enabled_of(config: &Value) -> BTreeMap<String, Enabled> {
         .unwrap_or_default()
 }
 
+/// What an agent's tools reach of the network from its sandbox: the values
+/// of `[network] default_egress`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    /// Nothing.
+    Off,
+    /// Allowed domains, through the egress proxy: each new one waits for
+    /// the owner's answer.
+    Allowlist,
+    /// Every public address.
+    All,
+}
+
+impl Access {
+    /// Of the policy `policy`, as resolved.
+    pub fn of(policy: &Policy) -> Self {
+        let net = &policy.network_policy;
+        if !(policy.permissions.can_access_network && net.egress_allowed) {
+            Self::Off
+        } else if net.egress_proxy {
+            Self::Allowlist
+        } else {
+            Self::All
+        }
+    }
+}
+
+/// The network access of an agent, for a pack whose tools need it
+/// (`network` in its manifest). Enabling a pack neither changes it nor is
+/// refused for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Network {
+    /// As the agent's policy is resolved now, which its next start goes by.
+    pub access: Access,
+    /// Whether the agent's owner may turn it on: false where the agent is
+    /// held to its owner's role and that allows no network access.
+    pub permitted: bool,
+}
+
+/// The network access of `agent`, whose policy, resolved, is `policy`, held
+/// to its owner's role or not (`clamped`).
+async fn network_of(state: &AppState, agent: &Agent, policy: &Policy, clamped: bool) -> Network {
+    let access = Access::of(policy);
+    // What it has, its owner may turn on.
+    let permitted = access != Access::Off
+        || !clamped
+        || Access::of(&policy_resolver::for_owner(&state.db, agent).await) != Access::Off;
+    Network { access, permitted }
+}
+
+/// [`network_of`] `agent` as it is now, for the pack of `manifest`; `None`
+/// when its tools do not need the network.
+async fn network_for(state: &AppState, agent: &Agent, manifest: &PackManifest) -> Option<Network> {
+    if !manifest.network {
+        return None;
+    }
+    let multi_user = state.trusted_proxies.is_some();
+    let clamped = policy_resolver::clamps(&state.db, agent.owner_id, multi_user).await;
+    let policy = policy_resolver::resolve(&state.db, agent, multi_user, None).await;
+    Some(network_of(state, agent, &policy, clamped).await)
+}
+
+/// The packs enabled for the agent of `config` whose tools need the
+/// network, of those installed (`installed`).
+pub fn needing_network(config: &Value, installed: &packs::Installed) -> Vec<String> {
+    enabled_of(config)
+        .into_keys()
+        .filter(|name| installed.get(name).is_some_and(|r| r.manifest.network))
+        .collect()
+}
+
 /// An agent a pack is enabled for.
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentUsing {
@@ -126,6 +203,8 @@ pub struct AgentUsing {
     /// agent's own, its owner's or another pack's, that runs in its place.
     /// None for a pack not installed, which gives no servers.
     pub mcp_servers_off: BTreeMap<String, String>,
+    /// The agent's network access, for a pack whose tools need it.
+    pub network: Option<Network>,
 }
 
 /// One of a pack's MCP servers.
@@ -160,6 +239,8 @@ pub struct PackView {
     pub installed_by: String,
     /// The least an agent it is enabled for needs.
     pub limits: PackLimits,
+    /// Its tools need the network from the agent's sandbox.
+    pub network: bool,
     pub skills: Vec<String>,
     /// Every agent's sandbox has them, whether the pack is enabled for it
     /// or not.
@@ -244,12 +325,15 @@ pub struct EnableView {
     pub chats_off: Vec<String>,
     /// The pack's MCP servers that do not run for the agent, and why.
     pub mcp_servers_off: BTreeMap<String, String>,
+    /// The agent's network access, which enabling leaves as it is, for a
+    /// pack whose tools need it.
+    pub network: Option<Network>,
     pub restart: Restart,
 }
 
 impl EnableView {
     /// For a pack enabled at `version` already: nothing done.
-    fn unchanged(pack: String, version: String) -> Self {
+    fn unchanged(pack: String, version: String, network: Option<Network>) -> Self {
         Self {
             pack,
             version,
@@ -262,6 +346,7 @@ impl EnableView {
             mcp_turned_on: false,
             chats_off: Vec::new(),
             mcp_servers_off: BTreeMap::new(),
+            network,
             restart: Restart {
                 restarted: false,
                 error: None,
@@ -304,28 +389,33 @@ async fn view(state: &AppState) -> Result<PacksView, ApiError> {
     let mut using: BTreeMap<String, Vec<AgentUsing>> = BTreeMap::new();
     for agent in repo::list_all(&state.db).await? {
         let enabled = enabled_of(&agent.config);
-        let gives_servers = enabled.keys().any(|name| {
-            installed
-                .get(name)
-                .is_some_and(|record| !record.manifest.mcp_servers.is_empty())
+        let goes_by_policy = enabled.keys().any(|name| {
+            installed.get(name).is_some_and(|record| {
+                record.manifest.network || !record.manifest.mcp_servers.is_empty()
+            })
         });
         // Resolved once for the agent, for all its packs.
-        let resolved = if gives_servers {
+        let resolved = if goes_by_policy {
             let clamped = policy_resolver::clamps(&state.db, agent.owner_id, multi_user).await;
             let policy =
                 policy_resolver::resolve(&state.db, &agent, multi_user, Some(&*installed)).await;
             let own = crate::secrets::own_mcp_servers(&agent.config, &policy);
-            Some((policy, own, clamped))
+            let network = network_of(state, &agent, &policy, clamped).await;
+            Some((policy, own, clamped, network))
         } else {
             None
         };
         for (name, enabled) in enabled {
             let record = installed.get(&name);
             let mcp_servers_off = match (record, &resolved) {
-                (Some(record), Some((policy, own, clamped))) => {
+                (Some(record), Some((policy, own, clamped, _))) => {
                     servers_off(policy, own, &record.manifest.mcp_servers, *clamped)
                 }
                 _ => BTreeMap::new(),
+            };
+            let network = match (record, &resolved) {
+                (Some(record), Some((.., network))) if record.manifest.network => Some(*network),
+                _ => None,
             };
             using.entry(name).or_default().push(AgentUsing {
                 id: agent.id.to_string(),
@@ -335,6 +425,7 @@ async fn view(state: &AppState) -> Result<PacksView, ApiError> {
                 version: enabled.version,
                 enabled_at: enabled.enabled_at,
                 mcp_servers_off,
+                network,
             });
         }
     }
@@ -375,6 +466,7 @@ fn pack_view(host: &packs::Packs, record: &InstalledPack) -> PackView {
         installed_at: record.installed_at,
         installed_by: record.installed_by.clone(),
         limits: manifest.limits,
+        network: manifest.network,
         skills: manifest.skills.clone(),
         mounts: manifest.mounts.iter().map(|m| m.path.clone()).collect(),
         tmpfs: manifest.tmpfs.clone(),
@@ -1230,6 +1322,10 @@ pub struct PlanView {
     pub kept_mcp_servers: Vec<String>,
     /// Those that would like the owner's chats and would not have them.
     pub chats_off: Vec<String>,
+    /// The agent's network access, which enabling would leave as it is, for
+    /// a pack whose tools need it: said whether it is enabled already or
+    /// not.
+    pub network: Option<Network>,
     /// The agent runs: enabling restarts it.
     pub restarts: bool,
     /// Why enabling would be refused; `None` when it would not be.
@@ -1265,6 +1361,7 @@ pub async fn plan(
         mcp_servers: manifest.mcp_servers.keys().cloned().collect(),
         kept_mcp_servers: Vec::new(),
         chats_off: Vec::new(),
+        network: network_for(&state, &agent, &manifest).await,
         restarts: state.registry.is_registered(agent.id).await,
         refused: None,
     };
@@ -1337,7 +1434,11 @@ pub async fn enable(
         .await?
         .ok_or(ApiError::NotFound)?;
     if let Some(enabled) = enabled_of(&agent.config).remove(&name) {
-        return Ok(Json(EnableView::unchanged(name, enabled.version)));
+        let network = match state.mounts.packs.record(&name) {
+            Some(record) => network_for(&state, &agent, &record.manifest).await,
+            None => None,
+        };
+        return Ok(Json(EnableView::unchanged(name, enabled.version, network)));
     }
     // The pack's record as it is now, and its skills, read while a
     // `lanting pack` updating it is waited for: the two of one version.
@@ -1423,6 +1524,11 @@ pub async fn enable(
     let after = policy_resolver::resolve(&state.db, &updated, multi_user, Some(&*installed)).await;
     let mine = crate::secrets::own_mcp_servers(&updated.config, &after);
     let mcp_servers_off = servers_off(&after, &mine, &manifest.mcp_servers, clamped);
+    let network = if manifest.network {
+        Some(network_of(&state, &updated, &after, clamped).await)
+    } else {
+        None
+    };
     let running: Vec<String> = manifest
         .mcp_servers
         .keys()
@@ -1467,6 +1573,7 @@ pub async fn enable(
         mcp_turned_on,
         chats_off: servers.chats_off,
         mcp_servers_off,
+        network,
         restart,
     }))
 }
@@ -2941,6 +3048,167 @@ mod tests {
             .await
             .expect_err("not the operator");
         assert!(matches!(e, ApiError::Forbidden(_)), "{e:?}");
+    }
+
+    /// The demo pack without its servers and limits, its tools needing the
+    /// network or not (`network`), installed.
+    fn install_network(s: &Setup, network: bool) {
+        let top = format!("skills = [\"SKILL.md\"]\nnetwork = {network}\n");
+        let record = installed(&manifest("demo", &top, ""));
+        s.host.install("demo", &record.text().expect("record"));
+        assert!(s.state.mounts.packs.reload());
+    }
+
+    fn egress(allowed: bool, proxy: bool) -> Value {
+        json!({"policy": {
+            "permissions": {"can_access_network": true},
+            "network_policy": {"egress_allowed": allowed, "egress_proxy": proxy}
+        }})
+    }
+
+    /// What the list says of the demo pack's one agent.
+    async fn listed_network(s: &Setup) -> Option<Network> {
+        let view = view(&s.state).await.expect("view");
+        assert_eq!(view.packs[0].agents.len(), 1);
+        view.packs[0].agents[0].network
+    }
+
+    #[tokio::test]
+    async fn a_pack_that_needs_the_network_says_what_access_the_agent_has() {
+        let s = setup(false).await;
+        install_network(&s, true);
+        for (allowed, proxy, access) in [
+            (false, true, Access::Off),
+            (true, true, Access::Allowlist),
+            (true, false, Access::All),
+        ] {
+            let said = Some(Network {
+                access,
+                permitted: true,
+            });
+            let agent = agent_of_user(&s.state, s.operator.id, None).await;
+            set_config(&s.state, &agent, egress(allowed, proxy)).await;
+            let Json(before) = plan(State(s.state.clone()), s.operator.clone(), on(&agent))
+                .await
+                .expect("plan");
+            assert_eq!(before.network, said);
+            assert_eq!(before.refused, None, "never refused for want of it");
+            let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+                .await
+                .expect("enabled");
+            assert!(done.changed);
+            assert_eq!(done.network, said);
+            let config = config_of(&s.state, &agent).await;
+            assert_eq!(
+                config["policy"],
+                egress(allowed, proxy)["policy"],
+                "enabling leaves the access as it is"
+            );
+            assert_eq!(listed_network(&s).await, said);
+
+            // Turned off once the pack is enabled.
+            repo::update_config(&s.state.db, agent.id, None, |current| {
+                let mut config = current.clone();
+                config["policy"] = egress(false, proxy)["policy"].clone();
+                Ok::<_, std::convert::Infallible>(config)
+            })
+            .await
+            .expect("config")
+            .unwrap();
+            let off = Some(Network {
+                access: Access::Off,
+                permitted: true,
+            });
+            assert_eq!(listed_network(&s).await, off);
+            let Json(now) = plan(State(s.state.clone()), s.operator.clone(), on(&agent))
+                .await
+                .expect("plan");
+            assert!(now.enabled);
+            assert_eq!(now.network, off);
+            let Json(again) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+                .await
+                .expect("already");
+            assert!(!again.changed);
+            assert_eq!(again.network, off);
+            repo::delete(&s.state.db, agent.id).await.expect("deleted");
+        }
+    }
+
+    #[tokio::test]
+    async fn network_access_is_held_to_the_owner_s_role() {
+        let s = setup(true).await;
+        install_network(&s, true);
+        // The agent's own settings turn it on; the role does not allow it.
+        let (member, team, _) = in_sales(&s.state, |policy| {
+            policy.network_policy.egress_allowed = false;
+        })
+        .await;
+        let agent = agent_of_user(&s.state, member, Some(team)).await;
+        set_config(&s.state, &agent, egress(true, false)).await;
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("not refused");
+        let denied = Some(Network {
+            access: Access::Off,
+            permitted: false,
+        });
+        assert_eq!(done.network, denied);
+        assert_eq!(listed_network(&s).await, denied);
+        assert_eq!(
+            serde_json::to_value(done.network).expect("json"),
+            json!({"access": "off", "permitted": false})
+        );
+        let config = config_of(&s.state, &agent).await;
+        assert_eq!(
+            needing_network(&config, &s.state.mounts.packs.snapshot()),
+            ["demo"]
+        );
+
+        // A role whose access goes through the proxy: the agent's does too.
+        let s = setup(true).await;
+        install_network(&s, true);
+        let (member, team, _) = in_sales(&s.state, |policy| {
+            policy.permissions.can_access_network = true;
+            policy.network_policy.egress_allowed = true;
+            policy.network_policy.egress_proxy = true;
+        })
+        .await;
+        let agent = agent_of_user(&s.state, member, Some(team)).await;
+        for (own, access) in [
+            (egress(true, false), Access::Allowlist),
+            (egress(false, false), Access::Off),
+        ] {
+            set_config(&s.state, &agent, own).await;
+            let Json(said) = plan(State(s.state.clone()), s.operator.clone(), on(&agent))
+                .await
+                .expect("plan");
+            assert_eq!(
+                said.network,
+                Some(Network {
+                    access,
+                    permitted: true
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pack_that_does_not_need_the_network_says_nothing_of_it() {
+        let s = setup(false).await;
+        install_network(&s, false);
+        let agent = agent_of_user(&s.state, s.operator.id, None).await;
+        set_config(&s.state, &agent, egress(false, false)).await;
+        let Json(before) = plan(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("plan");
+        assert_eq!(before.network, None);
+        let Json(done) = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("enabled");
+        assert_eq!(done.network, None);
+        assert_eq!(listed_network(&s).await, None);
+        let config = config_of(&s.state, &agent).await;
+        assert!(needing_network(&config, &s.state.mounts.packs.snapshot()).is_empty());
     }
 
     #[tokio::test]

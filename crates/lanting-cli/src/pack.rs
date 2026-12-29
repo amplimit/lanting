@@ -2307,6 +2307,13 @@ fn describe(candidate: &Candidate, previous: Option<&InstalledPack>, files: &Pat
             manifest.skills.join(", ")
         ));
     }
+    if manifest.network {
+        line(
+            "  Needs network access: its tools reach the internet from the agent's sandbox. \
+             Enabling the pack does not turn it on; the agent's owner does."
+                .into(),
+        );
+    }
     if !manifest.settings.is_empty() {
         let settings: Vec<String> = manifest
             .settings
@@ -4048,10 +4055,12 @@ mod tests {
         ] {
             assert!(said.contains(part), "{part:?} not in:\n{said}");
         }
-        let browser = PackManifest::parse(include_str!(
+        assert!(!said.contains("network access"), "{said}");
+        let mut browser = PackManifest::parse(include_str!(
             "../../lanting-core/tests/fixtures/packs/browser.toml"
         ))
         .unwrap();
+        browser.network = true;
         let candidate = Candidate {
             manifest: browser,
             ..candidate
@@ -4067,6 +4076,7 @@ mod tests {
             "An agent it is enabled for gets at least: 1536 MB of memory, 256 processes",
             "Skills, in the workspace of an agent it is enabled for: SKILL.md",
             "Settings: max_browsers (default 2), idle_minutes (default 10)",
+            "Needs network access: its tools reach the internet from the agent's sandbox",
             "Runs as root when removed: uninstall.sh",
         ] {
             assert!(said.contains(part), "{part:?} not in:\n{said}");
