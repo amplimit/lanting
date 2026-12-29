@@ -427,7 +427,7 @@ pub struct SeccompConfig {
 #[serde(default)]
 pub struct NetworkConfig {
     /// DNS servers written into the agent namespace's `/etc/resolv.conf`
-    /// when the agent has `network_policy.egress_allowed=true`.
+    /// when the agent has network access (`Policy::network_access`).
     /// Defaults to public resolvers; operators with internal DNS
     /// (Pi-hole, corporate split-horizon, DoH bridge) override here.
     /// Does NOT affect agents whose policy disallows egress —

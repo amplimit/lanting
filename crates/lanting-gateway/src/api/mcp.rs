@@ -31,7 +31,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use lanting_core::{McpAuth, McpServerConfig};
+use lanting_core::{McpAuth, McpServerConfig, NetworkAccess};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use tokio::fs;
@@ -170,15 +170,16 @@ async fn view(state: &AppState, agent: &lanting_db::repo::agents::Agent) -> McpV
         }
     }
     let net = &policy.network_policy;
+    let access = policy.network_access();
     let reach = servers
         .iter()
         .filter_map(|(name, server)| {
             let host = server.remote_host()?;
-            let how = if !(policy.permissions.can_access_network && net.egress_allowed) {
+            let how = if access.is_off() {
                 "none"
             } else if net.is_blocked(&host) {
                 "blocked"
-            } else if net.egress_proxy && !net.is_allowed(&host) {
+            } else if access == NetworkAccess::Allowlist && !net.is_allowed(&host) {
                 "ask"
             } else {
                 "allowed"
@@ -378,7 +379,7 @@ pub async fn connect(
     }
     let host = cfg.remote_host().unwrap_or_default();
     let net = &policy.network_policy;
-    if !(policy.permissions.can_access_network && net.egress_allowed) {
+    if policy.network_access().is_off() {
         return Err(ApiError::BadRequest(
             "the agent has no network access, so it could not reach the server".into(),
         ));

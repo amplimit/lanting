@@ -27,7 +27,7 @@ Shell 命令会得到 `LANTING_CHAT`，即它们所服务的聊天的 id，在�
 | `description` | `{ en = "...", zh = "..." }`，`zh` 可省略 |
 | `installer`、`uninstaller` | 能力包中的脚本，以 root 身份运行，用于安装（及更新）和移除；它们启动的进程不会比它们活得更久，所以服务应是它们安装的 systemd unit（[运行方式](#installing-a-pack)） |
 | `skills` | 能力包中的路径，每个是一个 `SKILL.md` 或包含它的目录，放入启用了该能力包的 Agent 的工作区 |
-| `network` | 能力包的工具需要从 Agent 的沙箱联网时为 `true`，例如浏览器（默认 `false`）。它不授予任何权限：Agent 没有网络访问或只能访问允许的域名时，兰亭会加以说明（[网络访问](#network-access)）。兰亭 0.4.4 及更早的版本会拒绝这个键，所以使用它的能力包要把 `lanting` 设为更新的版本 |
+| `network` | 能力包的工具需要从 Agent 的沙箱联网时为 `true`，例如浏览器（默认 `false`）。它不授予任何权限：Agent 没有网络访问或只能访问允许的域名时，兰亭会加以说明（[网络访问](#network-access)）。这个键需要兰亭 0.4.5：更早的版本会拒绝它，所以使用它的能力包要设置 `lanting = "0.4.5"` 或更高 |
 | `[limits]` | `memory_mb`、`pids_max`：启用了该能力包的 Agent 至少需要的限额 |
 | `[[mounts]]` | `/opt/lanting` 或 `/usr/share/lanting` 下的 `path`，只读，与 `[[extra_mounts]]` 一样对每个 Agent 可见 |
 | `[[tmpfs]]` | `path = "/dev/shm"`，`size_mb` 最多 2048，且不超过 `limits.memory_mb`（它的页面计入该限额） |

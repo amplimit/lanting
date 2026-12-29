@@ -31,8 +31,8 @@ pub use policy::{
     AdminVisibility, AgentsMemory, BudgetExhaustAction, BudgetPolicy, ChannelAllowance, ChatTitles,
     ContextToolsetEntry, ContextToolsets, HOOK_REGEX_SIZE_LIMIT, HookPolicy, MAX_HOOK_PATTERN_LEN,
     MAX_HOOK_PATTERNS, MAX_HOOK_RULES, McpAuth, McpOAuthConfig, McpServerConfig, McpTransport,
-    MemoryTotal, NetworkPolicy, Permissions, Policy, ResourceLimits, ToolHookRule, agent_cgroup,
-    compile_hook_pattern, mem_total_mb, memory_max_bytes,
+    MemoryTotal, NetworkAccess, NetworkPolicy, Permissions, Policy, ResourceLimits, ToolHookRule,
+    agent_cgroup, compile_hook_pattern, mem_total_mb, memory_max_bytes,
 };
 
 /// The language of what Lanting writes for an agent (issue #250): the parts of

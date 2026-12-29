@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lanting_core::{AgentId, Policy};
+use lanting_core::{AgentId, NetworkAccess, Policy};
 use lanting_spawner::network::AgentSubnetPool;
 use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -349,7 +349,8 @@ impl EgressProxy {
         host: &str,
     ) -> Result<(), (u16, String)> {
         let net = &policy.network_policy;
-        if !(policy.permissions.can_access_network && net.egress_allowed) {
+        let access = policy.network_access();
+        if access.is_off() {
             return Err((
                 403,
                 "this agent's policy does not allow network access".into(),
@@ -358,7 +359,7 @@ impl EgressProxy {
         if net.is_blocked(host) {
             return Err((403, format!("{host} is on this agent's blocked domains")));
         }
-        if net.is_allowed(host) || !net.egress_proxy {
+        if net.is_allowed(host) || access == NetworkAccess::All {
             return Ok(());
         }
         let (group, source) = group_of(host);

@@ -92,13 +92,9 @@ fn main() {
         );
 
         // Network policy bit. Spawner sets
-        // LANTING_NETWORK_OUTBOUND=1 only when policy.network_policy
-        // .egress_allowed is true; absent / "0" means the agent ns
-        // gets no /etc/resolv.conf. Mirrors
-        // the gate the spawner uses for `configure_agent_network`,
-        // keeping the two layers in sync — operator changing one and
-        // not the other shouldn't be possible because they're driven
-        // by the same policy bit.
+        // LANTING_NETWORK_OUTBOUND=1 only when `Policy::network_access`
+        // is not off, by which it gives the agent its link too; absent /
+        // "0" means the agent ns gets no /etc/resolv.conf.
         let network_allowed = matches!(
             std::env::var("LANTING_NETWORK_OUTBOUND").as_deref(),
             Ok("1") | Ok("true")

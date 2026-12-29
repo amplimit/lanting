@@ -44,7 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use lanting_core::{AgentId, Policy};
+use lanting_core::{AgentId, NetworkAccess, Policy};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -285,6 +285,34 @@ impl NamespaceSpawner {
     }
 }
 
+/// What lanting-init is told of the network of an agent with `policy`:
+/// that it has one, and the DNS servers for its resolv.conf. Nothing when
+/// the policy gives it none.
+fn network_environment(policy: &Policy, dns: &[String]) -> Vec<(&'static str, String)> {
+    if policy.network_access().is_off() {
+        return Vec::new();
+    }
+    let mut env = vec![("LANTING_NETWORK_OUTBOUND", "1".to_string())];
+    // `[network] agent_dns`, comma-separated. Empty: lanting-init writes no
+    // resolv.conf and DNS fails, but GatewayConfig defaults to public
+    // resolvers, so it should never be in practice.
+    if !dns.is_empty() {
+        env.push(("LANTING_AGENT_DNS", dns.join(",")));
+    }
+    env
+}
+
+/// The link of an agent with `policy`: `None` when it gets none, otherwise
+/// whether it has a default route. Through the egress proxy only, there is
+/// no route past the host.
+fn default_route(policy: &Policy) -> Option<bool> {
+    match policy.network_access() {
+        NetworkAccess::Off => None,
+        NetworkAccess::Allowlist => Some(false),
+        NetworkAccess::All => Some(true),
+    }
+}
+
 #[async_trait]
 impl AgentSpawner for NamespaceSpawner {
     #[allow(
@@ -437,25 +465,15 @@ impl AgentSpawner for NamespaceSpawner {
                 crate::encode_seccomp_allow_extra(&config.seccomp_allow_extra),
             );
         }
-        // Network egress flag. Single source of truth
-        // is `policy.network_policy.egress_allowed`. lanting-init gates
+        // Network egress flag. Single source of truth is
+        // `Policy::network_access`. lanting-init gates
         // the /etc/resolv.conf write on it; this spawner gates
-        // `configure_agent_network` (step 4 below) on the same bit.
+        // `configure_agent_network` (step 5 below) on the same.
         // Default off — agent processes never see API
         // keys, and the original posture is "no direct outbound,
         // gateway proxies LLM calls"; per-role opt-in restores that
         // narrative.
-        if policy.network_policy.egress_allowed {
-            cmd.env("LANTING_NETWORK_OUTBOUND", "1");
-            // DNS server list operator declared in `[network] agent_dns`.
-            // Comma-separated, parsed by lanting-init. Empty list → lanting-init
-            // skips the resolv.conf write entirely (DNS will fail), but
-            // GatewayConfig defaults to public resolvers so this should
-            // never be empty in practice.
-            if !config.agent_dns.is_empty() {
-                cmd.env("LANTING_AGENT_DNS", config.agent_dns.join(","));
-            }
-        }
+        cmd.envs(network_environment(policy, &config.agent_dns));
         cmd.kill_on_drop(true);
 
         // SAFETY: the closure runs between fork and exec in the child. It
@@ -524,8 +542,8 @@ impl AgentSpawner for NamespaceSpawner {
 
         // 5. Per-agent veth + NAT setup.
         //
-        //    **Gated on `policy.network_policy.egress_allowed`** (default
-        //    false). The pre_exec hook above already unshared
+        //    **Gated on `Policy::network_access`** (default
+        //    off). The pre_exec hook above already unshared
         //    CLONE_NEWNET, so an agent without egress sits in an empty
         //    netns with only `lo` (lanting-init brings it up) —
         //    credential-proxy paths over the Unix gateway socket still
@@ -557,20 +575,19 @@ impl AgentSpawner for NamespaceSpawner {
         let link_slot = config
             .link_slot
             .unwrap_or_else(|| crate::network::preferred_slot(config.agent_id));
-        if policy.network_policy.egress_allowed && !self.network_ready {
+        let link = default_route(policy);
+        if link.is_some() && !self.network_ready {
             warn!(
                 agent_id = %config.agent_id,
                 "agent policy allows egress but agent network isolation is not in place; \
                  starting the agent without network access"
             );
         }
-        if policy.network_policy.egress_allowed && self.network_ready {
+        if let Some(default_route) = link.filter(|_| self.network_ready) {
             let net_pid = i32::try_from(pid).unwrap_or(0);
             let net_agent_id = config.agent_id;
             let net_pool = self.pool;
             let net_slot = link_slot;
-            // Through the egress proxy only: no route past the host.
-            let default_route = !policy.network_policy.egress_proxy;
             tokio::task::spawn_blocking(move || {
                 match crate::network::configure_agent_network(
                     net_pid,
@@ -585,7 +602,7 @@ impl AgentSpawner for NamespaceSpawner {
                             host_iface = %net.host_iface,
                             ns_ip = %net.ns_ip,
                             default_route,
-                            "agent veth configured (egress_allowed=true)"
+                            "agent veth configured"
                         );
                     }
                     Err(e) => {
@@ -600,7 +617,7 @@ impl AgentSpawner for NamespaceSpawner {
         } else {
             info!(
                 agent_id = %config.agent_id,
-                "agent ns left without outbound network (policy.network_policy.egress_allowed=false)"
+                "agent ns left without outbound network"
             );
         }
 
@@ -1147,6 +1164,41 @@ mod tests {
         // we must surface a clear error so the gateway can fall back.
         let result = CgroupController::with_root(PathBuf::from("/this/does/not/exist"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_sandbox_gets_a_network_only_with_both_switches_on() {
+        let dns = ["1.1.1.1".to_string(), "9.9.9.9".to_string()];
+        for (access, egress, proxy, route) in [
+            (false, false, false, None),
+            (false, false, true, None),
+            (false, true, false, None),
+            (false, true, true, None),
+            (true, false, false, None),
+            (true, false, true, None),
+            (true, true, false, Some(true)),
+            (true, true, true, Some(false)),
+        ] {
+            let mut policy = Policy::default();
+            policy.permissions.can_access_network = access;
+            policy.network_policy.egress_allowed = egress;
+            policy.network_policy.egress_proxy = proxy;
+            let what = format!("access {access}, egress {egress}, proxy {proxy}");
+            assert_eq!(default_route(&policy), route, "{what}");
+            let env = network_environment(&policy, &dns);
+            if route.is_none() {
+                assert!(env.is_empty(), "{what}: {env:?}");
+            } else {
+                assert_eq!(
+                    env,
+                    [
+                        ("LANTING_NETWORK_OUTBOUND", "1".to_string()),
+                        ("LANTING_AGENT_DNS", "1.1.1.1,9.9.9.9".to_string()),
+                    ],
+                    "{what}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

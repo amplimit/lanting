@@ -243,7 +243,7 @@ pub struct OAuthStatus {
 /// policy already.
 pub fn served<'a>(policy: &'a Policy, own: &[String]) -> Vec<(&'a String, &'a McpServerConfig)> {
     let net = &policy.network_policy;
-    if !(policy.permissions.can_access_network && net.egress_allowed) {
+    if policy.network_access().is_off() {
         return Vec::new();
     }
     policy
