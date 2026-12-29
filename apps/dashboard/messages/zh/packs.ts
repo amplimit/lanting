@@ -38,6 +38,7 @@ const packs = {
     title: "为 Agent 启用后",
     memory: "内存至少 {mb, number} MB",
     pids: "至少 {count, number} 个进程",
+    network: "需要网络访问：启用能力包不会开启它，由 Agent 的所有者开启",
     skill: "技能 <code>{path}</code>",
     server: "MCP 服务器 <code>{name}</code>",
     serverChats:
@@ -78,6 +79,13 @@ const packs = {
     outdated: "技能较旧",
     outdatedBody: "启用时是 {version}：在为该 Agent 停用后再启用之前，它的技能都是那个版本的。",
     serverOff: "<code>{name}</code> 没有运行：{why}",
+    network: {
+      off: "没有网络访问，能力包的工具无法联网。请<link>开启网络访问</link>，Agent 重启后生效。",
+      offOwner: "没有网络访问，能力包的工具无法联网。它的所有者可以在 Agent 设置的“网络访问”中开启。",
+      denied: "没有网络访问，能力包的工具无法联网。所有者没有允许联网的角色：请先在<link>团队页</link>上修改其角色，或为其分配一个允许联网的角色。",
+      allowlist: "只能访问允许的域名：每遇到一个新域名，都要等你在聊天中答复。",
+      allowlistOwner: "只能访问允许的域名：每遇到一个新域名，都要等所有者在聊天中答复。",
+    },
   },
   server: {
     title: "在服务器上",

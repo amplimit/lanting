@@ -27,6 +27,7 @@ Shell 命令会得到 `LANTING_CHAT`，即它们所服务的聊天的 id，在�
 | `description` | `{ en = "...", zh = "..." }`，`zh` 可省略 |
 | `installer`、`uninstaller` | 能力包中的脚本，以 root 身份运行，用于安装（及更新）和移除；它们启动的进程不会比它们活得更久，所以服务应是它们安装的 systemd unit（[运行方式](#installing-a-pack)） |
 | `skills` | 能力包中的路径，每个是一个 `SKILL.md` 或包含它的目录，放入启用了该能力包的 Agent 的工作区 |
+| `network` | 能力包的工具需要从 Agent 的沙箱联网时为 `true`，例如浏览器（默认 `false`）。它不授予任何权限：Agent 没有网络访问或只能访问允许的域名时，兰亭会加以说明（[网络访问](#network-access)）。兰亭 0.4.4 及更早的版本会拒绝这个键，所以使用它的能力包要把 `lanting` 设为更新的版本 |
 | `[limits]` | `memory_mb`、`pids_max`：启用了该能力包的 Agent 至少需要的限额 |
 | `[[mounts]]` | `/opt/lanting` 或 `/usr/share/lanting` 下的 `path`，只读，与 `[[extra_mounts]]` 一样对每个 Agent 可见 |
 | `[[tmpfs]]` | `path = "/dev/shm"`，`size_mb` 最多 2048，且不超过 `limits.memory_mb`（它的页面计入该限额） |
@@ -37,19 +38,16 @@ Shell 命令会得到 `LANTING_CHAT`，即它们所服务的聊天的 id，在�
 
 ```toml
 name = "browser"
-version = "0.1.0"
-lanting = "0.4.0"
+version = "0.2.0"
+lanting = "0.4.4"
 installer = "setup.sh"
 uninstaller = "uninstall.sh"
 skills = ["SKILL.md"]
 description = { en = "Playwright CLI and Chromium, for pages web_fetch cannot read." }
 
 [limits]
-memory_mb = 1536
+memory_mb = 1024
 pids_max = 256
-
-[[mounts]]
-path = "/opt/lanting/node"
 
 [[mounts]]
 path = "/opt/lanting/playwright-cli"
@@ -131,6 +129,19 @@ sudo lanting pack remove video
 
 **设置。** 能力包的 `[[settings]]` 属于整个网关，在能力包页面上编辑：只接受清单声明的设置，每个的值必须符合其类型，`int` 还必须在 `min` 与 `max` 之间；`string` 是一行可打印文本，不能含换行、NUL 或其他控制字符，开头和结尾也不能有空格。设置文件每行一个 `name=value`，名字和值都会去掉两端空白。它不是 shell 文件：能力包的工具应逐行读取，绝不能 `source` 它，因为值按原样取用，引号和 `$` 也不例外。空行和以 `#` 开头的行保持原样，`export name=value` 这样的行也保持原样，它不设置任何东西；文件开头的字节顺序标记（BOM）不算第一个名字的一部分。设置给定值的行会被修改（同一个名字出现多次时每一行都改），其他每一行保持原样；没有任何行设置的设置会添加到末尾，行尾与文件第一行相同（`\r\n` 或 `\n`）。文件写成旁边的一个新文件，属主、属组和权限位与原文件相同（新建的文件归 root 所有，权限 0644），再重命名覆盖原文件，并把这次重命名写入磁盘；沿途每一级目录和文件本身都不跟随链接打开。能力包的工具在下一条命令时读取它。写入时以共享方式持有 `lanting pack` 的锁，与启用时读取能力包文件一样：正在安装、更新或移除能力包的 `lanting pack` 最多等待两秒，它运行期间写入会被拒绝（409）。所以更新（在运行能力包的安装脚本之前读取设置文件，之后再写回）绝不会把它读到的内容写回去、覆盖期间设置的值。能力包的记录在锁内重新读取，设置按此时的清单检查：网关上次读取记录之后能力包被更新或重新安装的，会被拒绝（409，请重新查看它的设置）；已被移除的返回 404。审计为 `pack.settings.changed`，只记下被设置的设置名，绝不记录它们的值。
 
+### 网络访问
+<a id="network-access"></a>
+
+清单中有 `network = true` 的能力包，其工具在 Agent 的沙箱中运行，使用 Agent 自己的[网络访问](security.md#security-model)，由它的角色和设置决定：
+
+- **没有**：工具无法联网。浏览器能启动，但每个页面都以 `net::ERR_INTERNET_DISCONNECTED` 失败。Agent 的所有者在 Agent 设置的**网络访问**（`#web-access`）中开启它，Agent 重启后生效。所有者没有允许联网的角色时，要先修改其角色，或为其分配一个允许联网的角色。
+- **允许的域名，经由出站代理**：每个新域名都要等所有者在聊天中答复，而一个网页可能用到好几个域名。所有者可以在同一处提前允许域名。
+- **所有公网地址**：无需改动。
+
+启用前和启用期间，仪表盘都会说明属于哪一种，[API](#api) 也一样（`network`）。没有网络访问不会让启用被拒绝，启用也从不改变网络访问：这始终由所有者决定。`web_fetch` 和 `web_search` 能用并不说明 Agent 能联网，因为它们由网关替 Agent 运行。
+
+退回到 0.4.4 或更早版本的网关读不了带有 `network = true` 的能力包的记录：该能力包不再生效，那里的 `lanting pack` 也会拒绝更新、重新安装或移除它，直到兰亭再次升级。要在旧版兰亭上继续使用这样的能力包，请在退回之前先移除它，退回之后再安装不带这个键的版本。
+
 ### 在仪表盘上
 <a id="on-the-dashboard"></a>
 
@@ -145,8 +156,10 @@ Agent 的设置页有一个 **能力包** 面板（在 **更多** 下；`#packs`
 
 | 请求 | 说明 |
 |------|------|
-| `GET /settings/packs` | `packs`：每个已安装能力包的 `name`、`version`、`description`（`en`、`zh`）、`source`、`signature`、`installed_at`、`installed_by`、`limits`、`skills`、`mounts`、`tmpfs`、`mcp_servers`（希望获得所有者聊天记录的带有 `chats`）、`settings`（按清单声明，附带 `value`，即能力包工具实际使用的值；文件给出的值合法时 `set` 为真）、`settings_problems`（无法读取的设置文件），以及 `agents`，即为之启用了它的 Agent（附带启用时的 `version`；与已安装版本不同时 `outdated` 为真；`mcp_servers_off`，按此刻解析的策略，不为该 Agent 运行的能力包服务器，附原因，例如有另一个同名服务器顶替它运行）。`newer`：网关最近一次检查发布版时（每天一次，以及运维者在设置页上检查更新时，除非刚刚检查过）找到的、从发布版安装的能力包的更新发布版（tag），没有时为 `null`（`update_check = false` 时以及从文件安装的能力包总是 `null`）；由 `lanting pack update` 在宿主机上安装。`missing`：为 Agent 启用了、但已不再安装的能力包，以及这些 Agent。 |
+| `GET /settings/packs` | `packs`：每个已安装能力包的 `name`、`version`、`description`（`en`、`zh`）、`source`、`signature`、`installed_at`、`installed_by`、`limits`、`skills`、`mounts`、`tmpfs`、`network`（能力包的工具是否需要联网）、`mcp_servers`（希望获得所有者聊天记录的带有 `chats`）、`settings`（按清单声明，附带 `value`，即能力包工具实际使用的值；文件给出的值合法时 `set` 为真）、`settings_problems`（无法读取的设置文件），以及 `agents`，即为之启用了它的 Agent（附带启用时的 `version`；与已安装版本不同时 `outdated` 为真；`mcp_servers_off`，按此刻解析的策略，不为该 Agent 运行的能力包服务器，附原因，例如有另一个同名服务器顶替它运行；`network`，见下文）。`newer`：网关最近一次检查发布版时（每天一次，以及运维者在设置页上检查更新时，除非刚刚检查过）找到的、从发布版安装的能力包的更新发布版（tag），没有时为 `null`（`update_check = false` 时以及从文件安装的能力包总是 `null`）；由 `lanting pack update` 在宿主机上安装。`missing`：为 Agent 启用了、但已不再安装的能力包，以及这些 Agent。 |
 | `PUT /settings/packs/{name}/settings` | 一个由设置及其值组成的 JSON 对象，例如 `{"max_browsers": 3}`；其他设置保持不变。返回与 `GET` 相同形式的该能力包。清单未声明的设置或它不能接受的值返回 400；无法写入的文件、`lanting pack` 正在修改能力包，或者网关上次读取记录之后能力包被更新，返回 409。 |
-| `GET /agents/{id}/packs/{name}` | 启用会做什么：按启用时的方式计算，但不写入任何东西。`skills`（技能将放入的 `skills/` 文件夹）、`limits`（`limit`、`from`、`to`）、`mcp_turned_on`、`mcp_servers`（能力包的服务器）、`kept_mcp_servers`、`chats_off`、`restarts`（Agent 正在运行，启用会重启它），以及 `refused`：为 `null`，或者启用此刻会返回的 `refusal`（见 `PUT`）。能力包已经为该 Agent 启用时 `enabled` 为 `true`。没有安装时返回 404。 |
-| `PUT /agents/{id}/packs/{name}` | 启用。返回所做的事：放入的 `skills`、`kept_skills`、提高的 `limits`（`limit`、`from`、`to`）、`mcp_servers`（为该 Agent 运行的能力包服务器）、`kept_mcp_servers`（Agent 自己的 MCP 设置中已按能力包的方式定义、按那里写的方式运行的服务器）、`mcp_turned_on`（MCP 原先对该 Agent 关闭，现已打开）、`chats_off`（希望获得所有者聊天记录、但没有获得的服务器）、`mcp_servers_off`（不运行的能力包服务器，附原因），以及 `restart`（`restarted`，无法重启时附 `error`）。能力包已经启用时 `changed` 为 `false`，什么都不做；没有安装时返回 404。最低要求超过角色限额或 `memory_total_mb`，或者角色关闭了 MCP、没有按能力包的方式列出它的某个服务器，返回 403；技能无法放入、`lanting pack` 正在修改能力包，或者有同名但不属于该能力包的 MCP 服务器（Agent 自己的、为它启用的另一个能力包的，或者所有者策略中、对该 Agent 生效的），返回 409。被拒绝（403 或 409）时，返回的 `error` 旁还有 `refusal`：`status`、`error`（英文原因，不带 `forbidden: ` 或 `conflict: `）、`pack`，以及 `reason`，其中 `kind` 说明原因，并附有客户端用自己的语言表述所需的内容：`role_limit`（`holder`，以及 `limits`：`limit`、`needed`、`allowed`）、`role_mcp_off`（`holder`）、`role_server_missing`（`holder`、`servers`）、`total_memory`（`needed` 和 `allowed`，单位 MB）、`own_servers_unreadable`、`own_server_differs`（`server`）、`other_pack_server`（`other`、`server`）、`owner_server_differs`（`server`）、`pack_busy`（`lanting pack` 持有锁）、`files_unreadable` 和 `skills_not_placed`。`holder` 是让 Agent 受所有者角色约束的那一方：`role`（`role`，以及 `team`，读不到时为 `null`）、`roles`（`roles`：`role`、`team`；用于不属于任何团队的 Agent，取其中最大者）、`no_team`、`left_team` 或 `unknown`。以后的版本可能增加新的 `kind`，不认识的客户端显示 `error` 即可。 |
+| `GET /agents/{id}/packs/{name}` | 启用会做什么：按启用时的方式计算，但不写入任何东西。`skills`（技能将放入的 `skills/` 文件夹）、`limits`（`limit`、`from`、`to`）、`mcp_turned_on`、`mcp_servers`（能力包的服务器）、`kept_mcp_servers`、`chats_off`、`restarts`（Agent 正在运行，启用会重启它）、`network`（见下文），以及 `refused`：为 `null`，或者启用此刻会返回的 `refusal`（见 `PUT`）。能力包已经为该 Agent 启用时 `enabled` 为 `true`。没有安装时返回 404。 |
+| `PUT /agents/{id}/packs/{name}` | 启用。返回所做的事：放入的 `skills`、`kept_skills`、提高的 `limits`（`limit`、`from`、`to`）、`mcp_servers`（为该 Agent 运行的能力包服务器）、`kept_mcp_servers`（Agent 自己的 MCP 设置中已按能力包的方式定义、按那里写的方式运行的服务器）、`mcp_turned_on`（MCP 原先对该 Agent 关闭，现已打开）、`chats_off`（希望获得所有者聊天记录、但没有获得的服务器）、`mcp_servers_off`（不运行的能力包服务器，附原因）、`network`（见下文），以及 `restart`（`restarted`，无法重启时附 `error`）。能力包已经启用时 `changed` 为 `false`，什么都不做；没有安装时返回 404。最低要求超过角色限额或 `memory_total_mb`，或者角色关闭了 MCP、没有按能力包的方式列出它的某个服务器，返回 403；技能无法放入、`lanting pack` 正在修改能力包，或者有同名但不属于该能力包的 MCP 服务器（Agent 自己的、为它启用的另一个能力包的，或者所有者策略中、对该 Agent 生效的），返回 409。被拒绝（403 或 409）时，返回的 `error` 旁还有 `refusal`：`status`、`error`（英文原因，不带 `forbidden: ` 或 `conflict: `）、`pack`，以及 `reason`，其中 `kind` 说明原因，并附有客户端用自己的语言表述所需的内容：`role_limit`（`holder`，以及 `limits`：`limit`、`needed`、`allowed`）、`role_mcp_off`（`holder`）、`role_server_missing`（`holder`、`servers`）、`total_memory`（`needed` 和 `allowed`，单位 MB）、`own_servers_unreadable`、`own_server_differs`（`server`）、`other_pack_server`（`other`、`server`）、`owner_server_differs`（`server`）、`pack_busy`（`lanting pack` 持有锁）、`files_unreadable` 和 `skills_not_placed`。`holder` 是让 Agent 受所有者角色约束的那一方：`role`（`role`，以及 `team`，读不到时为 `null`）、`roles`（`roles`：`role`、`team`；用于不属于任何团队的 Agent，取其中最大者）、`no_team`、`left_team` 或 `unknown`。以后的版本可能增加新的 `kind`，不认识的客户端显示 `error` 即可。 |
 | `DELETE /agents/{id}/packs/{name}` | 停用。返回移出的 `skills`、`skills_gone`（已经不在的）、`mcp_left_on`（启用时打开的 MCP 保持打开）和 `restart`。该能力包没有为这个 Agent 启用时返回 404。 |
+
+Agent 的 `network` 只针对工具需要联网的能力包，其他能力包为 `null`：`access` 为 `off`、`allowlist`（允许的域名，经由出站代理）或 `all`（所有公网地址），按此刻解析的策略得出，已计入所有者角色的限制，Agent 下次启动时以此为准；`permitted` 在网络访问关闭且所有者因角色限制或没有角色而不能开启时为 `false`。Agent 的所有者不一定是运维者，可以从 `GET /agents/{id}/web` 的 `network_packs` 得到为该 Agent 启用的、需要联网的能力包名称。

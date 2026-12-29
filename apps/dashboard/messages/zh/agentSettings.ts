@@ -503,6 +503,13 @@ const agentSettings = {
     outdated: "启用时是 {version}，现在安装的是 {installed}：停用后再启用，才能得到 {installed} 的技能。",
     missing: "已不再安装",
     missingBody: "它不再给这个 Agent 任何 MCP 服务器；它的技能留在工作区中，直到停用它。",
+    network: {
+      off: "这个 Agent 没有网络访问，{pack} 能力包的工具无法联网。请<link>开启网络访问</link>，Agent 重启后生效。",
+      denied:
+        "这个 Agent 没有网络访问，{pack} 能力包的工具无法联网。你没有开启它的权限，请联系团队管理员或网关的运维者。",
+      allowlist:
+        "这个 Agent 只能访问允许的域名：{pack} 能力包的工具每遇到一个新域名，都要等你在聊天中答复。也可以在<link>网络访问</link>中提前允许域名。",
+    },
     enable: "启用",
     enabling: "启用中…",
     disable: "停用",
@@ -521,6 +528,8 @@ const agentSettings = {
       chatsOff: "{names} 希望读取所有者的聊天，但不会得到：只有 Agent 的所有者能在该 Agent 的 MCP 设置中开启。",
       restarts: "重启正在运行的 Agent：正在进行的回复会被中断。",
       stopped: "Agent 没有在运行：它启动时会得到这些。",
+      networkStays: "启用能力包不会替你开启，请在“工具与权限”中开启。",
+      networkAll: "Agent 的网络访问保持不变：可以访问所有公网地址，能力包的工具可以联网。",
       installsNothing: "不在服务器上安装任何东西：能力包的文件已经在每个 Agent 的沙箱中。",
     },
     refused: {
@@ -589,6 +598,7 @@ const agentSettings = {
       servers: "正在运行的 MCP 服务器：{names}。",
       serverOff: "<code>{name}</code> 没有运行：{why}",
       chatsOff: "没有所有者的聊天：{names}。",
+      offline: "它的工具无法联网：这个 Agent 没有网络访问。",
       restarted: "Agent 已重启。",
       notRunning: "Agent 没有在运行：它启动时会得到这些。",
       restartFailed: "Agent 无法重启：{why}",

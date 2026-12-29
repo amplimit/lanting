@@ -57,6 +57,7 @@ import {
   type PackDisabled,
   type PackEnabled,
   type PackLimitChange,
+  type PackNetwork,
   type PackPlan,
   type PackHolder,
   type PackRefusal,
@@ -715,6 +716,7 @@ function Settings({ id }: { id: string }) {
         <PacksEditor
           agent={agent}
           operator={operator}
+          shown={sheet === "packs"}
           onChanged={(updated) => {
             setAgent(updated);
             setRound((r) => r + 1);
@@ -4304,6 +4306,37 @@ function limitWords(limit: PackLimitChange, t: Words, as: "plan" | "done"): stri
   return limit.limit === "memory_mb" ? t("packs.done.memory", values) : t("packs.done.pids", values);
 }
 
+/** The agent's network access, as the packs that need it are told. */
+function networkOf(web: AgentWebView): PackNetwork {
+  return {
+    access: !web.egress_allowed ? "off" : web.egress_proxy ? "allowlist" : "all",
+    permitted: web.egress_permitted,
+  };
+}
+
+/**
+ * What a pack whose tools need the network gets of the agent's (issue
+ * #545): without any, that they cannot work, and where it is turned on or
+ * who can allow it; with allowed domains, that each new one waits for the
+ * owner. `linked`: names the setting with a link, not where a question
+ * would stay over the page it opens.
+ */
+function PackNetworkNote({ pack, network, linked }: { pack: string; network: PackNetwork; linked?: boolean }) {
+  const t = useTranslations("agentSettings");
+  // The address alone opens the sheet the setting is in, at its section.
+  const link = (chunks: React.ReactNode) =>
+    linked ? (
+      <a href="#web-access" className="underline">
+        {chunks}
+      </a>
+    ) : (
+      <strong>{chunks}</strong>
+    );
+  if (network.access === "all") return null;
+  if (network.access === "allowlist") return <>{t.rich("packs.network.allowlist", { pack, link })}</>;
+  return <>{network.permitted ? t.rich("packs.network.off", { pack, link }) : t("packs.network.denied", { pack })}</>;
+}
+
 /** What the operator confirms before a pack is enabled: what will change, as the gateway works it out. */
 function planItems(plan: PackPlan, t: Words): React.ReactNode {
   const items: string[] = [];
@@ -4316,12 +4349,27 @@ function planItems(plan: PackPlan, t: Words): React.ReactNode {
   if (plan.chats_off.length > 0) items.push(t("packs.plan.chatsOff", { names: plan.chats_off.join(", ") }));
   items.push(t("packs.plan.installsNothing"));
   items.push(plan.restarts ? t("packs.plan.restarts") : t("packs.plan.stopped"));
+  const network = plan.network;
+  if (network?.access === "all") items.push(t("packs.plan.networkAll"));
   return (
-    <ul className="question-list">
-      {items.map((item) => (
-        <li key={item}>{item}</li>
-      ))}
-    </ul>
+    <>
+      {network?.access === "off" && (
+        <p className="notice notice-attention mb-3">
+          <PackNetworkNote pack={plan.pack} network={network} />
+          {network.permitted && <> {t("packs.plan.networkStays")}</>}
+        </p>
+      )}
+      <ul className="question-list">
+        {items.map((item) => (
+          <li key={item}>{item}</li>
+        ))}
+        {network?.access === "allowlist" && (
+          <li>
+            <PackNetworkNote pack={plan.pack} network={network} />
+          </li>
+        )}
+      </ul>
+    </>
   );
 }
 
@@ -4334,10 +4382,13 @@ function planItems(plan: PackPlan, t: Words): React.ReactNode {
 function PacksEditor({
   agent,
   operator,
+  shown,
   onChanged,
 }: {
   agent: AgentView;
   operator: boolean;
+  /** Its sheet is open: the network access is read again each time, as another sheet changes it. */
+  shown: boolean;
   onChanged: (agent: AgentView) => void;
 }) {
   const t = useTranslations("agentSettings");
@@ -4347,6 +4398,8 @@ function PacksEditor({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<PackOutcome | null>(null);
+  // Without it (not read, or not yet) nothing is said of the network.
+  const [web, setWeb] = useState<AgentWebView | null>(null);
   const said = useRef<HTMLDivElement>(null);
   const enabled = packsOf(agent.config);
   const when = (iso: string) => format.dateTime(new Date(iso), { dateStyle: "medium" });
@@ -4367,6 +4420,22 @@ function PacksEditor({
       cancelled = true;
     };
   }, [operator]);
+
+  useEffect(() => {
+    if (!shown) return;
+    let cancelled = false;
+    api.search.agent(agent.id).then(
+      (v) => {
+        if (!cancelled) setWeb(v);
+      },
+      () => {
+        if (!cancelled) setWeb(null);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [agent, shown]);
 
   useEffect(() => {
     if (outcome) said.current?.focus();
@@ -4450,6 +4519,17 @@ function PacksEditor({
   const installed = view?.packs ?? [];
   const gone = Object.keys(enabled).filter((name) => view && !installed.some((p) => p.name === name));
   const description = (text: { en: string; zh?: string }) => (language === "zh" && text.zh ? text.zh : text.en);
+  const network = web && networkOf(web);
+  const networkNote = (pack: string) =>
+    network &&
+    network.access !== "all" && (
+      <p
+        className="m-0 text-xs"
+        style={network.access === "off" ? { color: "var(--color-attention-text)" } : muted}
+      >
+        <PackNetworkNote pack={pack} network={network} linked />
+      </p>
+    );
 
   return (
     <section id="packs-list" className="card px-4 py-4" aria-labelledby="packs-list-title">
@@ -4472,7 +4552,7 @@ function PacksEditor({
       )}
 
       <div ref={said} tabIndex={-1} className="outline-none">
-        {outcome && <PackOutcomeNotice outcome={outcome} />}
+        {outcome && <PackOutcomeNotice outcome={outcome} network={network} />}
       </div>
 
       {operator ? (
@@ -4541,6 +4621,7 @@ function PacksEditor({
                       {t("packs.outdated", { version: entry.version, installed: pack.version })}
                     </p>
                   )}
+                  {pack.network && networkNote(pack.name)}
                 </li>
               );
             })}
@@ -4584,6 +4665,7 @@ function PacksEditor({
               <span className="text-xs" style={muted}>
                 {t("packs.enabledAt", { version: entry.version, when: when(entry.enabled_at) })}
               </span>
+              {web?.network_packs?.includes(name) && networkNote(name)}
             </li>
           ))}
         </ul>
@@ -4713,8 +4795,11 @@ function RefusalWords({ refusal }: { refusal: PackRefusal }) {
   );
 }
 
-/** What enabling or disabling did, or why it was not done. */
-function PackOutcomeNotice({ outcome }: { outcome: PackOutcome }) {
+/**
+ * What enabling or disabling did, or why it was not done. `network`: the
+ * agent's network access now, which may have been turned on since.
+ */
+function PackOutcomeNotice({ outcome, network }: { outcome: PackOutcome; network: PackNetwork | null }) {
   const t = useTranslations("agentSettings");
   const code = (chunks: React.ReactNode) => <code className="font-mono">{chunks}</code>;
   if (outcome.kind === "refused") {
@@ -4785,8 +4870,9 @@ function PackOutcomeNotice({ outcome }: { outcome: PackOutcome }) {
   }
   const folders = (list: string[]) => list.map((f) => `skills/${f}/`).join(", ");
   const off = Object.entries(r.mcp_servers_off);
+  const offline = r.network && (network ?? r.network).access === "off";
   return (
-    <div className={`notice ${off.length > 0 || restart.error ? "notice-attention" : "notice-success"} mb-3`} role="status">
+    <div className={`notice ${off.length > 0 || offline || restart.error ? "notice-attention" : "notice-success"} mb-3`} role="status">
       <p className="m-0 font-medium">{t("packs.done.title", { pack: r.pack })}</p>
       <ul className="question-list mt-2">
         {r.skills.length > 0 && <li>{t("packs.done.skills", { folders: folders(r.skills) })}</li>}
@@ -4804,6 +4890,7 @@ function PackOutcomeNotice({ outcome }: { outcome: PackOutcome }) {
           </li>
         ))}
         {r.chats_off.length > 0 && <li>{t("packs.done.chatsOff", { names: r.chats_off.join(", ") })}</li>}
+        {offline && <li>{t("packs.done.offline")}</li>}
         {restartLine}
       </ul>
     </div>

@@ -162,6 +162,12 @@ pub struct PackManifest {
     /// workspace it writes into.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    /// Whether the pack's tools need the network from the agent's sandbox,
+    /// as a browser does. It grants nothing: network access stays the
+    /// agent owner's choice, within their role, and enabling the pack only
+    /// says when the agent has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network: bool,
     /// What the packs page says the pack is.
     pub description: Description,
     /// The limits an agent the pack is enabled for needs at least.
@@ -1479,6 +1485,21 @@ mod tests {
             PackManifest::parse(&MINIMAL.replace("\"A demo.\"", "\"A demo.\", fr = \"Démo.\""))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_pack_says_whether_its_tools_need_the_network() {
+        assert!(!minimal().network);
+        assert!(!minimal().text().expect("text").contains("network"));
+        let pack = with("network = true\n").expect("network");
+        assert!(pack.network);
+        let again = PackManifest::parse(&pack.text().expect("text")).expect("again");
+        assert!(again.network);
+        assert!(!with("network = false\n").expect("none").network);
+        refused("network = \"yes\"\n", "invalid type");
+        refused("network = 1\n", "invalid type");
+        refused("[network]\negress = true\n", "invalid type");
+        refused("networks = true\n", "unknown field");
     }
 
     #[test]

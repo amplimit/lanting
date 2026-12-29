@@ -41,6 +41,14 @@ export default function PacksPage() {
   const t = useTranslations("packs");
   const [view, setView] = useState<PacksView | null>(null);
   const [error, setError] = useState<{ status: number; message: string } | null>(null);
+  // Whose settings the reader may open: their own agents'.
+  const [me, setMe] = useState<string | null>(null);
+  useEffect(() => {
+    api.me().then(
+      (m) => setMe(m.id),
+      () => {},
+    );
+  }, []);
   const load = useCallback(() => {
     api.packs.list().then(
       (v) => {
@@ -90,7 +98,7 @@ export default function PacksPage() {
               </p>
             )}
             {view.packs.map((pack) => (
-              <Pack key={pack.name} pack={pack} onSaved={replace} onStale={load} />
+              <Pack key={pack.name} pack={pack} me={me} onSaved={replace} onStale={load} />
             ))}
             {view.missing.length > 0 && <Missing missing={view.missing} />}
             <Installing />
@@ -104,10 +112,12 @@ export default function PacksPage() {
 /** One installed pack. */
 function Pack({
   pack,
+  me,
   onSaved,
   onStale,
 }: {
   pack: PackView;
+  me: string | null;
   onSaved: (pack: PackView) => void;
   onStale: () => void;
 }) {
@@ -203,13 +213,14 @@ function Pack({
           <h3 className="mb-1 text-sm font-medium" style={{ color: "var(--color-label)" }}>
             {t("enabled.title")}
           </h3>
-          {needs.length + pack.skills.length + pack.mcp_servers.length === 0 ? (
+          {needs.length + pack.skills.length + pack.mcp_servers.length === 0 && !pack.network ? (
             <p className="text-sm">{t("enabled.none")}</p>
           ) : (
             <ul className="question-list text-sm">
               {needs.map((n) => (
                 <li key={n}>{n}</li>
               ))}
+              {pack.network && <li>{t("enabled.network")}</li>}
               {pack.skills.map((path) => (
                 <li key={path}>{t.rich("enabled.skill", { path, code })}</li>
               ))}
@@ -232,7 +243,7 @@ function Pack({
       ))}
       {pack.settings.length > 0 && <Settings pack={pack} onSaved={onSaved} onStale={onStale} />}
 
-      <Agents pack={pack} when={when} />
+      <Agents pack={pack} me={me} when={when} />
 
       <div className="mt-4">
         <Fold head={<span className="text-xs font-medium">{t("server.title")}</span>}>
@@ -247,7 +258,7 @@ function Pack({
 }
 
 /** The agents a pack is enabled for. */
-function Agents({ pack, when }: { pack: PackView; when: (iso: string) => string }) {
+function Agents({ pack, me, when }: { pack: PackView; me: string | null; when: (iso: string) => string }) {
   const t = useTranslations("packs");
   return (
     <div className="mt-4">
@@ -259,13 +270,52 @@ function Agents({ pack, when }: { pack: PackView; when: (iso: string) => string 
           {t("agents.none")}
         </p>
       ) : (
-        <AgentList agents={pack.agents} when={when} />
+        <AgentList agents={pack.agents} me={me} when={when} />
       )}
     </div>
   );
 }
 
-function AgentList({ agents, when }: { agents: PackAgent[]; when?: (iso: string) => string }) {
+/** What an agent's network access means for a pack whose tools need it. */
+function NetworkNote({ agent, mine }: { agent: PackAgent; mine: boolean }) {
+  const t = useTranslations("packs");
+  const network = agent.network;
+  if (!network || network.access === "all") return null;
+  if (network.access === "allowlist") {
+    return (
+      <p className="m-0 text-xs" style={muted}>
+        {mine ? t("agents.network.allowlist") : t("agents.network.allowlistOwner")}
+      </p>
+    );
+  }
+  const to = (href: string) =>
+    function linked(chunks: React.ReactNode) {
+      return (
+        <Link href={href} className="underline">
+          {chunks}
+        </Link>
+      );
+    };
+  return (
+    <p className="m-0 text-xs" style={{ color: "var(--color-attention-text)" }}>
+      {!network.permitted
+        ? t.rich("agents.network.denied", { link: to("/teams") })
+        : mine
+          ? t.rich("agents.network.off", { link: to(`/agent/settings?id=${agent.id}#web-access`) })
+          : t("agents.network.offOwner")}
+    </p>
+  );
+}
+
+function AgentList({
+  agents,
+  me,
+  when,
+}: {
+  agents: PackAgent[];
+  me?: string | null;
+  when?: (iso: string) => string;
+}) {
   const t = useTranslations("packs");
   return (
     <ul className="grid text-sm">
@@ -291,6 +341,7 @@ function AgentList({ agents, when }: { agents: PackAgent[]; when?: (iso: string)
               {t("agents.outdatedBody", { version: a.version })}
             </p>
           )}
+          <NetworkNote agent={a} mine={a.owner_id === me} />
           {Object.entries(a.mcp_servers_off).map(([name, why]) => (
             <p key={name} className="m-0 text-xs wrap-anywhere" style={{ color: "var(--color-danger)" }}>
               {t.rich("agents.serverOff", { name, why, code })}
