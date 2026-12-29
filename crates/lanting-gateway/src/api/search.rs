@@ -171,9 +171,6 @@ async fn view(state: &AppState, agent: &Agent) -> Result<AgentWebView, ApiError>
             warn!(agent_id = %agent.id, error = %e, "search credential lookup failed");
             None
         });
-    let egress = |p: &lanting_core::Policy| {
-        p.permissions.can_access_network && p.network_policy.egress_allowed
-    };
     Ok(AgentWebView {
         can_search_web: policy.permissions.can_search_web,
         can_fetch_web: policy.permissions.can_fetch_web,
@@ -183,14 +180,14 @@ async fn view(state: &AppState, agent: &Agent) -> Result<AgentWebView, ApiError>
         video: state.video.load().is_some(),
         can_generate_images: policy.permissions.generates_images(),
         images: state.images.load().is_some(),
-        egress_allowed: egress(&policy),
+        egress_allowed: !policy.network_access().is_off(),
         egress_proxy: policy.network_policy.egress_proxy,
         search_permitted: !multi_user || owner.permissions.can_search_web,
         fetch_permitted: !multi_user || owner.permissions.can_fetch_web,
         transcribe_permitted: !multi_user || owner.permissions.transcribes(),
         watch_video_permitted: !multi_user || owner.permissions.watches_video(),
         generate_images_permitted: !multi_user || owner.permissions.generates_images(),
-        egress_permitted: !multi_user || egress(&owner),
+        egress_permitted: !multi_user || !owner.network_access().is_off(),
         search_backend: backend.map(crate::web_search::Backend::name),
         allowed_domains: own_domains(agent, "allowed_domains"),
         blocked_domains: own_domains(agent, "blocked_domains"),

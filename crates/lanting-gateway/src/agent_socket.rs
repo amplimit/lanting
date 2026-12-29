@@ -47,7 +47,7 @@ use crate::cron::CronScheduler;
 use crate::llm_proxy::{self, AnthropicMessage, AnthropicRequest};
 use crate::policy_resolver;
 use crate::webchat::WebChatRouter;
-use lanting_core::Policy;
+use lanting_core::{NetworkAccess, Policy};
 use lanting_db::repo::agents as agents_repo;
 
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
@@ -2224,8 +2224,7 @@ async fn egress_proxy_for(ctx: &AgentSocketCtx, agent_id: AgentId) -> Option<Str
     let agent = agents_repo::find_by_id(&ctx.db, agent_id).await.ok()??;
     let slot = agents_repo::link_slot_of(&ctx.db, agent_id).await.ok()??;
     let policy = policy_resolver::for_session(&ctx.db, &agent, ctx.multi_user).await;
-    let net = &policy.network_policy;
-    (policy.permissions.can_access_network && net.egress_allowed && net.egress_proxy)
+    (policy.network_access() == NetworkAccess::Allowlist)
         .then(|| crate::egress_proxy::EgressProxy::url_for(pool, slot, port))
 }
 
@@ -3287,7 +3286,7 @@ async fn handle_llm_request(
 
     let owner_id = agent.owner_id;
     let policy = policy_resolver::for_session(&ctx.db, &agent, ctx.multi_user).await;
-    let egress_allowed = policy.network_policy.egress_allowed;
+    let offline = policy.network_access().is_off();
 
     let response = match build_anthropic_request(&req) {
         Ok(mut ar) => {
@@ -3354,9 +3353,9 @@ async fn handle_llm_request(
             {
                 ar.max_tokens = ar.max_tokens.max(budget.saturating_add(4096));
             }
-            // An agent without egress must not get the provider to fetch
+            // An agent without network access must not get the provider to fetch
             // URLs for it (a way to send data out through the query string).
-            if !egress_allowed && let Some(reason) = llm_proxy::provider_side_fetch(&ar) {
+            if offline && let Some(reason) = llm_proxy::provider_side_fetch(&ar) {
                 warn!(%agent_id, reason, "refusing LLM request from an agent without egress");
                 let _ = ctx
                     .registry
@@ -7077,6 +7076,28 @@ mod tests {
         )
         .await;
         assert!(passed.contains("credential encryption"), "{passed}");
+    }
+
+    #[tokio::test]
+    async fn a_model_that_searches_the_web_needs_both_network_switches() {
+        let model = "openai:gpt-4o-search-preview";
+        for (access, egress, refused) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            let config = serde_json::json!({"policy": {
+                "permissions": {"can_access_network": access},
+                "network_policy": {"egress_allowed": egress}
+            }});
+            let said = llm_error_for(&[model], config, model).await;
+            assert_eq!(
+                said.contains("does not allow network egress"),
+                refused,
+                "{access} {egress}: {said}"
+            );
+        }
     }
 
     #[tokio::test]

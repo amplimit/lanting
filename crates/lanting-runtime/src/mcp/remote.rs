@@ -55,7 +55,7 @@ pub async fn connect(
     own: bool,
 ) -> anyhow::Result<RunningService<RoleClient, ()>> {
     let (_, host) = lanting_core::policy::remote_url(&cfg.url).map_err(anyhow::Error::msg)?;
-    if !(policy.permissions.can_access_network && policy.network_policy.egress_allowed) {
+    if policy.network_access().is_off() {
         anyhow::bail!("it is remote, and this agent's policy allows no network access");
     }
     if policy.network_policy.is_blocked(&host) {

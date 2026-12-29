@@ -640,6 +640,27 @@ pub struct NetworkPolicy {
     pub blocked_domains: Vec<String>,
 }
 
+/// What an agent reaches of the network from its sandbox: the values of
+/// `[network] default_egress`. [`Policy::network_access`] says which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkAccess {
+    /// Nothing.
+    Off,
+    /// Allowed domains, through the egress proxy: each new one waits for
+    /// the owner's answer.
+    Allowlist,
+    /// Every public address.
+    All,
+}
+
+impl NetworkAccess {
+    #[must_use]
+    pub fn is_off(self) -> bool {
+        self == Self::Off
+    }
+}
+
 impl NetworkPolicy {
     #[must_use]
     pub fn is_blocked(&self, host: &str) -> bool {
@@ -1063,6 +1084,21 @@ impl Default for AdminVisibility {
 }
 
 impl Policy {
+    /// The network access the agent has: none unless both
+    /// `permissions.can_access_network` and `network_policy.egress_allowed`
+    /// are on. Whatever gives the agent a network or acts on its behalf
+    /// there goes by this, never by one of the switches.
+    #[must_use]
+    pub fn network_access(&self) -> NetworkAccess {
+        if !(self.permissions.can_access_network && self.network_policy.egress_allowed) {
+            NetworkAccess::Off
+        } else if self.network_policy.egress_proxy {
+            NetworkAccess::Allowlist
+        } else {
+            NetworkAccess::All
+        }
+    }
+
     #[must_use]
     pub fn clamp_to(&self, ceiling: &Policy) -> Policy {
         let own = &self.permissions;
@@ -1221,19 +1257,25 @@ impl Policy {
                 can_generate_images: Some(a.generates_images() || b.generates_images()),
             },
             network_policy: NetworkPolicy {
-                egress_allowed: self.network_policy.egress_allowed
-                    || other.network_policy.egress_allowed,
+                // Two roles of which neither gives network access, each by
+                // the other switch, do not give it together.
+                egress_allowed: if self.network_access().is_off() && other.network_access().is_off()
+                {
+                    self.network_policy.egress_allowed && other.network_policy.egress_allowed
+                } else {
+                    self.network_policy.egress_allowed || other.network_policy.egress_allowed
+                },
                 // Only a role that allows egress says how it goes.
                 egress_proxy: match (
-                    a.can_access_network && self.network_policy.egress_allowed,
-                    b.can_access_network && other.network_policy.egress_allowed,
+                    self.network_access().is_off(),
+                    other.network_access().is_off(),
                 ) {
-                    (true, true) => {
+                    (false, false) => {
                         self.network_policy.egress_proxy && other.network_policy.egress_proxy
                     }
-                    (true, false) => self.network_policy.egress_proxy,
-                    (false, true) => other.network_policy.egress_proxy,
-                    (false, false) => {
+                    (false, true) => self.network_policy.egress_proxy,
+                    (true, false) => other.network_policy.egress_proxy,
+                    (true, true) => {
                         self.network_policy.egress_proxy || other.network_policy.egress_proxy
                     }
                 },
@@ -1635,6 +1677,46 @@ mod tests {
     }
 
     #[test]
+    fn network_access_takes_both_switches() {
+        use NetworkAccess::{All, Allowlist, Off};
+        for (access, egress, proxy, expected) in [
+            (false, false, false, Off),
+            (false, false, true, Off),
+            (false, true, false, Off),
+            (false, true, true, Off),
+            (true, false, false, Off),
+            (true, false, true, Off),
+            (true, true, false, All),
+            (true, true, true, Allowlist),
+        ] {
+            let mut p = Policy::default();
+            p.permissions.can_access_network = access;
+            p.network_policy.egress_allowed = egress;
+            p.network_policy.egress_proxy = proxy;
+            assert_eq!(p.network_access(), expected, "{access} {egress} {proxy}");
+        }
+        assert!(Policy::default().network_access().is_off());
+    }
+
+    #[test]
+    fn a_ceiling_with_either_switch_off_leaves_no_network_access() {
+        let policy = |access: bool, egress: bool| {
+            let mut p = Policy::default();
+            p.permissions.can_access_network = access;
+            p.network_policy.egress_allowed = egress;
+            p
+        };
+        let own = policy(true, true);
+        assert_eq!(own.network_access(), NetworkAccess::All);
+        for (access, egress) in [(false, true), (true, false), (false, false)] {
+            let held = own.clamp_to(&policy(access, egress));
+            assert!(held.network_access().is_off(), "{access} {egress}");
+        }
+        let held = own.clamp_to(&policy(true, true));
+        assert_eq!(held.network_access(), NetworkAccess::All);
+    }
+
+    #[test]
     fn widen_takes_the_egress_route_of_roles_that_allow_egress() {
         let role = |allowed: bool, proxy: bool| {
             let mut p = Policy::default();
@@ -1663,6 +1745,35 @@ mod tests {
         let mut offline = role(true, false);
         offline.permissions.can_access_network = false;
         assert_eq!(route(&offline, &role(true, true)), (true, true));
+    }
+
+    #[test]
+    fn widen_gives_network_access_only_when_a_role_does() {
+        let switches = [(false, false), (false, true), (true, false), (true, true)];
+        let role = |(access, egress): (bool, bool)| {
+            let mut p = Policy::default();
+            p.permissions.can_access_network = access;
+            p.network_policy.egress_allowed = egress;
+            p
+        };
+        for a in switches {
+            for b in switches {
+                let (a, b) = (role(a), role(b));
+                assert_eq!(
+                    a.widen_with(&b).network_access().is_off(),
+                    a.network_access().is_off() && b.network_access().is_off(),
+                    "{:?} {:?}",
+                    (
+                        a.permissions.can_access_network,
+                        a.network_policy.egress_allowed
+                    ),
+                    (
+                        b.permissions.can_access_network,
+                        b.network_policy.egress_allowed
+                    ),
+                );
+            }
+        }
     }
 
     #[test]

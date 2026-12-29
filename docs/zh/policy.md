@@ -12,7 +12,7 @@ Agent 能做什么由一份 JSON 策略（`lanting_core::Policy`）决定。其�
 - `resource_limits`：Agent 的 cgroup 限制，`memory_mb`（512）、`cpu_cores`（1.0）和 `pids_max`（64）。限制是上限，不是预留；config.toml 中的 `[agents] memory_total_mb` 为所有 Agent 的内存设一个总上限（见 [Agent 的内存](configuration.md#agents-memory)）。
 - `budget`：`max_tokens_per_day`（0，不设上限）和 `on_exhaust`（`warn_only`、`warn_and_pause` 或 `fail`；默认 `warn_and_pause`）；参见[安全模型](security.md#security-model)。
 - `permissions`：工具和功能开关：`can_use_shell`、`can_access_network`、`can_install_skills`、`can_schedule_cron`、`can_search_web`、`can_fetch_web`、`can_transcribe`、`can_watch_video` 和 `can_generate_images`（默认开），`can_use_mcp`、`can_spawn_subagents`、`can_query_other_agents` 和 `can_run_wake_checks`（默认关；后三项对单用户网关的 Agent 和运维者的 Agent 默认开）。`can_view_own_logs`、`can_export_memory` 和 `can_bind_channels` 属于 schema 的一部分，但兰亭中没有任何地方检查它们。
-- `network_policy`：`egress_allowed`、`egress_proxy`、`allowed_domains` 和 `blocked_domains`；参见[安全模型](security.md#security-model)和[读取网页](configuration.md#reading-web-pages)。
+- `network_policy`：`egress_allowed`（默认关）、`egress_proxy`、`allowed_domains` 和 `blocked_domains`。只有 `egress_allowed` 和 `permissions.can_access_network` 都开启时，Agent 才有网络访问：任何一个关闭，它的沙箱就没有网络。由网关运行的 `web_search` 和 `web_fetch` 有各自的开关。参见[安全模型](security.md#security-model)和[读取网页](configuration.md#reading-web-pages)。
 - `context_toolsets`：在某个上下文中关闭的工具名，形如 `{"cron": {"disabled": ["shell"]}}`。上下文包括 `webchat`（来自 Dashboard 或聊天应用的消息）、`heartbeat`、`cron`、`subagent` 和 `agent_query`。
 - `admin_visibility`：`can_view_audit_log` 允许持有该角色的团队管理员读取团队审计日志；`can_view_agent_status`、`can_view_agent_config` 和 `can_view_conversations` 属于 schema 的一部分，但兰亭中没有任何地方检查它们。
 - `mcp_servers`：参见 [MCP 服务器](mcp.md#mcp-servers)。
@@ -23,12 +23,12 @@ Agent 能做什么由一份 JSON 策略（`lanting_core::Policy`）决定。其�
 
 策略在两处设置：
 
-- **团队角色。** 每个团队成员持有一个角色，其策略约束该成员的 Agent。运维者通过 `lanting role add <team-id> <name> --policy <file>` 和 `lanting role set-policy <role-id> <file>` 设置，后者会用文件内容整体替换策略（省略的键取上述默认值；`lanting role show <role-id>` 打印当前策略）。团队管理员可在 Dashboard 的团队角色页面以 JSON 编辑（`PATCH /teams/{id}/roles/{role_id}`）。策略在保存时校验。在团队中创建的 Agent 采用所有者在该团队中的角色；对于所有者的其他 Agent，身兼多个角色的用户取其中最宽的权限（但每个角色的钩子规则和阻止域名仍然生效）。不属于任何团队的用户使用默认值。
+- **团队角色。** 每个团队成员持有一个角色，其策略约束该成员的 Agent。运维者通过 `lanting role add <team-id> <name> --policy <file>` 和 `lanting role set-policy <role-id> <file>` 设置，后者会用文件内容整体替换策略（省略的键取上述默认值；`lanting role show <role-id>` 打印当前策略）。团队管理员可在 Dashboard 的团队角色页面以 JSON 编辑（`PATCH /teams/{id}/roles/{role_id}`）。策略在保存时校验。在团队中创建的 Agent 采用所有者在该团队中的角色；对于所有者的其他 Agent，身兼多个角色的用户取其中最宽的权限（但每个角色的钩子规则和阻止域名仍然生效；而且只有其中某个角色自身就给予网络访问时，才有网络访问）。不属于任何团队的用户使用默认值。
 - **Agent 的覆盖配置**，即 `config.policy`。它按键叠加在所有者的策略之上，因此只改变它设置的键；`mcp_servers` 和 `context_toolsets` 则整体替换。Agent 设置页会写入其中的部分内容（网络与网页访问、MCP 服务器、需要审批的工具、聊天标题）；带 `config.policy` 的 `PATCH /agents/{id}` 会整体替换已存储的覆盖配置。
 
 在单用户网关上，覆盖配置原样生效，但它不能移除所有者的钩子规则或域名列表，并且除非覆盖配置将其关闭，子 Agent 和询问所有者的其他 Agent 默认开启。在多用户模式（`trust_header`）下，以及对网关[运维者](accounts.md#accounts)以外所有人的 Agent（无论是否开启登录），覆盖配置会被限制在所有者的策略之内：开关只有两边都开启时才开启；限制取两者中较低的值（0 表示不限，让位于另一方）；`on_exhaust` 取更严格的；`allowed_models` 只保留两边都允许的；域名列表和钩子规则累加；所有者策略要求出站走代理时保持走代理；`admin_visibility` 取所有者的；只保留所有者策略中列出的 MCP 服务器，并使用所有者的设置。
 
-Agent 的工具和沙箱所用的策略在 Agent 启动时解析，因此修改在其下次启动时生效。网关自身的检查（模型调用、预算、`web_fetch`、对其他 Agent 的查询）在每次请求时解析策略，修改会立即生效。
+Agent 的工具和沙箱所用的策略在 Agent 启动时解析，因此修改在其下次启动时生效：正在运行、可以访问所有公网地址的 Agent，在重启之前会一直保有网络，无论其角色此间如何修改。网关自身的检查（模型调用、预算、`web_fetch`、出站代理、对其他 Agent 的查询）在每次请求时解析策略，修改会立即生效。
 
 <a id="tool-hooks"></a>
 ## 工具钩子

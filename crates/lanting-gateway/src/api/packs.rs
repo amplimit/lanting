@@ -58,7 +58,7 @@ use lanting_core::pack::{
     Description, InstalledPack, PackLimits, PackManifest, PackSetting, PackSource, PackTmpfs,
     SettingValue, Signature,
 };
-use lanting_core::{AgentId, McpServerConfig, Policy, ResourceLimits, UserId};
+use lanting_core::{AgentId, McpServerConfig, NetworkAccess, Policy, ResourceLimits, UserId};
 use lanting_db::repo::agents::{self as repo, Agent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -114,41 +114,13 @@ pub fn enabled_of(config: &Value) -> BTreeMap<String, Enabled> {
         .unwrap_or_default()
 }
 
-/// What an agent's tools reach of the network from its sandbox: the values
-/// of `[network] default_egress`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Access {
-    /// Nothing.
-    Off,
-    /// Allowed domains, through the egress proxy: each new one waits for
-    /// the owner's answer.
-    Allowlist,
-    /// Every public address.
-    All,
-}
-
-impl Access {
-    /// Of the policy `policy`, as resolved.
-    pub fn of(policy: &Policy) -> Self {
-        let net = &policy.network_policy;
-        if !(policy.permissions.can_access_network && net.egress_allowed) {
-            Self::Off
-        } else if net.egress_proxy {
-            Self::Allowlist
-        } else {
-            Self::All
-        }
-    }
-}
-
 /// The network access of an agent, for a pack whose tools need it
 /// (`network` in its manifest). Enabling a pack neither changes it nor is
 /// refused for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Network {
     /// As the agent's policy is resolved now, which its next start goes by.
-    pub access: Access,
+    pub access: NetworkAccess,
     /// Whether the agent's owner may turn it on: false where the agent is
     /// held to its owner's role and that allows no network access.
     pub permitted: bool,
@@ -157,11 +129,14 @@ pub struct Network {
 /// The network access of `agent`, whose policy, resolved, is `policy`, held
 /// to its owner's role or not (`clamped`).
 async fn network_of(state: &AppState, agent: &Agent, policy: &Policy, clamped: bool) -> Network {
-    let access = Access::of(policy);
+    let access = policy.network_access();
     // What it has, its owner may turn on.
-    let permitted = access != Access::Off
+    let permitted = !access.is_off()
         || !clamped
-        || Access::of(&policy_resolver::for_owner(&state.db, agent).await) != Access::Off;
+        || !policy_resolver::for_owner(&state.db, agent)
+            .await
+            .network_access()
+            .is_off();
     Network { access, permitted }
 }
 
@@ -3078,9 +3053,9 @@ mod tests {
         let s = setup(false).await;
         install_network(&s, true);
         for (allowed, proxy, access) in [
-            (false, true, Access::Off),
-            (true, true, Access::Allowlist),
-            (true, false, Access::All),
+            (false, true, NetworkAccess::Off),
+            (true, true, NetworkAccess::Allowlist),
+            (true, false, NetworkAccess::All),
         ] {
             let said = Some(Network {
                 access,
@@ -3116,7 +3091,7 @@ mod tests {
             .expect("config")
             .unwrap();
             let off = Some(Network {
-                access: Access::Off,
+                access: NetworkAccess::Off,
                 permitted: true,
             });
             assert_eq!(listed_network(&s).await, off);
@@ -3149,7 +3124,7 @@ mod tests {
             .await
             .expect("not refused");
         let denied = Some(Network {
-            access: Access::Off,
+            access: NetworkAccess::Off,
             permitted: false,
         });
         assert_eq!(done.network, denied);
@@ -3175,8 +3150,8 @@ mod tests {
         .await;
         let agent = agent_of_user(&s.state, member, Some(team)).await;
         for (own, access) in [
-            (egress(true, false), Access::Allowlist),
-            (egress(false, false), Access::Off),
+            (egress(true, false), NetworkAccess::Allowlist),
+            (egress(false, false), NetworkAccess::Off),
         ] {
             set_config(&s.state, &agent, own).await;
             let Json(said) = plan(State(s.state.clone()), s.operator.clone(), on(&agent))
@@ -3211,7 +3186,7 @@ mod tests {
         assert_eq!(
             planned_network(&s, &agent).await,
             Some(Network {
-                access: Access::Off,
+                access: NetworkAccess::Off,
                 permitted: true
             }),
             "egress without the permission is none"
@@ -3224,7 +3199,7 @@ mod tests {
         assert_eq!(
             planned_network(&s, &agent).await,
             Some(Network {
-                access: Access::Allowlist,
+                access: NetworkAccess::Allowlist,
                 permitted: true
             })
         );
@@ -3245,7 +3220,7 @@ mod tests {
         assert_eq!(
             planned_network(&s, &agent).await,
             Some(Network {
-                access: Access::Off,
+                access: NetworkAccess::Off,
                 permitted: false
             })
         );
