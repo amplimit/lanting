@@ -134,11 +134,13 @@ sudo lanting pack remove video
 
 清单中有 `network = true` 的能力包，其工具在 Agent 的沙箱中运行，使用 Agent 自己的[网络访问](security.md#security-model)，由它的角色和设置决定：
 
-- **没有**：工具无法联网。浏览器能启动，但每个页面都以 `net::ERR_INTERNET_DISCONNECTED` 失败。Agent 的所有者在 Agent 设置的**网络访问**（`#web-access`）中开启它，Agent 重启后生效。所有者的角色不允许时，要先修改角色。
+- **没有**：工具无法联网。浏览器能启动，但每个页面都以 `net::ERR_INTERNET_DISCONNECTED` 失败。Agent 的所有者在 Agent 设置的**网络访问**（`#web-access`）中开启它，Agent 重启后生效。所有者没有允许联网的角色时，要先修改其角色，或为其分配一个允许联网的角色。
 - **允许的域名，经由出站代理**：每个新域名都要等所有者在聊天中答复，而一个网页可能用到好几个域名。所有者可以在同一处提前允许域名。
 - **所有公网地址**：无需改动。
 
 启用前和启用期间，仪表盘都会说明属于哪一种，[API](#api) 也一样（`network`）。没有网络访问不会让启用被拒绝，启用也从不改变网络访问：这始终由所有者决定。`web_fetch` 和 `web_search` 能用并不说明 Agent 能联网，因为它们由网关替 Agent 运行。
+
+退回到 0.4.4 或更早版本的网关读不了带有 `network = true` 的能力包的记录：该能力包不再生效，那里的 `lanting pack` 也会拒绝更新、重新安装或移除它，直到兰亭再次升级。要在旧版兰亭上继续使用这样的能力包，请在退回之前先移除它，退回之后再安装不带这个键的版本。
 
 ### 在仪表盘上
 <a id="on-the-dashboard"></a>
@@ -160,4 +162,4 @@ Agent 的设置页有一个 **能力包** 面板（在 **更多** 下；`#packs`
 | `PUT /agents/{id}/packs/{name}` | 启用。返回所做的事：放入的 `skills`、`kept_skills`、提高的 `limits`（`limit`、`from`、`to`）、`mcp_servers`（为该 Agent 运行的能力包服务器）、`kept_mcp_servers`（Agent 自己的 MCP 设置中已按能力包的方式定义、按那里写的方式运行的服务器）、`mcp_turned_on`（MCP 原先对该 Agent 关闭，现已打开）、`chats_off`（希望获得所有者聊天记录、但没有获得的服务器）、`mcp_servers_off`（不运行的能力包服务器，附原因）、`network`（见下文），以及 `restart`（`restarted`，无法重启时附 `error`）。能力包已经启用时 `changed` 为 `false`，什么都不做；没有安装时返回 404。最低要求超过角色限额或 `memory_total_mb`，或者角色关闭了 MCP、没有按能力包的方式列出它的某个服务器，返回 403；技能无法放入、`lanting pack` 正在修改能力包，或者有同名但不属于该能力包的 MCP 服务器（Agent 自己的、为它启用的另一个能力包的，或者所有者策略中、对该 Agent 生效的），返回 409。被拒绝（403 或 409）时，返回的 `error` 旁还有 `refusal`：`status`、`error`（英文原因，不带 `forbidden: ` 或 `conflict: `）、`pack`，以及 `reason`，其中 `kind` 说明原因，并附有客户端用自己的语言表述所需的内容：`role_limit`（`holder`，以及 `limits`：`limit`、`needed`、`allowed`）、`role_mcp_off`（`holder`）、`role_server_missing`（`holder`、`servers`）、`total_memory`（`needed` 和 `allowed`，单位 MB）、`own_servers_unreadable`、`own_server_differs`（`server`）、`other_pack_server`（`other`、`server`）、`owner_server_differs`（`server`）、`pack_busy`（`lanting pack` 持有锁）、`files_unreadable` 和 `skills_not_placed`。`holder` 是让 Agent 受所有者角色约束的那一方：`role`（`role`，以及 `team`，读不到时为 `null`）、`roles`（`roles`：`role`、`team`；用于不属于任何团队的 Agent，取其中最大者）、`no_team`、`left_team` 或 `unknown`。以后的版本可能增加新的 `kind`，不认识的客户端显示 `error` 即可。 |
 | `DELETE /agents/{id}/packs/{name}` | 停用。返回移出的 `skills`、`skills_gone`（已经不在的）、`mcp_left_on`（启用时打开的 MCP 保持打开）和 `restart`。该能力包没有为这个 Agent 启用时返回 404。 |
 
-Agent 的 `network` 只针对工具需要联网的能力包，其他能力包为 `null`：`access` 为 `off`、`allowlist`（允许的域名，经由出站代理）或 `all`（所有公网地址），按此刻解析的策略得出，已计入所有者角色的限制，Agent 下次启动时以此为准；`permitted` 在网络访问关闭且所有者的角色不允许开启时为 `false`。Agent 的所有者不一定是运维者，可以从 `GET /agents/{id}/web` 的 `network_packs` 得到为该 Agent 启用的、需要联网的能力包名称。
+Agent 的 `network` 只针对工具需要联网的能力包，其他能力包为 `null`：`access` 为 `off`、`allowlist`（允许的域名，经由出站代理）或 `all`（所有公网地址），按此刻解析的策略得出，已计入所有者角色的限制，Agent 下次启动时以此为准；`permitted` 在网络访问关闭且所有者因角色限制或没有角色而不能开启时为 `false`。Agent 的所有者不一定是运维者，可以从 `GET /agents/{id}/web` 的 `network_packs` 得到为该 Agent 启用的、需要联网的能力包名称。

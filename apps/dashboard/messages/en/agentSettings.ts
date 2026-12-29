@@ -520,11 +520,11 @@ const agentSettings = {
     missing: "no longer installed",
     missingBody: "It gives the agent no MCP servers any more; its skills stay in the workspace until it is disabled.",
     network: {
-      off: "This agent has no network access, so the {pack} pack's tools cannot reach the internet. <link>Turn on its network access</link>; the change applies once the agent restarts.",
+      off: "This agent has no network access, so the {pack} pack's tools cannot reach the internet. Turn on its network access under <link>web access</link>; the change applies once the agent restarts.",
       denied:
-        "This agent has no network access, so the {pack} pack's tools cannot reach the internet. Your role does not allow turning it on: ask your team's administrator or the gateway's operator.",
+        "This agent has no network access, so the {pack} pack's tools cannot reach the internet. You are not allowed to turn it on: ask your team's administrator or the gateway's operator.",
       allowlist:
-        "This agent reaches allowed domains only: each new domain the {pack} pack's tools need waits for your answer in the chat. You can allow domains in advance under <link>network access</link>.",
+        "This agent reaches allowed domains only: each new domain the {pack} pack's tools need waits for your answer in the chat. You can allow domains in advance under <link>web access</link>.",
     },
     enable: "enable",
     enabling: "enabling…",

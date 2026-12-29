@@ -4355,7 +4355,8 @@ function planItems(plan: PackPlan, t: Words): React.ReactNode {
     <>
       {network?.access === "off" && (
         <p className="notice notice-attention mb-3">
-          <PackNetworkNote pack={plan.pack} network={network} /> {t("packs.plan.networkStays")}
+          <PackNetworkNote pack={plan.pack} network={network} />
+          {network.permitted && <> {t("packs.plan.networkStays")}</>}
         </p>
       )}
       <ul className="question-list">

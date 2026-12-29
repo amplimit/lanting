@@ -80,11 +80,11 @@ const packs = {
       "Enabled at {version}: its skills are that version's until the pack is disabled and enabled again for the agent.",
     serverOff: "<code>{name}</code> does not run: {why}",
     network: {
-      off: "No network access, so the pack's tools cannot reach the internet. <link>Turn it on</link>; the change applies once the agent restarts.",
+      off: "No network access, so the pack's tools cannot reach the internet. Turn it on under <link>web access</link> in the agent's settings; the change applies once the agent restarts.",
       offOwner:
-        "No network access, so the pack's tools cannot reach the internet. Its owner can turn it on in the agent's settings.",
+        "No network access, so the pack's tools cannot reach the internet. Its owner can turn it on in the agent's settings, under web access.",
       denied:
-        "No network access, so the pack's tools cannot reach the internet. The owner's role does not allow it: change the role first, on the <link>teams page</link>.",
+        "No network access, so the pack's tools cannot reach the internet. The owner has no role that allows it: change their role, or give them one that does, on the <link>teams page</link>.",
       allowlist: "Allowed domains only: each new domain waits for your answer in the chat.",
       allowlistOwner: "Allowed domains only: each new domain waits for the owner's answer in the chat.",
     },

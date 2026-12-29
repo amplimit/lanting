@@ -3192,6 +3192,106 @@ mod tests {
         }
     }
 
+    /// The demo pack's `network` as enabling it for `agent` would say.
+    async fn planned_network(s: &Setup, agent: &Agent) -> Option<Network> {
+        let Json(said) = plan(State(s.state.clone()), s.operator.clone(), on(agent))
+            .await
+            .expect("plan");
+        said.network
+    }
+
+    #[tokio::test]
+    async fn network_access_goes_by_the_permission_and_protected_secrets_too() {
+        let s = setup(false).await;
+        install_network(&s, true);
+        let agent = agent_of_user(&s.state, s.operator.id, None).await;
+        let mut config = egress(true, false);
+        config["policy"]["permissions"]["can_access_network"] = json!(false);
+        set_config(&s.state, &agent, config).await;
+        assert_eq!(
+            planned_network(&s, &agent).await,
+            Some(Network {
+                access: Access::Off,
+                permitted: true
+            }),
+            "egress without the permission is none"
+        );
+
+        // Protected secrets go only through the proxy.
+        let mut config = egress(true, false);
+        config["protect_secrets"] = json!(true);
+        set_config(&s.state, &agent, config).await;
+        assert_eq!(
+            planned_network(&s, &agent).await,
+            Some(Network {
+                access: Access::Allowlist,
+                permitted: true
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owner_in_no_team_may_not_turn_network_access_on() {
+        let s = setup(true).await;
+        install_network(&s, true);
+        let user = lanting_db::repo::users::create(
+            &s.state.db,
+            lanting_db::repo::users::NewUser { display_name: "m" },
+        )
+        .await
+        .expect("user");
+        let agent = agent_of_user(&s.state, user.id, None).await;
+        set_config(&s.state, &agent, egress(true, false)).await;
+        assert_eq!(
+            planned_network(&s, &agent).await,
+            Some(Network {
+                access: Access::Off,
+                permitted: false
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_s_owner_is_told_which_of_its_packs_need_the_network() {
+        let s = setup(true).await;
+        install_network(&s, true);
+        let (member, team, _) = in_sales(&s.state, |policy| {
+            policy.network_policy.egress_allowed = false;
+        })
+        .await;
+        let agent = agent_of_user(&s.state, member, Some(team)).await;
+        let owner = AuthedUser {
+            id: member,
+            display_name: "m".into(),
+            operator: false,
+        };
+        let web = |s: &Setup| {
+            let state = s.state.clone();
+            let owner = owner.clone();
+            let id = agent.id.to_string();
+            async move {
+                let Json(view) = crate::api::search::agent_get(State(state), owner, Path(id))
+                    .await
+                    .expect("web access");
+                serde_json::to_value(view).expect("json")
+            }
+        };
+        assert_eq!(web(&s).await["network_packs"], json!([]), "not enabled");
+        let _ = enable(State(s.state.clone()), s.operator.clone(), on(&agent))
+            .await
+            .expect("enabled");
+        let said = web(&s).await;
+        assert_eq!(said["network_packs"], json!(["demo"]));
+        assert_eq!(said["egress_allowed"], false);
+        assert_eq!(said["egress_permitted"], false);
+        install_network(&s, false);
+        assert_eq!(
+            web(&s).await["network_packs"],
+            json!([]),
+            "needs it no more"
+        );
+    }
+
     #[tokio::test]
     async fn a_pack_that_does_not_need_the_network_says_nothing_of_it() {
         let s = setup(false).await;
