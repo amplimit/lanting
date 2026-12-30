@@ -259,13 +259,18 @@ pub async fn receive(
         }
     }
     // An audio file's transcript (issue #164), kept as its text and shown
-    // to the agent with it.
+    // to the agent with it; none, and the agent told so, where its policy
+    // has transcription off (issue #548).
     let mut transcript = None;
+    let audio = crate::transcribe::audio_format(&media_type, &name);
+    let mut off =
+        audio.is_some() && text_path.is_none() && transcription_off(state, agent_id).await;
     let how = (**state.transcription.load()).clone();
     if text_path.is_none()
+        && !off
         && body.len() <= crate::transcribe::MAX_AUDIO_BYTES
         && let Some(how) = how
-        && let Some(format) = crate::transcribe::audio_format(&media_type, &name)
+        && let Some(format) = audio
     {
         match transcribe_for(state, agent_id, &how, body.to_vec(), format).await {
             Ok(text) => {
@@ -280,6 +285,8 @@ pub async fn receive(
             }
             Err(why) => {
                 tracing::info!(agent_id = %agent_id, why, "an audio file was not transcribed");
+                // It may have been turned off while the file waited.
+                off = transcription_off(state, agent_id).await;
             }
         }
     }
@@ -304,6 +311,7 @@ pub async fn receive(
         transcript,
         scan,
         unread,
+        transcription_off: off,
     };
     Ok(attachment)
 }
@@ -424,6 +432,19 @@ async fn keep(
     }
 }
 
+/// Whether the policy of agent `agent_id` keeps its audio from being
+/// transcribed.
+async fn transcription_off(state: &AppState, agent_id: lanting_core::AgentId) -> bool {
+    match lanting_db::repo::agents::find_by_id(&state.db, agent_id).await {
+        Ok(Some(agent)) => {
+            let multi_user = state.trusted_proxies.is_some();
+            !crate::transcribe::allowed_for(&state.db, &agent, multi_user).await
+        }
+        // Nothing is transcribed for it either: see `transcribe_for`.
+        _ => false,
+    }
+}
+
 /// Transcribe audio of agent `agent_id` with `how`: a model
 /// is asked on the agent owner's credentials, within the agent's policy
 /// and budget.
@@ -452,14 +473,15 @@ async fn transcribe_for(
 
 /// `attachment`, a file of agent `agent_id`'s inbox a web chat message
 /// names, with what the gateway kept for it: its transcript, none that the
-/// page sent being taken (issue #164), and the pages of a scan kept as
-/// images, as many as there are (issue #230).
+/// page sent being taken (issue #164), or that transcription is off, and
+/// the pages of a scan kept as images, as many as there are (issue #230).
 pub async fn as_kept(
     state: &AppState,
     agent_id: lanting_core::AgentId,
     mut attachment: Attachment,
 ) -> Attachment {
     attachment.transcript = None;
+    attachment.transcription_off = false;
     // Why a document could not be read is the gateway's to say, when it
     // received it: not the page's.
     attachment.unread = None;
@@ -536,6 +558,8 @@ pub async fn as_kept(
                 .take(crate::transcribe::MAX_TRANSCRIPT_CHARS)
                 .collect(),
         );
+    } else if attachment.text_path.is_none() {
+        attachment.transcription_off = transcription_off(state, agent_id).await;
     }
     attachment
 }
@@ -1379,6 +1403,207 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// A transcription endpoint that answers "hello", and how often it was
+    /// asked.
+    async fn listener() -> (
+        crate::transcribe::Transcription,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/v1/audio/transcriptions",
+            axum::routing::post({
+                let asked = asked.clone();
+                move || async move {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(serde_json::json!({"text": "hello"}))
+                }
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(socket, app).await });
+        let how = crate::transcribe::Transcription::Endpoint {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "whisper-1".into(),
+            api_key_env: "LANTING_TEST_NO_SUCH_KEY".into(),
+        };
+        (how, asked)
+    }
+
+    async fn agent_with(
+        state: &AppState,
+        owner_id: lanting_core::UserId,
+        name: &str,
+        permissions: serde_json::Value,
+    ) -> lanting_core::AgentId {
+        lanting_db::repo::agents::create(
+            &state.db,
+            lanting_db::repo::agents::NewAgent {
+                owner_id,
+                team_id: None,
+                name,
+                config: serde_json::json!({"policy": {"permissions": permissions}}),
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    /// Voice note `name` sent to `agent`, as a chat app or the web chat
+    /// brings it.
+    async fn voice(state: &AppState, agent: lanting_core::AgentId, name: &str) -> Attachment {
+        let uploader = Uploader::Account {
+            channel: "telegram".into(),
+            account: agent.to_string(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("audio/ogg"),
+        );
+        let sound = Body::from(&b"OggS\0\x02 a voice"[..]);
+        receive(state, agent, uploader, name, &headers, sound)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_voice_note_is_not_sent_out_with_transcription_off() {
+        use std::sync::atomic::Ordering;
+        let (mut state, owner) = crate::auth::tests::state_with(false).await;
+        let root = tempfile::tempdir().unwrap();
+        state.workspace_root = root.path().to_path_buf();
+        let (how, asked) = listener().await;
+        state.transcription.store(std::sync::Arc::new(Some(how)));
+
+        let on = agent_with(&state, owner, "on", serde_json::json!({})).await;
+        let heard = voice(&state, on, "a.ogg").await;
+        assert_eq!(heard.transcript.as_deref(), Some("hello"));
+        assert!(!heard.transcription_off);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        // Turned off itself, or, unset, by what it follows.
+        for (name, permissions) in [
+            ("off", serde_json::json!({"can_transcribe": false})),
+            ("no web", serde_json::json!({"can_fetch_web": false})),
+        ] {
+            let off = agent_with(&state, owner, name, permissions).await;
+            // Sent twice, as an adapter that tries again does.
+            for _ in 0..2 {
+                let kept = voice(&state, off, "a.ogg").await;
+                assert_eq!(
+                    asked.load(Ordering::SeqCst),
+                    1,
+                    "{name}: its sound was sent"
+                );
+                assert!(kept.transcript.is_none() && kept.text_path.is_none());
+                assert!(kept.transcription_off, "{name}: the agent is told why");
+                let workspace = crate::api::agents::workspace_for(&state, off);
+                assert!(workspace.join(&kept.path).is_file(), "{name}: the file");
+                // A web chat's message names it: told by the gateway, not
+                // by what the page says.
+                let said = Attachment {
+                    transcription_off: false,
+                    transcript: Some("made up".into()),
+                    ..kept.clone()
+                };
+                assert_eq!(as_kept(&state, off, said).await, kept);
+            }
+            // Whoever asks without looking at the policy first.
+            let how = (**state.transcription.load()).clone().unwrap();
+            let refused = transcribe_for(&state, off, &how, b"OggS".to_vec(), "ogg").await;
+            assert!(refused.unwrap_err().contains("does not allow"), "{name}");
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                1,
+                "{name}: its sound was sent"
+            );
+        }
+        let said = Attachment {
+            transcription_off: true,
+            ..heard.clone()
+        };
+        assert_eq!(as_kept(&state, on, said).await, heard);
+        // A document named as audio is, its text read: not told as audio.
+        let quiet = agent_with(
+            &state,
+            owner,
+            "quiet",
+            serde_json::json!({"can_transcribe": false}),
+        )
+        .await;
+        let read = Attachment {
+            path: "inbox/1-notes.mp3".into(),
+            media_type: "application/x-notes".into(),
+            name: "notes.mp3".into(),
+            transcript: None,
+            text_path: Some("inbox/1-notes.mp3.txt".into()),
+            ..heard.clone()
+        };
+        assert_eq!(as_kept(&state, quiet, read.clone()).await, read);
+        // Another file is as before.
+        let headers = HeaderMap::new();
+        let note = receive(
+            &state,
+            on,
+            Uploader::User(owner),
+            "a.txt",
+            &headers,
+            Body::from("text"),
+        )
+        .await
+        .unwrap();
+        assert!(!note.transcription_off);
+    }
+
+    #[tokio::test]
+    async fn a_role_keeps_voice_notes_from_being_sent_out() {
+        use lanting_db::repo::{roles, team_memberships, teams, users};
+        use std::sync::atomic::Ordering;
+        // Shared by several people: a role is a ceiling.
+        let (mut state, _) = crate::auth::tests::state_with(true).await;
+        let root = tempfile::tempdir().unwrap();
+        state.workspace_root = root.path().to_path_buf();
+        let (how, asked) = listener().await;
+        state.transcription.store(std::sync::Arc::new(Some(how)));
+        let member = users::create(&state.db, users::NewUser { display_name: "m" })
+            .await
+            .unwrap()
+            .id;
+        let team = teams::create(&state.db, teams::NewTeam { name: "t" })
+            .await
+            .unwrap()
+            .id;
+        let mut policy = lanting_core::Policy::default();
+        policy.permissions.can_transcribe = Some(false);
+        let role = roles::create(
+            &state.db,
+            roles::NewRole {
+                team_id: Some(team),
+                name: "quiet",
+                policy: &policy,
+            },
+        )
+        .await
+        .unwrap();
+        team_memberships::add(&state.db, member, team, role.id)
+            .await
+            .unwrap();
+        // What the agent's own policy says does not lift it.
+        let agent = agent_with(
+            &state,
+            member,
+            "a",
+            serde_json::json!({"can_transcribe": true}),
+        )
+        .await;
+        let kept = voice(&state, agent, "a.ogg").await;
+        assert!(kept.transcription_off && kept.transcript.is_none());
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "its sound was sent");
+    }
 
     #[tokio::test]
     async fn a_workspace_is_browsed_only_as_far_as_both_switches_and_its_own_files_allow() {

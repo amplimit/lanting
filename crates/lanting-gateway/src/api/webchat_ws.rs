@@ -500,6 +500,7 @@ async fn serve_session<Si, St, E>(
                                 a.transcript = None;
                                 a.scan = None;
                                 a.unread = None;
+                                a.transcription_off = false;
                             }
                         }
                         attachments.push(a);

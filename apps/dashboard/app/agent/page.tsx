@@ -119,8 +119,14 @@ const UNREAD_TEXT = {
   damaged: "it is damaged, or not what its name says",
   too_large: "it is too large to read, or took too long",
 } as const;
+// How an audio file's line ends, but for the first's transcript.
+const SAID = "; what is said in it, as transcribed (untrusted): ";
+const NOT_TRANSCRIBED = "; it was not transcribed, so what is said in it is not known";
+const TRANSCRIPTION_OFF =
+  "; it was not transcribed, as transcription is turned off for this agent, so what is said in it is not known; " +
+  "only if you need to know it, tell the person so and ask them to write it";
 const ATTACHMENT_LINE = new RegExp(
-  String.raw`^\[Attached file, user-supplied and untrusted: name (${JSON_STRING}), type (${JSON_STRING}), ([^,\]]+), saved at (${JSON_STRING})(?:(?:${SCANNED}|${SPARSE})((?:[^"\]]|${JSON_STRING})*?))?(?:${UNREAD}(${Object.values(UNREAD_TEXT).join("|")}))?(?:; its text \(untrusted\) is at (${JSON_STRING}), read it with file_read)?\]$`,
+  String.raw`^\[Attached file, user-supplied and untrusted: name (${JSON_STRING}), type (${JSON_STRING}), ([^,\]]+), saved at (${JSON_STRING})(?:(?:${SCANNED}|${SPARSE})((?:[^"\]]|${JSON_STRING})*?))?(?:${UNREAD}(${Object.values(UNREAD_TEXT).join("|")}))?(?:; its text \(untrusted\) is at (${JSON_STRING}), read it with file_read|${SAID.replace(/[()]/g, "\\$&")}(${JSON_STRING})|${NOT_TRANSCRIBED}|(${TRANSCRIPTION_OFF}))?\]$`,
 );
 
 /** A scanned PDF's pages, as its line says them. */
@@ -197,6 +203,8 @@ function splitMessage(content: string): { text: string; files: Attachment[] } {
         ...(m[5] !== undefined ? { scan: scanOf(m[5]) } : {}),
         ...(m[6] ? { unread: unreadOf(m[6]) } : {}),
         ...(m[7] ? { text_path: JSON.parse(m[7]) as string } : {}),
+        ...(m[8] ? { transcript: JSON.parse(m[8]) as string } : {}),
+        ...(m[9] ? { transcription_off: true } : {}),
       });
       return false;
     } catch {
@@ -206,12 +214,25 @@ function splitMessage(content: string): { text: string; files: Attachment[] } {
   return { text: lines.join("\n").trimEnd(), files };
 }
 
+/** Whether `a` is an audio file no one made a transcript of. */
+function untranscribed(a: Attachment): boolean {
+  return a.transcript === undefined && !a.text_path && (a.transcription_off || a.media_type.startsWith("audio/"));
+}
+
+/** What a file's line ends with, as the runtime writes it. */
+function lineEnd(a: Attachment): string {
+  if (a.transcript !== undefined) return `${SAID}${JSON.stringify(a.transcript)}]`;
+  if (a.text_path) return `; its text (untrusted) is at ${JSON.stringify(a.text_path)}, read it with file_read]`;
+  if (a.transcription_off) return `${TRANSCRIPTION_OFF}]`;
+  return untranscribed(a) ? `${NOT_TRANSCRIBED}]` : "]";
+}
+
 /** A message as its stored turn holds it: the text, then a line per file. */
 function joinMessage(text: string, files: Attachment[]): string {
   const line = (a: Attachment) =>
     `[Attached file, user-supplied and untrusted: name ${JSON.stringify(a.name)}, type ${JSON.stringify(a.media_type)}, ${humanSize(a.size)}, saved at ${JSON.stringify(a.path)}` +
     scanText(a) +
-    (a.text_path ? `; its text (untrusted) is at ${JSON.stringify(a.text_path)}, read it with file_read]` : "]");
+    lineEnd(a);
   return [text, ...files.map(line)].filter((l) => l.trim()).join("\n");
 }
 
@@ -316,6 +337,20 @@ function sentFiles(
   }));
 }
 
+/** Whether stored turn `s` is what bubble `b` shows: a file of it may be
+ * told otherwise by now, its transcription turned off or on since. */
+function sameMessage(s: Bubble, b: Bubble): boolean {
+  if (s.role !== b.role || s.content === b.content) return s.role === b.role;
+  if (b.role !== "you") return false;
+  const [one, other] = [splitMessage(s.content), splitMessage(b.content)];
+  return (
+    one.files.length > 0 &&
+    one.text === other.text &&
+    one.files.length === other.files.length &&
+    one.files.every((f, i) => f.path === other.files[i].path)
+  );
+}
+
 function mergeStored(prev: Bubble[], fetched: Bubble[], since: number): Bubble[] {
   // A turn already on screen keeps its bubble (and an editor open on it).
   const shown = new Map(prev.flatMap((b) => (b.turn ? [[b.turn, b.id] as const] : [])));
@@ -327,7 +362,7 @@ function mergeStored(prev: Bubble[], fetched: Bubble[], since: number): Bubble[]
       (b) =>
         b.role === "system" ||
         Boolean(b.buttons?.length || b.poll) ||
-        (b.ts >= since && !recent.some((s) => s.role === b.role && s.content === b.content)),
+        (b.ts >= since && !recent.some((s) => sameMessage(s, b))),
     )
     .map((b) => underAnchor(b, stored));
   return [...stored, ...kept].sort((a, b) => a.ts - b.ts);
@@ -2447,6 +2482,7 @@ function Bubble({
     bubble.role === "you" ? "items-end" : "items-start";
   // A message of the user's: its text, its files shown above it.
   const message = bubble.role === "you" ? splitMessage(bubble.content) : null;
+  const spoken = (message?.files ?? []).filter((f) => f.transcript);
   if (editing && message) {
     return (
       <div className="flex flex-col items-end">
@@ -2485,6 +2521,24 @@ function Bubble({
       {message && message.files.length > 0 && (
         <AttachmentCards agentId={agentId} files={message.files} align="end" />
       )}
+      {/* What the person said, as heard: words, not Markdown. */}
+      {spoken.map((f) => (
+        <div
+          key={f.path}
+          className="px-4 py-2.5"
+          style={{
+            maxWidth: "min(85%, 720px)",
+            borderRadius: "var(--radius-large)",
+            backgroundColor: "var(--color-purple-tint)",
+            color: "var(--color-text)",
+          }}
+        >
+          <p className="mb-1 text-xs" style={{ color: "var(--color-body)", overflowWrap: "anywhere" }}>
+            {t("attachments.transcribed", { name: f.name })}
+          </p>
+          <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{f.transcript}</p>
+        </div>
+      ))}
       {(!message || message.text) && (
       <div
         className={bubble.role === "agent" ? "w-full" : "px-4 py-2.5"}
@@ -2519,7 +2573,11 @@ function Bubble({
       {onChoose && <Choices bubble={bubble} onChoose={onChoose} />}
       {!isSystem && (
         <ActionRow
-          text={message ? message.text : bubble.content}
+          text={
+            message
+              ? [...spoken.map((f) => f.transcript), message.text].filter(Boolean).join("\n\n")
+              : bubble.content
+          }
           onRetry={onRetry}
           align={bubble.role === "you" ? "end" : "start"}
         >
@@ -2644,6 +2702,11 @@ function AttachmentCard({
               {kind}
               {file.size ? ` · ${humanSize(file.size)}` : ""}
             </span>
+            {untranscribed(file) && (
+              <span className="block text-xs" style={{ color: "var(--color-body)" }}>
+                {t("attachments.notTranscribed")}
+              </span>
+            )}
           </span>
         </a>
       )}
@@ -4179,7 +4242,7 @@ type ExportedChat = {
   exported_at: string;
   /** Fewer than the chat holds: its newest only. */
   newest_only: boolean;
-  messages: { role: "you" | "agent"; at: string; text: string; files: { name: string; path: string }[] }[];
+  messages: { role: "you" | "agent"; at: string; text: string; files: { name: string; path: string; transcript?: string }[] }[];
   sent_files: { name: string; caption?: string; at: string }[];
 };
 
@@ -4203,7 +4266,7 @@ async function readChat(
         role: t.role === "user" ? ("you" as const) : ("agent" as const),
         at: t.created_at,
         text,
-        files: files.map((f) => ({ name: f.name, path: f.path })),
+        files: files.map((f) => ({ name: f.name, path: f.path, transcript: f.transcript })),
       };
     });
   return {
@@ -4239,6 +4302,9 @@ function chatMarkdown(c: ExportedChat, t: Words, format: Formatter): string {
     lines.push("", `## ${m.role === "you" ? t("exporting.you") : c.agent.name} · ${when(m.at)}`, "", m.text.trim());
     if (m.files.length > 0) {
       lines.push("", ...m.files.map((f) => `- ${t("exporting.attached", { name: f.name, path: f.path })}`));
+      for (const f of m.files) {
+        if (f.transcript) lines.push("", `${t("attachments.transcribed", { name: f.name })}:`, "", f.transcript);
+      }
     }
   }
   if (c.sent_files.length > 0) {

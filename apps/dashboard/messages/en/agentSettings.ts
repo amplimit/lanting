@@ -53,7 +53,7 @@ const agentSettings = {
     secrets: "secrets",
     webhooks: "webhooks",
     packs: "packs",
-    note: "each part has its own save · applies on the agent's next start",
+    note: "each part has its own save · applies on the agent's next start, except where it says otherwise",
   },
   tiles: {
     modelChosen: "chosen for this agent",
@@ -360,7 +360,7 @@ const agentSettings = {
   },
   web: {
     title: "web access",
-    nextStart: "Changes apply on the agent's next start.",
+    nextStart: "Changes apply on the agent's next start, except where one says otherwise.",
     search:
       "<b>web search</b>: the gateway searches for the agent, so it works without network access and the search key stays out of the sandbox. Queries go to the search provider.",
     searchBackend: " Searches use {backend}.",
@@ -369,11 +369,11 @@ const agentSettings = {
     fetch:
       "<b>read web pages</b>: the gateway reads a page or PDF for the agent and answers its question about it with a model call, so it works without network access. The agent can read only links you sent it, search results and links on pages it read.",
     transcribe:
-      "<b>transcribe audio</b>: the gateway sends an audio file of the agent's workspace to the transcription service and gives the agent its transcript, counted against the agent's budget.",
-    noTranscription: " The gateway has no [transcription] set up, so it is not offered.",
+      "<b>transcribe audio</b>: the gateway sends voice messages the agent gets, and audio files of its workspace, to the transcription service and gives the agent the transcript, counted against the agent's budget. When off, no audio is sent there, from the next message on: the agent gets a voice message as a file, and asks for text when it needs to know what is said.",
+    noTranscription: " The gateway has no [transcription] set up, so audio is not transcribed.",
     video:
-      "<b>watch videos</b>: the gateway sends a video of the agent's workspace and the agent's question to the gateway's video model and gives the agent its answer, counted against the agent's budget.",
-    noVideo: " The gateway has no [video] set up, so it is not offered.",
+      "<b>watch videos</b>: the gateway sends a video of the agent's workspace and the agent's question to the gateway's video model and gives the agent its answer, counted against the agent's budget. When off, videos are not sent there, nor those sent in chats to the agent's own model, from the next message on.",
+    noVideo: " The gateway has no [video] set up, so the agent cannot ask about a video; the switch still decides whether videos sent in chats go to the agent's own model.",
     images:
       "<b>make pictures</b>: the gateway has an image model make a picture the agent describes, or change one of its workspace (which is sent there), on your credentials, and sends it to the conversation.",
     noImages: " The gateway has no [images] set up, so it is not offered.",

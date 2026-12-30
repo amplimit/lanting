@@ -544,16 +544,18 @@ pub struct Permissions {
     /// gateway reads only URLs users sent, search results and links on
     /// pages it read, or `network_policy.allowed_domains`.
     pub can_fetch_web: bool,
-    /// `transcribe`, run by the gateway with `[transcription]`: an audio
-    /// file of the agent's workspace goes to the transcription endpoint or
-    /// model, on the owner's budget (issue #230). Unset, as in a policy
+    /// Audio sent to the transcription endpoint or model of
+    /// `[transcription]`, on the owner's budget: the voice notes the agent
+    /// is sent (issue #164), and files of its workspace by `transcribe`,
+    /// run by the gateway (issue #230). Off, none of it is sent. Unset, as in a policy
     /// written before it, it is `can_fetch_web`'s: see
     /// [`Permissions::transcribes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_transcribe: Option<bool>,
     /// `watch_video`, run by the gateway with `[video]`: a video of the
     /// agent's workspace goes to the video model, on the owner's budget
-    /// (issue #355). Unset, it is what `transcribe` is: see
+    /// (issue #355). Off, the videos sent in its chats do not go to its own
+    /// model either. Unset, it is what `transcribe` is: see
     /// [`Permissions::watches_video`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_watch_video: Option<bool>,

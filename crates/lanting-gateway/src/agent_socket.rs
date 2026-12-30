@@ -215,19 +215,29 @@ fn video_refused(key: &(String, u64), refused: bool) -> bool {
 /// How the videos `request` names go to `entry`'s model (issue #355), and
 /// the room for files of a request to it. Whether the model takes video is
 /// looked up only when the turn at hand names one, and given up when `cut`
-/// stops the turn.
+/// stops the turn. None goes when the agent's `policy` does not let it
+/// watch videos (issue #548).
 async fn chat_videos(
     ctx: &AgentSocketCtx,
+    policy: &Policy,
     entry: &crate::model_catalog::ModelEntry,
     request: &llm_proxy::AnthropicRequest,
     limits: &crate::config::AttachmentLimits,
     cut: Option<&tokio_util::sync::CancellationToken>,
 ) -> llm_proxy::ChatVideos {
-    let watch = offers(request, crate::video::TOOL_NAME);
+    let allowed = policy.permissions.watches_video();
+    let watch = allowed && offers(request, crate::video::TOOL_NAME);
     let api = ctx.llm.endpoints.api_of(entry.provider());
     let inline = api == Some("gemini");
     if !llm_proxy::turn_names_videos(request) {
         return llm_proxy::ChatVideos::refused("none is sent in this turn", inline, watch);
+    }
+    if !allowed {
+        return llm_proxy::ChatVideos::refused(
+            "watching videos is turned off for this agent",
+            inline,
+            watch,
+        );
     }
     if video_refused(&vision_key(entry), false) {
         return llm_proxy::ChatVideos::refused(
@@ -3487,7 +3497,7 @@ async fn handle_llm_request(
             let kept = llm_proxy::KeptImages::of(&ctx.workspace_root, agent_id);
             // Videos sent in the chat, to a model that takes them (issue
             // #355).
-            let videos = chat_videos(&ctx, &entry, &ar, &limits, cut).await;
+            let videos = chat_videos(&ctx, &policy, &entry, &ar, &limits, cut).await;
             let seeing = llm_proxy::send_seeing(
                 ar,
                 workspace,
@@ -6488,7 +6498,8 @@ mod tests {
         let limits = crate::config::AttachmentLimits::default();
         let videos = |id: &str, video: Option<bool>, request: AnthropicRequest| {
             let (ctx, entry, limits) = (&ctx, entry(id, video), &limits);
-            async move { chat_videos(ctx, &entry, &request, limits, None).await }
+            let policy = Policy::default();
+            async move { chat_videos(ctx, &policy, &entry, &request, limits, None).await }
         };
 
         // A Gemini of Gemini's own API: sent, in its inline room, the tool
@@ -6501,6 +6512,37 @@ mod tests {
         .await;
         assert!(gemini.refused.is_none() && gemini.watch, "{gemini:?}");
         assert_eq!((gemini.most, gemini.media), (13_500_000, 13_500_000));
+        // The same with watching videos off, set or, unset, as transcribing
+        // is: not sent, and the tool a running agent still has not named.
+        for permissions in [
+            lanting_core::policy::Permissions {
+                can_watch_video: Some(false),
+                ..Default::default()
+            },
+            lanting_core::policy::Permissions {
+                can_transcribe: Some(false),
+                ..Default::default()
+            },
+        ] {
+            let policy = Policy {
+                permissions,
+                ..Policy::default()
+            };
+            let kept = chat_videos(
+                &ctx,
+                &policy,
+                &entry("gemini:gemini-3.8-flash", None),
+                &request(Some(tools.clone()), vec![sent()]),
+                &limits,
+                None,
+            )
+            .await;
+            assert_eq!(
+                kept.refused.as_deref(),
+                Some("watching videos is turned off for this agent")
+            );
+            assert!(!kept.watch && kept.most == 0, "{kept:?}");
+        }
         // Set off, without the tool: refused, and the tool not named.
         let off = videos(
             "openrouter:google/gemini-3.8-flash",

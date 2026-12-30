@@ -336,6 +336,8 @@ async fn try_one(state: &AppState, user: UserId, name: &str) -> Result<MediaChec
         models: &models,
         billing: Billing::user(user),
         allowed: &any,
+        // A tone of the gateway's own, no agent's audio.
+        transcribes: true,
     };
     let off = || format!("[{name}] is not set");
     let said = |said: String| MediaCheck {

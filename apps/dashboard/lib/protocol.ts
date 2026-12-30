@@ -86,6 +86,10 @@ export type Attachment = {
   scan?: { pages: number; sparse: number; blank?: number; shown: number[] };
   /** A document whose text could not be read, and why. */
   unread?: "encrypted" | "damaged" | "too_large";
+  /** What is said in an audio file, as the gateway transcribed it. */
+  transcript?: string;
+  /** Not transcribed, as that is turned off for the agent. */
+  transcription_off?: boolean;
 };
 
 export type MemoryChange = {

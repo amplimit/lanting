@@ -4908,6 +4908,7 @@ mod tests {
                 transcript: None,
                 scan: None,
                 unread: None,
+                transcription_off: false,
             };
             {
                 let mut waiting = received().lock().expect("lock");
@@ -4953,6 +4954,7 @@ mod tests {
                 transcript: None,
                 scan: None,
                 unread: None,
+                transcription_off: false,
             };
             restore_received(agent, "telegram", "bot", "tg:7", vec![file.clone()]);
             let taken = take_received(
