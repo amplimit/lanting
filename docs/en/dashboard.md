@@ -8,12 +8,14 @@ chatting. It is served on `dashboard_listen` in config.toml
 (`"127.0.0.1:3000"` by default, `""` for none), with the management API under
 `/api` and the web chat under `/ws` on the same origin.
 
-It asks for no login until you turn it on: whoever can open it can do
-everything. Without `trust_header` it answers only requests
+It asks for no login until you turn it on: until then it opens to root and the
+administrators of the gateway's host, and to the users you name (see
+[Who is trusted on the gateway's host](security.md#local-users)), who can do
+everything; any other user of the host gets 403. Without `trust_header` it answers only requests
 addressed to `localhost`, `127.0.0.1` or `[::1]` (or to an origin listed in
 `allowed_origins`), so a web page whose host name leads to 127.0.0.1 cannot
 use it; the management API on `listen` checks the same. From another machine use an SSH tunnel
-(`ssh -L 3000:127.0.0.1:3000 <server>`), or put a proxy in front and let
+(`ssh -L 3000:127.0.0.1:3000 <server>`, signed in as root or as an administrator), or put a proxy in front and let
 people sign in, [with accounts of Lanting's own](accounts.md#accounts) or
 [with your single sign-on](accounts.md#multi-user-mode-behind-an-sso-proxy).
 
@@ -80,7 +82,7 @@ The gateway's operator can update Lanting and back it up from the dashboard, und
 
 **Backups** lists the backups with their time, size, what made them (before an update to a release, a backup on its own, or one from before notes), their full path to copy, what is missing from an incomplete one, and how to restore each: the commands to run on the server, one a line, each to copy. **Back up now** makes one while everything keeps running, after asking once. Backups cannot be downloaded from the page.
 
-Who the operator is decides who can start one. Without a login on a single-user gateway, whoever reaches it on loopback is the operator, and a request without an `Origin` header (`curl` to `listen`, say) is not another site's page: so with `update_from_dashboard` on, as it is by default, **any user of the server can start a backup, or an update to Lanting's latest official release**. Turn it off where people you do not trust can log in to the server. With `trust_header` (single sign-on) nobody is the operator, so none of this is available: update on the server.
+Who the operator is decides who can start one. Without a login on a single-user gateway, root, the server's administrators (the groups `sudo` and `wheel`) and the users in `[local_access]` are the operator on loopback (see [Who is trusted on the gateway's host](security.md#local-users)), and a request without an `Origin` header (`curl` to `listen`, say) is not another site's page: so with `update_from_dashboard` on, as it is by default, **they can start a backup, or an update to Lanting's latest official release**; no other user of the server can. With `trust_header` (single sign-on) nobody is the operator, so none of this is available: update on the server.
 
 An update from the dashboard is `sudo lanting update` run for you: it backs up first (always, to the `HOME` of the gateway's service), installs the release, restarts the gateway, then updates the channel adapters (see [Upgrading](install.md#upgrading)). The gateway starts it with `systemd-run` as the transient unit `lanting-update`, outside its own service, which the update restarts, passing on the proxy it uses itself (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`, in capitals or not) through a file only root reads (`update/env` in its data directory, which is made root's alone, 0700, and never followed through a link), so that a password in a proxy address is not on the command line or in what `systemctl show` tells anyone; the gateway removes that file once the run's unit is seen up (systemd reads the file before it starts the run's process) or the run has written its state, or once it did not begin or ended, but never while a start of `lanting-update` is queued and its process not yet started, nor while systemd cannot say. Its output is in the journal (`journalctl -u lanting-update`). Only one runs at a time: none starts while `lanting-update` is there (loaded, or with a job queued) or a `lanting update` on the server holds its lock, nor while systemd cannot say how `lanting-update` is or that lock cannot be read (503), nor while the gateway does not know yet whether the last run it started began (409, for at most 30 seconds). A unit left loaded once it ended (inactive or failed, with no job) for 30 seconds, because something still refers to it, is taken for gone. The release installed is the newest the gateway found when it last looked, which must be the one the page showed and newer than the gateway: no older release, and not the same one again. Where it is downloaded from is for `lanting update` to say, not the page. The operator confirms once, seeing the release, that agents restart and where the backup goes; no password is asked again.
 

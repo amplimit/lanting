@@ -149,6 +149,8 @@ workspaces.
   [accounts docs](accounts.md#multi-user-mode-behind-an-sso-proxy) for what the
   proxy must send). The proxy device connects to the gateway's dashboard from
   127.0.0.1 inside the container, so `trust_header.allowed_proxies` there is
-  `["127.0.0.1/32"]`, not the address of the reverse proxy on the host. For the same
+  `["127.0.0.1/32"]`, not the address of the reverse proxy on the host. It connects
+  as the container's root, which the gateway trusts (see
+  [Who is trusted on the gateway's host](security.md#local-users)). For the same
   reason, never listen on `0.0.0.0` or the `lxdbr0` address: anyone who can
   reach that port is treated as the trusted proxy.

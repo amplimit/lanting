@@ -25,7 +25,7 @@ What leaves the server, as far as you allow it:
 
 - **Sign-in is off until you turn it on.** Then the dashboard answers only on the server itself and to the origins you list, and whoever can open it can do everything. Turned on, everyone signs in, either with accounts of Lanting's own or through your single sign-on behind a proxy; never both. Accounts have passwords of at least 12 characters, kept as Argon2id hashes; nobody signs up by themselves, nobody sees or sets another's password, and repeated wrong passwords slow down. With single sign-on, Lanting takes the user from a header only from the proxy addresses you list. See [Accounts and multi-user mode](accounts.md).
 - **The network.** Without single sign-on the gateway listens on loopback only; with it, it may listen beyond, behind your proxy. The dashboard is reached through a reverse proxy with a certificate. Webhooks (`/hooks/<id>`) take only requests that carry each webhook's own secret, as a token or a signature. Browser connections are checked against an allowlist of origins.
-- **The server.** The gateway's API on the server asks for no login and acts as the operator, so anyone who can run commands on the server, not only root, can do everything through the gateway, and root can read the databases directly. Give shell access to the server only to those you would give all of Lanting's data.
+- **The server.** The gateway's API on the server asks for no login and acts as the operator, but answers only root, the server's administrators (the groups `sudo` and `wheel`) and the users you name: the gateway asks the kernel which user a connection from the server is of, and refuses the others, the users the chat adapters run as among them. Behind single sign-on with the proxy on the same server, name the user the proxy runs as, or other programs on the server may say who is calling. Root can read the databases directly. Give administrator access to the server only to those you would give all of Lanting's data. See [Who is trusted on the gateway's host](security.md#local-users).
 
 ## Who sees what
 
@@ -67,7 +67,7 @@ The gateway records who did what, and when: sign-ins and failed ones, with the a
 - **Domains behind a shared front.** The egress proxy checks the host name asked for, not what a TLS tunnel carries: allow only domains you would allow everything behind.
 - **The tools and MCP servers of one agent.** A command can see the command lines of the agent's MCP servers and the paths they share; code an MCP server runs for the agent runs with that server's rights.
 - **The shared kernel.** Agents share the server's kernel; a kernel vulnerability could let one out. Keep the kernel updated, and give separate customers separate containers or servers: see [Several customers on one server](multi-tenant.md).
-- **Whoever runs the server.** Anyone who can run commands on it, the operator and team admins (above), and anyone holding a chat adapter's token, which can speak as any of its senders.
+- **Whoever runs the server.** Its administrators and the users you let use the gateway's API there, the operator and team admins (above), and anyone holding a chat adapter's token, which can speak as any of its senders.
 - **Settings that turn protection off.** `LANTING_SPAWNER=subprocess`, for development, runs agents without any isolation, as the gateway; `LANTING_ALLOW_NO_LANDLOCK=1` runs them without Landlock, and on a kernel whose Landlock is older than ABI 3 it applies only in part, with a line in the log. Neither setting is for production.
 - **Claude Code as a model.** It runs on the server as the gateway's user, outside the agent sandbox, with its own tools turned off.
 - **A reloaded firewall.** A `firewall-cmd --reload` or similar flush removes Lanting's network rules; restart the gateway after one.
@@ -78,6 +78,8 @@ Report a vulnerability privately, through GitHub's private vulnerability reporti
 
 | Advisory | Severity | Published | Affected | Fixed in | What |
 |---|---|---|---|---|---|
+| [GHSA-5v2m-mf9m-4p74](https://github.com/amplimit/lanting/security/advisories/GHSA-5v2m-mf9m-4p74) | High | 2026-12-30 | up to 0.4.5 | 0.4.6 | Programs of other users on the server, chat app adapters included, could use the management API without signing in |
+| [GHSA-c2f8-289v-3qx3](https://github.com/amplimit/lanting/security/advisories/GHSA-c2f8-289v-3qx3) | Medium | 2026-12-29 | up to 0.4.4 | 0.4.5 | Turning off `can_access_network` did not cut an agent off from the network |
 | [GHSA-wg63-9rg2-2m9p](https://github.com/amplimit/lanting/security/advisories/GHSA-wg63-9rg2-2m9p) | Critical | 2026-12-14 | 0.3.2 to 0.3.4 | 0.3.5 | With Claude Code as a model, `@path` in a message had it read a file on the server |
 | [GHSA-9r9q-v7xw-qgg5](https://github.com/amplimit/lanting/security/advisories/GHSA-9r9q-v7xw-qgg5) | High | 2026-12-14 | up to 0.3.4 | 0.3.5 | In multi-user mode, a member's wake-check script could act as any user |
 | [GHSA-7ccv-xq4g-jw77](https://github.com/amplimit/lanting/security/advisories/GHSA-7ccv-xq4g-jw77) | Medium | 2026-12-08 | up to 0.3.2 | 0.3.3 | An agent's tools could read and write its own database |

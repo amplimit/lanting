@@ -76,6 +76,11 @@ struct Held {
     /// While protected, the remote MCP servers whose OAuth token it holds a
     /// placeholder for, by name.
     oauth: BTreeMap<String, HeldToken>,
+    /// It was given OAuth tokens since it started, so it runs servers that
+    /// use them.
+    tokens: bool,
+    /// It was sent none since, as `can_use_mcp` went off while it ran.
+    withheld: bool,
 }
 
 /// A remote MCP server's OAuth token as a protected runtime holds it.
@@ -270,6 +275,8 @@ impl SecretStore {
         let mut held = Held {
             protected: protect,
             oauth: BTreeMap::new(),
+            tokens: !mcp_tokens.is_empty() || was.is_some_and(|was| was.tokens),
+            withheld: false,
         };
         let (values, mcp_tokens, egress_ca) = if protect {
             let values = values
@@ -537,6 +544,32 @@ impl SecretStore {
         secrets
     }
 
+    /// Send the running agents whose OAuth tokens were withheld as
+    /// `can_use_mcp` was off their secrets again, once it is on: a role that
+    /// turns it on sends nothing itself.
+    pub async fn give_back(&self, registry: &AgentRegistry) {
+        let withheld: Vec<AgentId> = self
+            .started()
+            .iter()
+            .filter(|(_, held)| held.withheld)
+            .map(|(id, _)| *id)
+            .collect();
+        for agent_id in withheld {
+            if !registry.is_connected(agent_id).await {
+                continue;
+            }
+            let Ok(Some(agent)) = lanting_db::repo::agents::find_by_id(&self.db, agent_id).await
+            else {
+                continue;
+            };
+            let policy =
+                crate::policy_resolver::for_session(&self.db, &agent, self.multi_user).await;
+            if policy.permissions.can_use_mcp {
+                self.push(registry, agent_id).await;
+            }
+        }
+    }
+
     /// Send the running runtime of `agent_id` its secrets again, after a
     /// change. What it sends is read, and sent, under the agent's lock, so
     /// sends go out in the order of the changes and a stale set never
@@ -571,7 +604,9 @@ impl SecretStore {
             .protected_now(agent_id)
             .unwrap_or_else(|| protected(&agent.config));
         let was = self.started().get(&agent_id).cloned();
-        let (secrets, held) = self.runtime_secrets(&agent, values, protect, tokens, was.as_ref());
+        let (secrets, mut held) =
+            self.runtime_secrets(&agent, values, protect, tokens, was.as_ref());
+        held.withheld = held.tokens && !policy.permissions.can_use_mcp;
         if let Some(was) = self.started().get_mut(&agent_id) {
             *was = held;
         }
@@ -1530,6 +1565,114 @@ mod tests {
         assert_eq!(secrets.mcp_tokens["slow"].access_token, "oauth-access-slow");
     }
 
+    /// A provider that refuses everything, and counts what it was asked.
+    #[derive(Default)]
+    struct Counted(std::sync::atomic::AtomicUsize);
+
+    impl rmcp::transport::auth::OAuthHttpClient for Counted {
+        fn execute(
+            &self,
+            _request: rmcp::transport::auth::OAuthHttpRequest,
+        ) -> rmcp::transport::auth::OAuthHttpClientFuture<'_> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err("no".into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn with_mcp_off_oauth_tokens_are_kept_but_neither_refreshed_nor_given() {
+        let db = lanting_db::connect_in_memory().await.expect("db");
+        let url = "https://mcp.example.com/mcp";
+        let config = |mcp: bool| {
+            json!({"policy": {
+                "permissions": {"can_use_mcp": mcp, "can_access_network": true},
+                "network_policy": {"egress_allowed": true, "egress_proxy": false},
+                "mcp_servers": {"s": {"url": url, "auth": {"type": "oauth"}}},
+            }})
+        };
+        let off = agent(&db, config(false)).await;
+        let provider = Arc::new(Counted::default());
+        let store = SecretStore::new(db.clone(), Some(KeyRing::from_passphrase("test-key")))
+            .with_oauth_http(provider.clone());
+        // Due: an hour's token issued 3500 s ago.
+        store
+            .oauth()
+            .keep_for_test(off.id, "s", url, "oauth-access", 3500)
+            .await;
+        let registry = AgentRegistry::new();
+        let wait = std::time::Duration::from_secs(5);
+        assert!(store.refresh_oauth(&registry, off.id, wait).await);
+        assert_eq!(provider.0.load(Ordering::Relaxed), 0, "not refreshed");
+        let policy = crate::policy_resolver::for_session(&db, &off, false).await;
+        let given = store.for_runtime(&off, &policy).await;
+        assert!(given.mcp_tokens.is_empty(), "not handed to the runtime");
+        assert!(store.oauth().status(off.id).await.contains_key("s"), "kept");
+
+        let Ok(on) = lanting_db::repo::agents::update_config(&db, off.id, None, |_| {
+            Ok::<_, std::convert::Infallible>(config(true))
+        })
+        .await
+        .expect("on");
+        let policy = crate::policy_resolver::for_session(&db, &on, false).await;
+        let given = store.for_runtime(&on, &policy).await;
+        assert_eq!(given.mcp_tokens["s"].access_token, "oauth-access");
+        assert!(store.refresh_oauth(&registry, on.id, wait).await);
+        assert!(provider.0.load(Ordering::Relaxed) > 0, "refreshed again");
+    }
+
+    #[tokio::test]
+    async fn a_running_agent_gets_its_tokens_back_once_mcp_is_on_again() {
+        let db = lanting_db::connect_in_memory().await.expect("db");
+        let url = "https://mcp.example.com/mcp";
+        let config = |mcp: bool| {
+            json!({"policy": {
+                "permissions": {"can_use_mcp": mcp, "can_access_network": true},
+                "network_policy": {"egress_allowed": true, "egress_proxy": false},
+                "mcp_servers": {"s": {"url": url, "auth": {"type": "oauth"}}},
+            }})
+        };
+        // As a role would: nothing is sent for the change itself.
+        let turn = async |id: AgentId, mcp: bool| {
+            let _ = lanting_db::repo::agents::update_config(&db, id, None, |_| {
+                Ok::<_, std::convert::Infallible>(config(mcp))
+            })
+            .await
+            .expect("config");
+        };
+        let a = agent(&db, config(true)).await;
+        let store = SecretStore::new(db.clone(), Some(KeyRing::from_passphrase("test-key")));
+        store
+            .oauth()
+            .keep_for_test(a.id, "s", url, "oauth-access", 0)
+            .await;
+        let registry = AgentRegistry::new();
+        registry
+            .register(lanting_spawner::AgentHandle::new(a.id, 1))
+            .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        registry.attach(a.id, tx).await.expect("attach");
+        let policy = crate::policy_resolver::for_session(&db, &a, false).await;
+        assert_eq!(store.for_runtime(&a, &policy).await.mcp_tokens.len(), 1);
+
+        turn(a.id, false).await;
+        store.push(&registry, a.id).await;
+        let Ok(GatewayToAgent::Secrets(sent)) = rx.try_recv() else {
+            panic!("its secrets");
+        };
+        assert!(sent.mcp_tokens.is_empty());
+        store.give_back(&registry).await;
+        assert!(rx.try_recv().is_err(), "nothing while it is off");
+
+        turn(a.id, true).await;
+        store.give_back(&registry).await;
+        let Ok(GatewayToAgent::Secrets(sent)) = rx.try_recv() else {
+            panic!("its secrets");
+        };
+        assert_eq!(sent.mcp_tokens["s"].access_token, "oauth-access");
+        store.give_back(&registry).await;
+        assert!(rx.try_recv().is_err(), "once");
+    }
+
     #[tokio::test]
     async fn a_protected_runtime_holds_a_placeholder_for_an_oauth_token() {
         let db = lanting_db::connect_in_memory().await.expect("db");
@@ -1546,6 +1689,7 @@ mod tests {
         let store = SecretStore::new(db.clone(), Some(KeyRing::from_passphrase("test-key")))
             .with_egress_ca(Some("CA PEM".into()));
         let mut policy = lanting_core::Policy::default();
+        policy.permissions.can_use_mcp = true;
         policy.permissions.can_access_network = true;
         policy.network_policy.egress_allowed = true;
         policy.mcp_servers = HashMap::from([("notion".to_string(), server)]);
@@ -1656,6 +1800,7 @@ mod tests {
             ..Default::default()
         };
         let mut policy = lanting_core::Policy::default();
+        policy.permissions.can_use_mcp = true;
         policy.permissions.can_access_network = true;
         policy.network_policy.egress_allowed = true;
         policy.mcp_servers = HashMap::from([

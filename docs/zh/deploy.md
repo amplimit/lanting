@@ -10,7 +10,7 @@
 - **够在用的 Agent 用的内存和 CPU。** Agent 第一次被使用时启动，之后一直运行（网关重启后也会重新启动），直到被停止或其所有者被停用。每个 Agent 都受其角色的上限约束，默认是 512 MB 内存、一个 CPU、64 个进程；网关本身占用很小。
 - **一个域名，以及带证书的反向代理**（Caddy、nginx 等），因为密码不能在网络上明文传输。
 - **一个模型服务商的 key**：Anthropic、OpenRouter、兼容 OpenAI 或 Anthropic API 的端点，或者你自己的模型服务器（见[模型](models.md)）。
-- 端口：Dashboard 监听 `127.0.0.1:3000`，网关的 API 监听 `127.0.0.1:8080`。只有 Dashboard 经过代理对外（如果用到 [Webhook](automation.md#webhooks)，再把 `/hooks/` 转到 `127.0.0.1:8080`）；API 不要求登录，只留在本机。
+- 端口：Dashboard 监听 `127.0.0.1:3000`，网关的 API 监听 `127.0.0.1:8080`。只有 Dashboard 经过代理对外（如果用到 [Webhook](automation.md#webhooks)，再把 `/hooks/` 转到 `127.0.0.1:8080`）；API 不要求登录，只留在本机，并且只应答本机的 root 和管理员（见[网关主机上信任谁](security.md#local-users)）。
 
 ## 1. 安装并启动
 

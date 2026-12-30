@@ -92,6 +92,8 @@ const agentSettings = {
     next: "下次",
     tasksInAll: "{name} · 共 {count, number} 个任务",
     noneScheduled: "无定时任务",
+    held: "暂不运行",
+    heldWhy: "Agent 的策略关闭了定时任务，所有任务都不会运行。",
     schedulesWhenAsked: "你让 Agent 安排任务时，它就会安排。",
   },
   ago: {
@@ -315,8 +317,10 @@ const agentSettings = {
     title: "定时任务",
     about: "提醒和周期性任务。在聊天中让 Agent 创建一个，例如“17:00 提醒我给 Anna 打电话”或“每个工作日 9 点总结新闻”。",
     none: "没有定时任务。",
+    held:
+      "这些任务暂不运行：这个 Agent 的策略（所有者的角色，或 Agent 自己的策略）关闭了 <code>can_schedule_cron</code>。重新打开后，它们会自动恢复运行：周期性任务从下一次时间开始；时间已过的一次性任务会立即运行一次。已暂停的任务仍保持暂停。",
     status:
-      "{state, select, next {下次 {time}} done {已完成} other {已暂停}}{last, select, failed {；上次运行失败：{error}} ran {；上次运行 {lastTime}} other {}}",
+      "{state, select, next {下次 {time}} held {暂不运行，原定 {time}} done {已完成} other {已暂停}}{last, select, failed {；上次运行失败：{error}} ran {；上次运行 {lastTime}} other {}}",
     runNowTitle: "立即运行；周期性任务保留其计划，一次性任务即告完成",
     pause: "暂停",
     resume: "恢复",

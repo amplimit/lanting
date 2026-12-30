@@ -33,8 +33,9 @@ export LANTING_AGE_KEY="your-secret-passphrase"
 # 启动网关并保持运行
 lanting start
 
-# 在另一个 shell 中：添加你的 LLM 凭据（静态加密存储）。
-# `credential add` 会与正在运行的网关通信。
+# 在另一个 shell 中，以 root 或管理员（sudo 或 wheel 组）身份：添加你的
+# LLM 凭据（静态加密存储）。`credential add` 会与正在运行的网关通信，
+# 网关会拒绝主机上的其他用户。
 lanting credential add anthropic sk-ant-...
 
 # Agent 可使用的模型，格式为 provider:model；第一个添加的即为

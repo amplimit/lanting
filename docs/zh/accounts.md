@@ -18,7 +18,7 @@ lanting user invite bob                 # 或在它的“账号”页面
 
 **有人离开时**，在“账号”页面或用 `lanting user disable bob` 停用其账号：对方会立即退出登录，无法再登录，其 Agent 会停止且不再启动，其定时任务和 webhook 在此期间也不会执行任何操作。不会删除任何内容，`lanting user enable bob` 可以重新启用；其 Agent 会在下次使用时启动。
 
-**在它前面**仍需要一个带证书的代理，因为密码不能以明文经过网络，办公室的网络也不例外；网关自己拒绝监听回环以外的地址。只转发 `dashboard_listen`：`listen` 是命令行、Agent 和渠道适配器使用的端口，不要求登录，因此任何能在网关主机上使用 shell 的人都可以做任何事。把公开地址加入 config.toml 的 `allowed_origins`，加在 `lanting setup` 写好的那一行里（同一个键只能出现一次），并让代理传递 `Host` 请求头：
+**在它前面**仍需要一个带证书的代理，因为密码不能以明文经过网络，办公室的网络也不例外；网关自己拒绝监听回环以外的地址。只转发 `dashboard_listen`：`listen` 是命令行和渠道适配器使用的端口，不要求登录，但除了你列出的用户，只让 root 和主机的管理员管理网关（见[网关主机上信任谁](security.md#local-users)）：他们可以做任何事，包括为任何人的账号生成链接。把公开地址加入 config.toml 的 `allowed_origins`，加在 `lanting setup` 写好的那一行里（同一个键只能出现一次），并让代理传递 `Host` 请求头：
 
 ```toml
 allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000", "https://lanting.example.com"]
@@ -104,6 +104,13 @@ lanting user add 0190a3c4-... --display-name "Bob"                         # 仅
 lanting user list                                                          # id、名称、外部 id
 lanting user set-external-id <existing-id> ops@example.com                 # 例如单用户引导时创建的用户
 lanting user set-external-id <existing-id> --clear
+```
+
+代理就在网关主机上时，请写明它运行所用的用户，这样主机上的其他程序就不能设置身份头（见[主机上的用户](configuration.md#local-access)）：
+
+```toml
+[local_access]
+users = ["www-data"]
 ```
 
 将 SSO 代理指向 `dashboard_listen`。其 `/api` 与 `listen` 提供相同的 API，并遵循同样的规则：只从 `allowed_proxies` 对端读取身份头，因此代理与网关在同一主机时，`allowed_proxies = ["127.0.0.1/32"]` 即可覆盖。UI、`/api` 和 `/ws` 都要经过 SSO 代理路由，不要留未认证的路径：代理跳过的路径会把客户端发送的任何请求头原样放行。Web 聊天的 WebSocket 只接受来自页面自身源（其 scheme 和 `Host`）或 `allowed_origins` 中所列源的连接，因此请让代理转发 `Host` 头（oauth2-proxy 默认如此，nginx 需 `proxy_set_header Host $host`），或在其中列出 Dashboard 的公开源。

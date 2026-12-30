@@ -204,8 +204,14 @@ fn readable(rows: Vec<CronJobRow>) -> Vec<CronJob> {
 /// Jobs whose `next_run_at <= now` and that are still enabled. Bounded result
 /// set to keep one busy tenant from monopolising a tick. Not those of someone
 /// whose account is disabled: their agents do not run, and neither do their
-/// scripts on the host.
-pub async fn list_due(pool: &SqlitePool, now: DateTime<Utc>, limit: u32) -> Result<Vec<CronJob>> {
+/// scripts on the host. Nor those of the agents in `except`.
+pub async fn list_due(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    limit: u32,
+    except: &[AgentId],
+) -> Result<Vec<CronJob>> {
+    let except: Vec<String> = except.iter().map(ToString::to_string).collect();
     let rows: Vec<CronJobRow> = sqlx::query_as::<_, CronJobRow>(
         "SELECT id, agent_id, name, prompt, schedule, next_run_at, wake_check, deliver, \
                 enabled_toolsets, enabled, created_at, chat \
@@ -213,13 +219,42 @@ pub async fn list_due(pool: &SqlitePool, now: DateTime<Utc>, limit: u32) -> Resu
          WHERE enabled = 1 AND next_run_at <= ?1 \
            AND NOT EXISTS (SELECT 1 FROM agents a JOIN users u ON u.id = a.owner_id \
                            WHERE a.id = cron_jobs.agent_id AND u.disabled_at IS NOT NULL) \
+           AND agent_id NOT IN (SELECT value FROM json_each(?3)) \
          ORDER BY next_run_at LIMIT ?2",
     )
     .bind(now.to_rfc3339())
     .bind(limit)
+    .bind(serde_json::json!(except).to_string())
     .fetch_all(pool)
     .await?;
     Ok(readable(rows))
+}
+
+/// The agents with a job due at `now`, as [`list_due`] finds them.
+pub async fn agents_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<AgentId>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT agent_id FROM cron_jobs \
+         WHERE enabled = 1 AND next_run_at <= ?1 \
+           AND NOT EXISTS (SELECT 1 FROM agents a JOIN users u ON u.id = a.owner_id \
+                           WHERE a.id = cron_jobs.agent_id AND u.disabled_at IS NOT NULL)",
+    )
+    .bind(now.to_rfc3339())
+    .fetch_all(pool)
+    .await?;
+    ids.iter()
+        .map(|id| parse_db_uuid(id, "cron_jobs.agent_id").map(AgentId::from_uuid))
+        .collect()
+}
+
+/// Move `agent_id`'s recurring jobs due at `now` to their next time without
+/// a run. A one-shot stays due: it has no other time.
+pub async fn skip_due(pool: &SqlitePool, agent_id: AgentId, now: DateTime<Utc>) -> Result<()> {
+    for job in list_for_agent(pool, agent_id).await? {
+        if job.enabled && job.next_run_at <= now && !matches!(job.schedule, Schedule::At { .. }) {
+            advance_after_run(pool, &job, now).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Apply the post-run state transition: advance `next_run_at` for recurring
@@ -385,12 +420,39 @@ pub struct NewCronRun<'a> {
     pub error: Option<&'a str>,
 }
 
+/// Note that run `run_id` of `job_id` was sent to its agent at `at`, until
+/// [`finish_run`] has its result: a one-shot whose run gives none still ran.
+pub async fn start_run(
+    pool: &SqlitePool,
+    run_id: &str,
+    job_id: CronJobId,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO cron_runs (id, job_id, started_at, output_path) VALUES (?1, ?2, ?3, '') \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(run_id)
+    .bind(job_id.to_string())
+    .bind(at.to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn record_run(pool: &SqlitePool, new: NewCronRun<'_>) -> Result<()> {
+    finish_run(pool, &uuid::Uuid::now_v7().to_string(), new).await
+}
+
+/// Record how run `run_id` went, noted by [`start_run`] or not.
+pub async fn finish_run(pool: &SqlitePool, run_id: &str, new: NewCronRun<'_>) -> Result<()> {
     sqlx::query(
         "INSERT INTO cron_runs (id, job_id, started_at, finished_at, output_path, silent, error) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT (id) DO UPDATE SET finished_at = excluded.finished_at, \
+             output_path = excluded.output_path, silent = excluded.silent, error = excluded.error",
     )
-    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(run_id)
     .bind(new.job_id.to_string())
     .bind(new.started_at.to_rfc3339())
     .bind(new.finished_at.map(|t| t.to_rfc3339()))
@@ -400,6 +462,15 @@ pub async fn record_run(pool: &SqlitePool, new: NewCronRun<'_>) -> Result<()> {
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Whether `job` is a one-shot that is done: it ran, and is not to run
+/// again. One paused before it ran is not, its time passed or not.
+pub async fn is_done(pool: &SqlitePool, job: &CronJob) -> Result<bool> {
+    if job.enabled || !matches!(job.schedule, Schedule::At { .. }) {
+        return Ok(false);
+    }
+    Ok(!list_runs_for_job(pool, job.id, 1).await?.is_empty())
 }
 
 pub async fn list_runs_for_job(
@@ -668,11 +739,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(list_due(&pool, Utc::now(), 10).await.unwrap().len(), 1);
+        assert_eq!(list_due(&pool, Utc::now(), 10, &[]).await.unwrap().len(), 1);
         crate::repo::logins::set_disabled(&pool, left, true, false)
             .await
             .unwrap();
-        assert!(list_due(&pool, Utc::now(), 10).await.unwrap().is_empty());
+        assert!(
+            list_due(&pool, Utc::now(), 10, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -714,7 +790,7 @@ mod tests {
         .await
         .unwrap();
 
-        let hits = list_due(&pool, Utc::now(), 100).await.unwrap();
+        let hits = list_due(&pool, Utc::now(), 100, &[]).await.unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, due.id);
     }

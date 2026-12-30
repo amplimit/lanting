@@ -10,7 +10,7 @@ This is the short path for whoever installs Lanting for a company: one server, e
 - **Memory and CPU for the agents in use.** An agent starts when it is first used and keeps running, also across a restart of the gateway, until it is stopped or its owner is disabled. Each is held to its role's limits, by default 512 MB of memory, one CPU and 64 processes; the gateway itself is small.
 - **A domain name and a reverse proxy with a certificate** (Caddy, nginx or the like), as passwords must not cross a network in the clear.
 - **A key for a model provider**: Anthropic, OpenRouter, an endpoint that speaks the OpenAI or Anthropic API, or a model server of your own (see [Models](models.md)).
-- Ports: the dashboard listens on `127.0.0.1:3000` and the gateway's API on `127.0.0.1:8080`. Only the dashboard goes through the proxy (and, if you use [webhooks](automation.md#webhooks), `/hooks/` to `127.0.0.1:8080`); the API asks for no login and stays on the host.
+- Ports: the dashboard listens on `127.0.0.1:3000` and the gateway's API on `127.0.0.1:8080`. Only the dashboard goes through the proxy (and, if you use [webhooks](automation.md#webhooks), `/hooks/` to `127.0.0.1:8080`); the API asks for no login, stays on the host and answers only root and the host's administrators there (see [Who is trusted on the gateway's host](security.md#local-users)).
 
 ## 1. Install and start
 

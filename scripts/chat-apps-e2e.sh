@@ -438,6 +438,20 @@ run() {
     wait_healthy
     ok "the gateway runs as the unit lanting"
 
+    log "a user of the host that is not trusted reaches no management API"
+    local uid code
+    for uid in 65534 61184; do
+        for url in "$GATEWAY_URL/agents" "http://127.0.0.1:3000/api/agents"; do
+            code="$(setpriv --reuid="$uid" --regid="$uid" --clear-groups \
+                curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$url" || true)"
+            [ "$code" = 403 ] || die "uid $uid got $code from $url, not 403"
+        done
+    done
+    code="$(setpriv --reuid=61184 --regid=61184 --clear-groups \
+        curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$GATEWAY_URL/healthz" || true)"
+    [ "$code" = 200 ] || die "/healthz answered $code to an adapter's user"
+    ok "403 to nobody and to an adapter's user, on both ports; /healthz answers"
+
     # --- before the adapter is installed --------------------------------------
     api POST /settings/chat-apps "{\"channel\": \"telegram\", \"account_id\": \"$ACCOUNT\", \"dm_policy\": \"open\"}"
     expect 201 "POST /settings/chat-apps"
@@ -478,8 +492,11 @@ run() {
         || die "lanting channel install telegram --file --unsigned-ok failed"
     [ "$(stat -c '%a %U %G' "$ADAPTER")" = "755 root root" ] \
         || die "$ADAPTER is $(stat -c '%a %U %G' "$ADAPTER"), not 755 root root"
-    cmp -s "$TEMPLATE" "$ROOT_DIR/contrib/systemd/lanting-channel@.service" \
+    # But for the resolver this machine has on loopback.
+    cmp -s <(grep -v '^IPAddressAllow=' "$TEMPLATE") \
+        <(grep -v '^IPAddressAllow=' "$ROOT_DIR/contrib/systemd/lanting-channel@.service") \
         || die "$TEMPLATE is not contrib/systemd/lanting-channel@.service"
+    grep -qx 'IPAddressDeny=localhost' "$TEMPLATE" || die "$TEMPLATE lets the adapter reach loopback"
     grep -qx 'version = "0.4.0"' "$RECORD" || die "$RECORD does not record 0.4.0: $(cat "$RECORD")"
     grep -q 'kind = "unsigned"' "$RECORD" || die "$RECORD does not say it is unsigned: $(cat "$RECORD")"
     [ "$("$ADAPTER" --version)" = "lanting-channel-telegram 0.4.0" ] \

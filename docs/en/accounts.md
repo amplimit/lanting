@@ -18,7 +18,7 @@ Each prints a link, good once and for 24 hours, by which the person chooses thei
 
 **Someone who leaves** is disabled, on the people page or with `lanting user disable bob`: they are signed out at once, cannot sign in, and their agents stop and do not start. Their scheduled tasks and webhooks do nothing meanwhile. Nothing is deleted, and `lanting user enable bob` lets them in again; their agents start when they are next used.
 
-**In front of it** there is still a proxy with a certificate, as a password must not cross a network in the clear, an office's neither; the gateway refuses to listen beyond loopback itself. Forward `dashboard_listen` only: `listen`, the port of the CLI, the agents and the channel adapters, asks for no login, so whoever has a shell on the gateway's host can do everything. Add the public address to `allowed_origins` in config.toml, in the line `lanting setup` wrote (a key is there once), and pass the `Host` header on:
+**In front of it** there is still a proxy with a certificate, as a password must not cross a network in the clear, an office's neither; the gateway refuses to listen beyond loopback itself. Forward `dashboard_listen` only: `listen`, the port of the CLI and the channel adapters, asks for no login, but lets only root and the host's administrators manage the gateway, besides the users you name (see [Who is trusted on the gateway's host](security.md#local-users)): they can do everything, link anyone's account included. Add the public address to `allowed_origins` in config.toml, in the line `lanting setup` wrote (a key is there once), and pass the `Host` header on:
 
 ```toml
 allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000", "https://lanting.example.com"]
@@ -104,6 +104,13 @@ lanting user add 0190a3c4-... --display-name "Bob"                         # int
 lanting user list                                                          # id, name, external id
 lanting user set-external-id <existing-id> ops@example.com                 # e.g. the single-user bootstrap user
 lanting user set-external-id <existing-id> --clear
+```
+
+When the proxy runs on the gateway's host, name the user it runs as, so that no other program there can set the header (see [Users of the host](configuration.md#local-access)):
+
+```toml
+[local_access]
+users = ["www-data"]
 ```
 
 Point the SSO proxy at `dashboard_listen`. Its `/api` is the same API as `listen`, under the same rule: the identity header is read only from an `allowed_proxies` peer, so with the proxy on the gateway host `allowed_proxies = ["127.0.0.1/32"]` covers it. Route the UI, `/api` and `/ws` through the SSO proxy, without unauthenticated paths: a path the proxy skips would pass through whatever header the client sent. The web chat's WebSocket is accepted from the page's own origin (its scheme and `Host`) or from one in `allowed_origins`, so have the proxy pass the `Host` header on (oauth2-proxy does by default, nginx with `proxy_set_header Host $host`), or list the dashboard's public origin there.

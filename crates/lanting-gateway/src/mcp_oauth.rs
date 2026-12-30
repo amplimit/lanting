@@ -13,7 +13,8 @@
 //! authorization server's metadata and the client, encrypted with
 //! `LANTING_AGE_KEY` as agent secrets are, bound to the server URL they were
 //! issued for. Tokens are refreshed before they expire; the agent's runtime
-//! gets only the access token, for its own servers at that URL.
+//! gets only the access token, for its own servers at that URL. Neither
+//! happens while the agent's policy has `can_use_mcp` off.
 //!
 //! The gateway makes these requests itself, to public addresses only, over
 //! https, and only for a server the agent's network policy lets it reach.
@@ -239,11 +240,13 @@ pub struct OAuthStatus {
 
 /// The servers of `policy` (the agent's, as resolved) whose OAuth tokens
 /// are used: the agent's `own`, remote, OAuth, at a host its network
-/// reaches and does not block. The operator's `[mcp]` is applied to the
-/// policy already.
+/// reaches and does not block. None with `can_use_mcp` off (issue #548):
+/// the runtime starts no server then, and what they were connected with
+/// stays for when it is on. The operator's `[mcp]` is applied to the policy
+/// already.
 pub fn served<'a>(policy: &'a Policy, own: &[String]) -> Vec<(&'a String, &'a McpServerConfig)> {
     let net = &policy.network_policy;
-    if policy.network_access().is_off() {
+    if !policy.permissions.can_use_mcp || policy.network_access().is_off() {
         return Vec::new();
     }
     policy
@@ -1266,7 +1269,8 @@ impl OAuthHttpClient for Http {
 }
 
 /// Every 15 seconds, refresh the due tokens of running agents, at most
-/// [`PARALLEL_REFRESHES`] agents at once, and send each its new ones.
+/// [`PARALLEL_REFRESHES`] agents at once, and send each its new ones; and
+/// give agents back the tokens withheld while `can_use_mcp` was off.
 pub async fn refresh_loop(
     secrets: crate::secrets::SecretStore,
     registry: crate::agent_registry::AgentRegistry,
@@ -1290,6 +1294,7 @@ pub async fn refresh_loop(
                 }
             })
             .await;
+        secrets.give_back(&registry).await;
     }
 }
 
@@ -1412,6 +1417,7 @@ mod tests {
             .keep_for_test(agent.id, "slow", url, "oauth-access-slow", 3500)
             .await;
         let mut policy = Policy::default();
+        policy.permissions.can_use_mcp = true;
         policy.permissions.can_access_network = true;
         policy.network_policy.egress_allowed = true;
         policy.mcp_servers = HashMap::from([(

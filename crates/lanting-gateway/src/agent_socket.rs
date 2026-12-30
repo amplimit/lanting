@@ -3019,13 +3019,11 @@ async fn run_schedule(
     };
     // The policy the tool was offered under, checked again per call.
     let policy = policy_resolver::for_session(&ctx.db, &agent, ctx.multi_user).await;
-    if !policy.permissions.can_schedule_cron {
-        return Err("this agent's policy does not allow scheduled tasks".into());
-    }
     let result = crate::schedule::run(
         &ctx.db,
         agent.owner_id,
         agent_id,
+        !policy.permissions.can_schedule_cron,
         call.conversation.as_deref(),
         call.chat.as_deref(),
         &call.input,

@@ -26,6 +26,7 @@ mod heartbeat;
 mod images;
 mod keyring;
 mod llm_proxy;
+mod local_access;
 mod login;
 mod mcp_oauth;
 mod metrics;
@@ -102,6 +103,9 @@ struct AppState {
     /// Header carrying the identity (`trust_header.header`) and whether its
     /// value may match an internal user id.
     pub identity: auth::IdentityHeader,
+    /// `[local_access]`: which users of this host may use the management API
+    /// without signing in. Hot-reloaded.
+    pub local_access: local_access::Handle,
     pub http: reqwest::Client,
     pub registry: AgentRegistry,
     /// Fires scheduled tasks; the API runs one now (issue #236).
@@ -220,12 +224,32 @@ fn main() -> anyhow::Result<()> {
         let args: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(i32::from(!web_fetch::convert_main(&args)));
     }
+    keep_memory_private();
     metrics::start();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("starting the async runtime")?
         .block_on(serve())
+}
+
+/// The gateway's memory holds keys: no core dump of it is written, whatever
+/// the unit it runs in says, and as root no process without privileges over
+/// it can be let into its `/proc`. Its own helpers, started by exec, are as
+/// they would be. A gateway that is not root stays dumpable: what it forks
+/// could not write its own `/proc/self` (`oom_score_adj`) before the exec.
+fn keep_memory_private() {
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `none` is valid for reads; the rest is integer arguments only.
+    unsafe {
+        libc::setrlimit(libc::RLIMIT_CORE, &raw const none);
+        if libc::geteuid() == 0 {
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+    }
 }
 
 #[allow(
@@ -312,6 +336,10 @@ async fn serve() -> anyhow::Result<()> {
     } else {
         None
     };
+    local_access::warn_open(
+        &cfg.local_access,
+        trusted_proxies.as_deref().map(Vec::as_slice),
+    );
 
     if let Some(parent) = cfg.db_path.parent()
         && !parent.as_os_str().is_empty()
@@ -604,6 +632,7 @@ async fn serve() -> anyhow::Result<()> {
         trusted_proxies,
         sign_ins: auth::SignIns::default(),
         identity,
+        local_access: reload_handles.local_access.clone(),
         http: http.clone(),
         registry: registry.clone(),
         cron_scheduler: cron_scheduler.clone(),
@@ -840,35 +869,7 @@ async fn serve() -> anyhow::Result<()> {
     let management = management();
     let dashboard = (!cfg.dashboard_listen.is_empty())
         .then(|| dashboard::router(management.clone(), state.clone()));
-    let app = management
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            dashboard::named_host,
-        ))
-        .route("/ws/chat/{agent_id}", get(api::webchat_ws::handler))
-        .route("/api/v1/channel", get(api::channel::handler))
-        .route("/api/v1/channel/files", post(api::channel::upload))
-        .route(
-            "/api/v1/channel/files/{agent}/{file}",
-            get(api::channel::file),
-        )
-        .route("/v1/llm/anthropic", post(api::llm::anthropic))
-        // Called from outside, often through a proxy under another name:
-        // not limited to this host's names (issue #236).
-        .route(
-            "/hooks/{id}",
-            post(api::webhooks::call).layer(axum::extract::DefaultBodyLimit::max(
-                api::webhooks::MAX_BODY_BYTES,
-            )),
-        )
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            dashboard::forwarded_prefix,
-        ))
-        .with_state(state)
-        .layer(TraceLayer::new_for_http().make_span_with(
-            dashboard::request_span as fn(&axum::extract::Request) -> tracing::Span,
-        ));
+    let app = host_port(management, state);
 
     let addr: SocketAddr = cfg.listen.parse().context("parsing listen address")?;
     let listener = TcpListener::bind(addr).await.context("binding listener")?;
@@ -885,7 +886,8 @@ async fn serve() -> anyhow::Result<()> {
             match TcpListener::bind(addr).await {
                 Ok(listener) => {
                     info!(%addr, "serving the dashboard");
-                    let service = dashboard.into_make_service_with_connect_info::<SocketAddr>();
+                    let service =
+                        dashboard.into_make_service_with_connect_info::<local_access::Connection>();
                     let stop = stop_signals(signals.clone(), 1);
                     Some(tokio::spawn(async move {
                         if let Err(e) = axum::serve(listener, service)
@@ -951,7 +953,7 @@ async fn serve() -> anyhow::Result<()> {
     };
     let serve = axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        app.into_make_service_with_connect_info::<local_access::Connection>(),
     )
     .with_graceful_shutdown(stop_signals(signals.clone(), 1));
     // A second signal stops waiting for open HTTP requests as well.
@@ -1006,6 +1008,43 @@ async fn serve() -> anyhow::Result<()> {
     packs_task.abort();
     let _ = packs_task.await;
     Ok(())
+}
+
+/// What `listen` serves. To the users of this host [`local_access::guard`]
+/// lets in: the management API, the web chat and the LLM test endpoint. To
+/// anyone who reaches it: `/healthz`, and what asks for a token or a secret
+/// of its own, the channel protocol and the webhooks. A route added before
+/// the guard is closed.
+fn host_port(management: Router<AppState>, state: AppState) -> Router {
+    management
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            dashboard::named_host,
+        ))
+        .route("/ws/chat/{agent_id}", get(api::webchat_ws::handler))
+        .route("/v1/llm/anthropic", post(api::llm::anthropic))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            local_access::guard,
+        ))
+        .merge(adapter_routes())
+        // Called from outside, often through a proxy under another name:
+        // not limited to this host's names (issue #236).
+        .route(
+            "/hooks/{id}",
+            post(api::webhooks::call).layer(axum::extract::DefaultBodyLimit::max(
+                api::webhooks::MAX_BODY_BYTES,
+            )),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            dashboard::forwarded_prefix,
+        ))
+        .layer(axum::middleware::from_fn(local_access::known_connection))
+        .with_state(state)
+        .layer(TraceLayer::new_for_http().make_span_with(
+            dashboard::request_span as fn(&axum::extract::Request) -> tracing::Span,
+        ))
 }
 
 /// What the adapters the gateway runs reach over its socket (issue #519):
