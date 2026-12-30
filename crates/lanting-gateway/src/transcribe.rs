@@ -264,6 +264,8 @@ pub async fn allowed_for(
 /// Transcribe audio `bytes` in `format` sent in to `agent` with `how`: a
 /// model is asked on the agent owner's credentials, within the agent's
 /// policy and budget, and an endpoint's use is counted as the agent's too.
+/// The policy is read once it is the audio's turn: turned off while it
+/// waited, it is not sent.
 pub async fn for_agent(
     gateway: Gateway<'_>,
     agent: &lanting_db::repo::agents::Agent,
@@ -271,15 +273,32 @@ pub async fn for_agent(
     bytes: Vec<u8>,
     format: &str,
 ) -> Result<String, String> {
-    let policy = crate::policy_resolver::for_session(gateway.db, agent, gateway.multi_user).await;
-    transcribe(
-        how,
-        gateway.http,
-        model_call(gateway, agent, &policy),
-        bytes,
-        format,
-    )
+    in_turn(async {
+        let (agent, policy) = as_now(gateway, agent.id).await?;
+        heard(
+            how,
+            gateway.http,
+            model_call(gateway, &agent, &policy),
+            bytes,
+            format,
+        )
+        .await
+    })
     .await
+}
+
+/// Agent `id` and its policy, as they are now: its own policy is kept in
+/// its row.
+async fn as_now(
+    gateway: Gateway<'_>,
+    id: lanting_core::AgentId,
+) -> Result<(lanting_db::repo::agents::Agent, lanting_core::Policy), String> {
+    let agent = lanting_db::repo::agents::find_by_id(gateway.db, id)
+        .await
+        .map_err(|e| format!("agent lookup failed: {e}"))?
+        .ok_or("the agent is gone")?;
+    let policy = crate::policy_resolver::for_session(gateway.db, &agent, gateway.multi_user).await;
+    Ok((agent, policy))
 }
 
 /// `transcribe` calls running at once across all agents: apart from the
@@ -331,7 +350,8 @@ pub struct Heard {
 /// `transcribe` for `agent`: the audio file at `path` of its workspace
 /// `workspace` transcribed with `how`, once its policy allows it, no other
 /// call of its owner's agents runs and one of the tool's turns is free;
-/// only then is the file read. Billed as [`for_agent`].
+/// only then is the file read, its policy looked at again. Billed as
+/// [`for_agent`].
 pub async fn run_tool(
     gateway: Gateway<'_>,
     agent: &lanting_db::repo::agents::Agent,
@@ -352,6 +372,10 @@ pub async fn run_tool(
         .acquire()
         .await
         .map_err(|e| format!("transcription is closed: {e}"))?;
+    let (agent, policy) = as_now(gateway, agent.id).await?;
+    if !policy.permissions.transcribes() {
+        return Err(OFF.into());
+    }
     let named = path.to_string();
     let (name, bytes) = tokio::task::spawn_blocking(move || {
         crate::outbox::named_file(&workspace, &named, MAX_AUDIO_BYTES as u64)
@@ -363,7 +387,7 @@ pub async fn run_tool(
     let text = heard(
         how,
         gateway.http,
-        model_call(gateway, agent, &policy),
+        model_call(gateway, &agent, &policy),
         bytes,
         format,
     )
@@ -434,22 +458,16 @@ pub struct ModelCall<'a> {
     pub transcribes: bool,
 }
 
-/// Transcribe `bytes`, audio in `format` sent in to an agent: the
-/// transcript, cut to [`MAX_TRANSCRIPT_CHARS`]; why not, for a log. At most
-/// four run at once; waiting counts within [`TIMEOUT`].
-pub async fn transcribe(
-    how: &Transcription,
-    http: &reqwest::Client,
-    call: ModelCall<'_>,
-    bytes: Vec<u8>,
-    format: &str,
-) -> Result<String, String> {
+/// What `work`, begun once one of four turns is free, transcribed: cut to
+/// [`MAX_TRANSCRIPT_CHARS`]; why not, for a log. Waiting counts within
+/// [`TIMEOUT`].
+async fn in_turn(work: impl Future<Output = Result<String, String>>) -> Result<String, String> {
     let work = async {
         let _turn = RUNNING
             .acquire()
             .await
             .map_err(|e| format!("transcription is closed: {e}"))?;
-        heard(how, http, call, bytes, format).await
+        work.await
     };
     let text = tokio::time::timeout(TIMEOUT, work)
         .await
@@ -502,7 +520,7 @@ pub async fn try_one(
     call: ModelCall<'_>,
     how: &Transcription,
 ) -> Result<String, String> {
-    match transcribe(how, http, call, tone(), "wav").await {
+    match in_turn(heard(how, http, call, tone(), "wav")).await {
         Err(why) if why == EMPTY => Ok(String::new()),
         other => other,
     }
@@ -796,6 +814,64 @@ mod tests {
         assert_eq!(audio_format("audio/mpeg", "song"), Some("mp3"));
         assert_eq!(audio_format("video/mp4", "clip.mp4"), None);
         assert_eq!(audio_format("application/pdf", "a.pdf"), None);
+    }
+
+    #[tokio::test]
+    async fn audio_waiting_when_transcription_is_turned_off_is_not_sent() {
+        let (state, owner) = crate::auth::tests::state_with(false).await;
+        let agent = lanting_db::repo::agents::create(
+            &state.db,
+            lanting_db::repo::agents::NewAgent {
+                owner_id: owner,
+                team_id: None,
+                name: "a",
+                config: serde_json::json!({}),
+            },
+        )
+        .await
+        .expect("agent");
+        // Where nothing answers: what is sent there says so.
+        let how = Transcription::Endpoint {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "whisper-1".into(),
+            api_key_env: "LANTING_TEST_NO_SUCH_KEY".into(),
+        };
+        let models = state.models.load();
+        let gateway = Gateway {
+            db: &state.db,
+            http: &state.http,
+            keyring: None,
+            llm: &state.llm,
+            models: &models,
+            multi_user: false,
+        };
+        let workspace = tempfile::tempdir().expect("tempdir");
+        std::fs::write(workspace.path().join("a.ogg"), b"OggS a voice").expect("audio");
+        let sent = for_agent(gateway, &agent, &how, b"OggS".to_vec(), "ogg").await;
+        assert!(sent.is_err_and(|why| why.contains("could not be reached")));
+
+        let every = RUNNING.acquire_many(4).await.expect("turns");
+        let every_tool = TOOL_RUNNING.acquire_many(2).await.expect("the tool's");
+        let turned_off = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            lanting_db::repo::agents::update_config(&state.db, agent.id, None, |_| {
+                Ok::<_, ()>(
+                    serde_json::json!({"policy": {"permissions": {"can_transcribe": false}}}),
+                )
+            })
+            .await
+            .expect("write")
+            .expect("taken");
+            drop(every);
+            drop(every_tool);
+        };
+        let (voice, tool, ()) = tokio::join!(
+            for_agent(gateway, &agent, &how, b"OggS".to_vec(), "ogg"),
+            run_tool(gateway, &agent, &how, workspace.path().into(), "a.ogg"),
+            turned_off,
+        );
+        assert_eq!(voice, Err(OFF.to_string()));
+        assert_eq!(tool.map(|heard| heard.text), Err(OFF.to_string()));
     }
 
     #[test]

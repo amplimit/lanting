@@ -143,6 +143,8 @@ const agentChat = {
     label: "attached files",
     remove: "remove {name}",
     removeTitle: "Remove it from the message (it stays in the agent's inbox/)",
+    transcribed: "Transcribed from {name}",
+    notTranscribed: "not transcribed",
   },
   editor: {
     label: "edit message",

@@ -140,6 +140,8 @@ const agentChat = {
     label: "附件",
     remove: "移除 {name}",
     removeTitle: "从消息中移除（文件仍保留在 Agent 的 inbox/ 中）",
+    transcribed: "转写自 {name}",
+    notTranscribed: "未转写",
   },
   editor: {
     label: "编辑消息",

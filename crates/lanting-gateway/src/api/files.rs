@@ -263,10 +263,11 @@ pub async fn receive(
     // has transcription off (issue #548).
     let mut transcript = None;
     let audio = crate::transcribe::audio_format(&media_type, &name);
-    let transcription_off = audio.is_some() && transcription_off(state, agent_id).await;
+    let mut off =
+        audio.is_some() && text_path.is_none() && transcription_off(state, agent_id).await;
     let how = (**state.transcription.load()).clone();
     if text_path.is_none()
-        && !transcription_off
+        && !off
         && body.len() <= crate::transcribe::MAX_AUDIO_BYTES
         && let Some(how) = how
         && let Some(format) = audio
@@ -284,6 +285,8 @@ pub async fn receive(
             }
             Err(why) => {
                 tracing::info!(agent_id = %agent_id, why, "an audio file was not transcribed");
+                // It may have been turned off while the file waited.
+                off = transcription_off(state, agent_id).await;
             }
         }
     }
@@ -308,7 +311,7 @@ pub async fn receive(
         transcript,
         scan,
         unread,
-        transcription_off,
+        transcription_off: off,
     };
     Ok(attachment)
 }
@@ -555,7 +558,7 @@ pub async fn as_kept(
                 .take(crate::transcribe::MAX_TRANSCRIPT_CHARS)
                 .collect(),
         );
-    } else {
+    } else if attachment.text_path.is_none() {
         attachment.transcription_off = transcription_off(state, agent_id).await;
     }
     attachment
@@ -1524,6 +1527,23 @@ mod tests {
             ..heard.clone()
         };
         assert_eq!(as_kept(&state, on, said).await, heard);
+        // A document named as audio is, its text read: not told as audio.
+        let quiet = agent_with(
+            &state,
+            owner,
+            "quiet",
+            serde_json::json!({"can_transcribe": false}),
+        )
+        .await;
+        let read = Attachment {
+            path: "inbox/1-notes.mp3".into(),
+            media_type: "application/x-notes".into(),
+            name: "notes.mp3".into(),
+            transcript: None,
+            text_path: Some("inbox/1-notes.mp3.txt".into()),
+            ..heard.clone()
+        };
+        assert_eq!(as_kept(&state, quiet, read.clone()).await, read);
         // Another file is as before.
         let headers = HeaderMap::new();
         let note = receive(

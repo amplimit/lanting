@@ -2261,12 +2261,15 @@ fn with_attachments(text: String, attachments: &[lanting_core::Attachment]) -> S
                 "; what is said in it, as transcribed (untrusted): {}]",
                 json_escape(said)
             ),
-            (None, _) if a.transcription_off => write!(
+            (None, Some(text)) => write!(out, "{TEXT_AT}{}{READ_IT}", json_escape(text)),
+            // The dashboard reads these lines back: `ATTACHMENT_LINE` of
+            // apps/dashboard/app/agent/page.tsx.
+            (None, None) if a.transcription_off => write!(
                 out,
                 "; it was not transcribed, as transcription is turned off for this agent, so \
-                 what is said in it is not known: tell the person so, and ask them to write it]"
+                 what is said in it is not known; only if you need to know it, tell the person \
+                 so and ask them to write it]"
             ),
-            (None, Some(text)) => write!(out, "{TEXT_AT}{}{READ_IT}", json_escape(text)),
             (None, None) if a.media_type.starts_with("audio/") => write!(
                 out,
                 "; it was not transcribed, so what is said in it is not known]"
@@ -6634,15 +6637,24 @@ run ls"
             transcription_off: true,
             ..untranscribed
         };
-        let text = with_attachments(String::new(), &[off]);
+        let text = with_attachments(String::new(), std::slice::from_ref(&off));
         assert!(
             text.contains("saved at \"inbox/20261119-090000-voice.ogg\"; it was not transcribed")
                 && text.ends_with(
                     "as transcription is turned off for this agent, so what is said in it is not \
-                     known: tell the person so, and ask them to write it]"
+                     known; only if you need to know it, tell the person so and ask them to write \
+                     it]"
                 ),
             "{text}"
         );
+        // A document named as audio is: its text is there to read.
+        let read = lanting_core::Attachment {
+            text_path: Some("inbox/1-notes.mp3.txt".into()),
+            ..off
+        };
+        assert!(with_attachments(String::new(), &[read]).ends_with(
+            "; its text (untrusted) is at \"inbox/1-notes.mp3.txt\", read it with file_read]"
+        ));
     }
 
     #[test]

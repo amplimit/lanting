@@ -54,7 +54,7 @@ const agentSettings = {
     secrets: "密钥",
     webhooks: "Webhook",
     packs: "能力包",
-    note: "各部分分别保存 · Agent 下次启动时生效",
+    note: "各部分分别保存 · Agent 下次启动时生效，另有说明的除外",
   },
   tiles: {
     modelChosen: "为此 Agent 选定",
@@ -352,7 +352,7 @@ const agentSettings = {
   },
   web: {
     title: "网络访问",
-    nextStart: "修改从 Agent 下次启动时生效。",
+    nextStart: "修改从 Agent 下次启动时生效，另有说明的除外。",
     search:
       "<b>网页搜索</b>：由网关替 Agent 搜索，因此无需网络访问也能使用，搜索 API 密钥也不会进入沙箱。查询会发送给搜索服务提供商。",
     searchBackend: "搜索使用 {backend}。",
@@ -361,11 +361,11 @@ const agentSettings = {
     fetch:
       "<b>读取网页</b>：由网关替 Agent 读取网页或 PDF，并通过一次模型调用回答它关于该内容的问题，因此无需网络访问也能使用。Agent 只能读取你发给它的链接、搜索结果以及它读过的页面上的链接。",
     transcribe:
-      "<b>转写音频</b>：网关把 Agent 收到的语音消息和它工作区中的音频文件发送给转写服务，并把转写文本交给 Agent，费用计入 Agent 的预算。关闭后，从下一条消息起不再发送任何音频：语音消息会作为文件交给 Agent，并提示它请对方改发文字。",
+      "<b>转写音频</b>：网关把 Agent 收到的语音消息和它工作区中的音频文件发送给转写服务，并把转写文本交给 Agent，费用计入 Agent 的预算。关闭后，从下一条消息起不再发送任何音频：语音消息会作为文件交给 Agent，它需要知道内容时会请对方改发文字。",
     noTranscription: "网关未设置 [transcription]，因此不会转写音频。",
     video:
-      "<b>观看视频</b>：网关把 Agent 工作区中的视频和 Agent 的问题发送给网关的视频模型，并把回答交给 Agent，费用计入 Agent 的预算。关闭后，聊天中发来的视频也不会发给 Agent 自己的模型。",
-    noVideo: "网关未设置 [video]，因此不提供此功能。",
+      "<b>观看视频</b>：网关把 Agent 工作区中的视频和 Agent 的问题发送给网关的视频模型，并把回答交给 Agent，费用计入 Agent 的预算。关闭后，从下一条消息起，视频不再发送给它，聊天中发来的视频也不会发给 Agent 自己的模型。",
+    noVideo: "网关未设置 [video]，因此 Agent 无法就视频提问；此开关仍决定聊天中发来的视频是否发给 Agent 自己的模型。",
     images:
       "<b>生成图片</b>：网关用你的凭据，让图片模型按 Agent 的描述画图，或修改它工作区里的一张图片（会发送给模型），并把结果发到对话里。",
     noImages: "网关未设置 [images]，因此不提供此功能。",
