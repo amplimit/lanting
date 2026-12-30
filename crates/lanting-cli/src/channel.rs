@@ -63,6 +63,9 @@ use crate::{pack, progress};
 
 /// The template unit of every kind's adapter, as this Lanting ships it.
 const TEMPLATE: &str = include_str!("../../../contrib/systemd/lanting-channel@.service");
+/// Of [`TEMPLATE`], what keeps an adapter off this host's loopback.
+const LOOPBACK_DENIED: &str = "IPAddressDeny=localhost\n";
+const LOOPBACK_ALLOWED: &str = "IPAddressAllow=127.0.0.53 127.0.0.54\n";
 
 /// The version of managed mode this Lanting speaks, as an adapter's
 /// `--capabilities` says it under `managed`.
@@ -203,6 +206,63 @@ impl Machine {
 
     fn template(&self, kind: &str) -> PathBuf {
         self.at(TEMPLATE_DIR).join(template_name(kind))
+    }
+
+    /// [`TEMPLATE`] as `kind`'s adapter can run on this machine: let to the
+    /// resolver on loopback that `/etc/resolv.conf` names, and to all of
+    /// loopback where a drop-in of its unit has it use something there.
+    fn template_text(&self, kind: &str) -> String {
+        if self.uses_loopback(kind) {
+            return TEMPLATE
+                .replace(
+                    LOOPBACK_DENIED,
+                    "# Not denied here: a drop-in of this unit may name a loopback address.\n",
+                )
+                .replace(LOOPBACK_ALLOWED, "");
+        }
+        let conf = std::fs::read_to_string(self.at("/etc/resolv.conf")).unwrap_or_default();
+        let mut allowed = LOOPBACK_ALLOWED.trim_end().to_string();
+        for ip in loopback_resolvers(&conf) {
+            let ip = ip.to_string();
+            if !allowed.split([' ', '=']).any(|known| known == ip) {
+                allowed.push(' ');
+                allowed.push_str(&ip);
+            }
+        }
+        allowed.push('\n');
+        TEMPLATE.replace(LOOPBACK_ALLOWED, &allowed)
+    }
+
+    /// Whether a drop-in of `kind`'s template, or of an instance of it, names
+    /// a loopback address, or a file of settings that could.
+    fn uses_loopback(&self, kind: &str) -> bool {
+        let template = format!("{}@", adapter_name(kind));
+        [
+            "/etc/systemd/system",
+            "/run/systemd/system",
+            "/usr/local/lib/systemd/system",
+        ]
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(self.at(dir)).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            // systemd reads those of a name's prefixes, up to a `-`, too.
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".service.d"))
+                .is_some_and(|unit| {
+                    unit.starts_with(&template)
+                        || (unit.ends_with('-') && template.starts_with(unit))
+                })
+        })
+        .filter_map(|entry| std::fs::read_dir(entry.path()).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "conf"))
+        // One that cannot be read may name one.
+        .any(|entry| std::fs::read_to_string(entry.path()).map_or(true, |t| names_loopback(&t)))
     }
 
     fn record_path(&self, kind: &str) -> PathBuf {
@@ -606,9 +666,10 @@ impl Machine {
             Ok(before) => before,
             Err(e) => return Err(put_back_binary(error(e))),
         };
-        let template_changed = template && before.as_deref() != Some(TEMPLATE);
+        let text = self.template_text(kind);
+        let template_changed = template && before.as_deref() != Some(text.as_str());
         if template_changed {
-            let written = write_whole(&path, TEMPLATE.as_bytes(), 0o644, 0o755)
+            let written = write_whole(&path, text.as_bytes(), 0o644, 0o755)
                 .and_then(|()| host.daemon_reload());
             if let Err(e) = written {
                 let why = put_back_binary(error(e));
@@ -965,6 +1026,33 @@ fn write_whole(path: &Path, bytes: &[u8], mode: u32, dir_mode: u32) -> anyhow::R
         let _ = std::fs::remove_file(&fresh);
     }
     written.with_context(|| format!("writing {}", path.display()))
+}
+
+/// Whether a line of the drop-in `text` that is not a comment names a
+/// loopback address or an `EnvironmentFile=`.
+fn names_loopback(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with(['#', ';']))
+        .any(|line| {
+            line.starts_with("EnvironmentFile")
+                || ["127.", "localhost", "::1"]
+                    .iter()
+                    .any(|address| line.contains(address))
+        })
+}
+
+/// The name servers on loopback in `conf`, `/etc/resolv.conf`'s text; with
+/// none at all, a resolver asks 127.0.0.1.
+fn loopback_resolvers(conf: &str) -> Vec<std::net::IpAddr> {
+    let servers: Vec<std::net::IpAddr> = conf
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("nameserver")?.trim().parse().ok())
+        .collect();
+    if servers.is_empty() {
+        return vec![std::net::Ipv4Addr::LOCALHOST.into()];
+    }
+    servers.into_iter().filter(|ip| ip.is_loopback()).collect()
 }
 
 /// Put the template `text` back at `path`; none, removed.
@@ -1637,6 +1725,55 @@ mod tests {
         assert_eq!(check_kind("lark").unwrap(), "lark");
     }
 
+    #[test]
+    fn the_template_denies_loopback_but_for_what_this_host_uses_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = machine_in(dir.path(), &[]);
+        let resolv = |text: &str| {
+            let path = machine.at("/etc/resolv.conf");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+            machine.template_text("telegram")
+        };
+        assert!(TEMPLATE.contains(LOOPBACK_DENIED) && TEMPLATE.contains(LOOPBACK_ALLOWED));
+        // systemd-resolved, and a resolver elsewhere.
+        for conf in ["nameserver 127.0.0.53\n", "# x\nnameserver 192.0.2.1\n"] {
+            assert_eq!(resolv(conf), TEMPLATE, "{conf}");
+        }
+        let dnsmasq = resolv("nameserver 127.0.0.1\nnameserver ::1\nnameserver 192.0.2.1\n");
+        assert!(dnsmasq.contains("IPAddressDeny=localhost\n"));
+        assert!(dnsmasq.contains("IPAddressAllow=127.0.0.53 127.0.0.54 127.0.0.1 ::1\n"));
+        assert!(resolv("").contains("127.0.0.54 127.0.0.1\n"));
+
+        resolv("nameserver 127.0.0.53\n");
+        let drop_in = |unit: &str, text: &str| {
+            let dir = machine.at(&format!("/etc/systemd/system/{unit}.service.d"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("override.conf"), text).unwrap();
+        };
+        // Another unit's, and one that names nothing there.
+        drop_in(
+            "lanting-channel-lark@",
+            "Environment=X=http://localhost:1\n",
+        );
+        drop_in("lanting-channel-telegram@", "# 127.0.0.1\nMemoryMax=1G\n");
+        assert_eq!(machine.template_text("telegram"), TEMPLATE);
+        for (unit, text) in [
+            (
+                "lanting-channel-telegram@",
+                "[Service]\nEnvironment=HTTPS_PROXY=http://127.0.0.1:7890\n",
+            ),
+            ("lanting-channel-telegram@a", "EnvironmentFile=/etc/x\n"),
+            ("lanting-channel-", "Environment=ALL_PROXY=http://[::1]:1\n"),
+        ] {
+            drop_in(unit, text);
+            let text = machine.template_text("telegram");
+            assert!(!text.contains("\nIPAddress"), "{unit}");
+            drop_in(unit, "");
+        }
+        assert_eq!(machine.template_text("telegram"), TEMPLATE);
+    }
+
     #[tokio::test]
     async fn an_adapter_from_a_file_needs_the_flag_and_is_installed_with_its_template() {
         let dir = tempfile::tempdir().unwrap();
@@ -1669,7 +1806,10 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o7777, 0o755);
         let template = machine.template("telegram");
-        assert_eq!(std::fs::read_to_string(&template).unwrap(), TEMPLATE);
+        assert_eq!(
+            std::fs::read_to_string(&template).unwrap(),
+            machine.template_text("telegram")
+        );
         assert_eq!(
             std::fs::metadata(&template).unwrap().permissions().mode() & 0o777,
             0o644
@@ -2148,7 +2288,7 @@ mod tests {
         templates(&machine, &fake).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(machine.template("lark")).unwrap(),
-            TEMPLATE
+            machine.template_text("lark")
         );
         assert_eq!(*fake.restarted.borrow(), vec![unit]);
     }

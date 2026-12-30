@@ -31,8 +31,9 @@ export LANTING_AGE_KEY="your-secret-passphrase"
 # Start the gateway and keep it running
 lanting start
 
-# In another shell: add your LLM credential (encrypted at rest).
-# `credential add` talks to the running gateway.
+# In another shell, as root or an administrator (the group sudo or wheel):
+# add your LLM credential (encrypted at rest). `credential add` talks to the
+# running gateway, which refuses other users of the host.
 lanting credential add anthropic sk-ant-...
 
 # The models agents may use, as provider:model; the first one added is the

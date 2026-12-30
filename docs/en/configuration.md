@@ -11,7 +11,26 @@ db_path = "~/.local/share/lanting/lanting.db"
 
 Memory, skills and past chats are searched by keyword. `[embedding]`, which earlier releases read for vector search, is ignored since v0.3.3: a config that still has it starts, with a warning, and the section can be removed.
 
-Config edits are picked up live: `allowed_origins`, `dashboard_urls`, `[llm] default_model`, `[[llm.models]]`, `[channels]` and `[[bindings]]` apply in place, while every other change (`listen`, `db_path`, paths, ...) is logged as needing a `lanting gateway restart` to apply — the gateway never restarts itself. Of `[channels]`, who may reach a bot (`dm_policy`, `allow_from`, `group_policy`, `allow_groups`, `admins`, `bot_username`) applies to its next message. An account added can connect at once; an account dropped, or given another `adapter_token_ref`, has its adapter's session closed and what was kept for it (replies waiting for the adapter to resume) dropped, so the adapter connects again and is let in by the new token or refused. A change to `[[bindings]]` routes the next message, and lets the agent bound now send, with no session closed. `[workspace] browse`, `[tasks] enabled`, `[channel_texts]`, `[transcription]`, `[video]`, `[attachments]` and `[agents] memory_total_mb` and `memory_reserve_mb` apply in place too. Per-agent resource limits come from the agent's role policy, not a global config block; `[agents]` caps the memory of all agents together.
+Config edits are picked up live: `allowed_origins`, `dashboard_urls`, `[local_access]`, `[llm] default_model`, `[[llm.models]]`, `[channels]` and `[[bindings]]` apply in place, while every other change (`listen`, `db_path`, paths, ...) is logged as needing a `lanting gateway restart` to apply — the gateway never restarts itself. Of `[channels]`, who may reach a bot (`dm_policy`, `allow_from`, `group_policy`, `allow_groups`, `admins`, `bot_username`) applies to its next message. An account added can connect at once; an account dropped, or given another `adapter_token_ref`, has its adapter's session closed and what was kept for it (replies waiting for the adapter to resume) dropped, so the adapter connects again and is let in by the new token or refused. A change to `[[bindings]]` routes the next message, and lets the agent bound now send, with no session closed. `[workspace] browse`, `[tasks] enabled`, `[channel_texts]`, `[transcription]`, `[video]`, `[attachments]` and `[agents] memory_total_mb` and `memory_reserve_mb` apply in place too. Per-agent resource limits come from the agent's role policy, not a global config block; `[agents]` caps the memory of all agents together.
+
+<a id="local-access"></a>
+## Users of the host
+
+Without signing in, root, the user the gateway runs as and members of the groups `sudo` and `wheel` use the management API and the dashboard from the gateway's host (see [Who is trusted on the gateway's host](security.md#local-users)). `[local_access]` lets in others, by name or uid:
+
+```toml
+[local_access]
+users = ["www-data", "ada"]   # a reverse proxy's user, a colleague's
+```
+
+It applies in place, and can stand at the end of the file. A user named here can do everything the operator can, so never name an adapter's. You need it for:
+
+- a **reverse proxy on this host with `trust_header`**: the user it runs as (nginx: `www-data` on Debian and Ubuntu, `nginx` on others; Caddy: `caddy`; `ps -o user= -C nginx` tells). It works without, but then other users of the host may set the identity header too, and the gateway warns as it starts. Once `users` names someone, only those named are taken for the proxy;
+- a **reverse proxy to the dashboard with no login of Lanting's**, one that asks for a password itself, say. Turning on [Lanting's login](accounts.md#accounts) instead needs no entry;
+- **people who are not administrators of the host** and use `lanting`, `curl` or an SSH tunnel to the dashboard with the login off;
+- a **gateway in a container** that a program outside it reaches over the container's network namespace: its user shows as uid 65534, `nobody`. An LXD proxy device connects as the container's root and needs no entry.
+
+`"*"` lets in every user of the host, the adapters' too, as before 0.4.6: only for a host where nothing handles strangers' input, or where the kernel does not tell the gateway whose a connection is.
 
 ## Agents' memory
 

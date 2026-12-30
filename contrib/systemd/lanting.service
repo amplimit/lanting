@@ -55,6 +55,8 @@ RestartSec=5
 # gateway: without this, systemd stops the whole unit when one is
 # (OOMPolicy=stop is the default for services).
 OOMPolicy=continue
+# Its memory holds the keys: no core dump of it, nor of an agent.
+LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target

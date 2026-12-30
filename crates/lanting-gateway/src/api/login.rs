@@ -1247,6 +1247,7 @@ mod tests {
     impl Page {
         async fn send(&self, method: Method, path: &str, body: Value, origin: &str) -> Answer {
             let mut request = Request::builder()
+                .extension(crate::local_access::Owner::User(0))
                 .method(method)
                 .uri(path)
                 .header(header::HOST, "127.0.0.1:3000")
@@ -1525,6 +1526,7 @@ mod tests {
         forwarded: Option<&str>,
     ) -> StatusCode {
         let mut request = Request::builder()
+            .extension(crate::local_access::Owner::User(0))
             .method(Method::POST)
             .uri(path)
             .header(header::HOST, "127.0.0.1:3000")
@@ -1787,6 +1789,7 @@ mod tests {
         body: Value,
     ) -> Answer {
         let mut request = Request::builder()
+            .extension(crate::local_access::Owner::User(0))
             .method(method)
             .uri(path)
             .header(header::HOST, host)

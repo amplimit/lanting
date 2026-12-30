@@ -12,7 +12,26 @@ db_path = "~/.local/share/lanting/lanting.db"
 
 记忆、技能和过去的聊天都按关键词搜索。早期版本用于向量搜索的 `[embedding]` 自 v0.3.3 起被忽略：仍包含它的配置可以启动，但会给出警告，该段可以删除。
 
-配置修改会实时生效：`allowed_origins`、`dashboard_urls`、`[llm] default_model`、`[[llm.models]]`、`[channels]` 和 `[[bindings]]` 就地应用，其他修改（`listen`、`db_path`、各种路径等）会记录为需要 `lanting gateway restart` 才能生效——网关从不自行重启。在 `[channels]` 中，谁可以联系机器人（`dm_policy`、`allow_from`、`group_policy`、`allow_groups`、`admins`、`bot_username`）对下一条消息生效。新增的账户可以立即接入；移除的账户，或修改了 `adapter_token_ref` 的账户，其适配器的会话会被关闭，为它保留的内容（等适配器恢复时补发的回复）也会丢弃，于是适配器重新连接，凭新的令牌接入或被拒绝。修改 `[[bindings]]` 后，下一条消息就按新的绑定路由，新绑定的 Agent 也可以发送消息，不会关闭任何会话。`[workspace] browse`、`[tasks] enabled`、`[channel_texts]`、`[transcription]`、`[video]`、`[attachments]` 以及 `[agents]` 的 `memory_total_mb` 和 `memory_reserve_mb` 也会就地应用。每个 Agent 的资源限制来自 Agent 的角色策略，而不是全局配置块；`[agents]` 为所有 Agent 的内存设一个总上限。
+配置修改会实时生效：`allowed_origins`、`dashboard_urls`、`[local_access]`、`[llm] default_model`、`[[llm.models]]`、`[channels]` 和 `[[bindings]]` 就地应用，其他修改（`listen`、`db_path`、各种路径等）会记录为需要 `lanting gateway restart` 才能生效——网关从不自行重启。在 `[channels]` 中，谁可以联系机器人（`dm_policy`、`allow_from`、`group_policy`、`allow_groups`、`admins`、`bot_username`）对下一条消息生效。新增的账户可以立即接入；移除的账户，或修改了 `adapter_token_ref` 的账户，其适配器的会话会被关闭，为它保留的内容（等适配器恢复时补发的回复）也会丢弃，于是适配器重新连接，凭新的令牌接入或被拒绝。修改 `[[bindings]]` 后，下一条消息就按新的绑定路由，新绑定的 Agent 也可以发送消息，不会关闭任何会话。`[workspace] browse`、`[tasks] enabled`、`[channel_texts]`、`[transcription]`、`[video]`、`[attachments]` 以及 `[agents]` 的 `memory_total_mb` 和 `memory_reserve_mb` 也会就地应用。每个 Agent 的资源限制来自 Agent 的角色策略，而不是全局配置块；`[agents]` 为所有 Agent 的内存设一个总上限。
+
+<a id="local-access"></a>
+## 主机上的用户
+
+在网关主机上，root、网关运行所用的用户以及 `sudo` 和 `wheel` 组的成员无需登录就能使用管理 API 和 Dashboard（见[网关主机上信任谁](security.md#local-users)）。`[local_access]` 可以按用户名或 uid 再放行其他用户：
+
+```toml
+[local_access]
+users = ["www-data", "ada"]   # 反向代理的用户、一位同事的用户
+```
+
+它就地生效，可以写在文件末尾。列在这里的用户能做运维者能做的一切，所以绝不要列适配器的用户。以下情况需要它：
+
+- **本机上的反向代理配合 `trust_header`**：写代理运行所用的用户（nginx：Debian 和 Ubuntu 上是 `www-data`，其他发行版是 `nginx`；Caddy：`caddy`；可用 `ps -o user= -C nginx` 查看）。不写也能工作，但主机上的其他用户也能设置身份头，网关启动时会发出警告。一旦 `users` 列出了用户，就只有列出的才会被当作代理；
+- **反向代理指向没有开启兰亭登录的 Dashboard**，例如由代理自己要求密码。改为开启[兰亭的登录](accounts.md#accounts)则不需要写；
+- **不是主机管理员的人**，在登录关闭时使用 `lanting`、`curl` 或到 Dashboard 的 SSH 隧道；
+- **容器里的网关**，由容器外的程序进入容器的网络命名空间来访问：它的用户显示为 uid 65534，即 `nobody`。LXD 的 proxy 设备以容器的 root 身份连接，不需要写。
+
+`"*"` 放行主机上的所有用户，包括适配器的用户，与 0.4.6 之前相同：只用于没有任何程序处理陌生人输入的主机，或内核无法告诉网关连接属于谁的情况。
 
 <a id="agents-memory"></a>
 ## Agent 的内存

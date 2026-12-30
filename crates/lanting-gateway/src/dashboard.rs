@@ -70,6 +70,11 @@ fn serving<E: Embed + 'static>(api: Router<AppState>, state: AppState) -> Router
         .nest("/api", api.fallback(|| async { StatusCode::NOT_FOUND }))
         .route("/ws/chat/{agent_id}", get(crate::api::webchat_ws::handler))
         .fallback(serve::<E>)
+        // Where the login asks nobody to sign in.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::local_access::guard,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::login::guard,
@@ -79,6 +84,7 @@ fn serving<E: Embed + 'static>(api: Router<AppState>, state: AppState) -> Router
             state.clone(),
             forwarded_prefix,
         ))
+        .layer(middleware::from_fn(crate::local_access::known_connection))
         .layer(Extension(SameOrigin))
         .with_state(state)
         .layer(
@@ -483,6 +489,7 @@ mod tests {
             let app = app.clone();
             async move {
                 let mut request = Request::builder()
+                    .extension(crate::local_access::Owner::User(0))
                     .uri(path)
                     .header(header::HOST, "127.0.0.1:3000");
                 if let Some(prefix) = prefix {
@@ -584,6 +591,7 @@ mod tests {
             .route("/away", get(|| async { Redirect::to("/agent?id=1") }));
         let call = |app: Router, path: &'static str, peer: [u8; 4]| async move {
             let mut request = Request::builder()
+                .extension(crate::local_access::Owner::User(0))
                 .uri(path)
                 .header(header::HOST, "127.0.0.1:3000")
                 .header(&PREFIX, "/schen")
@@ -692,6 +700,7 @@ mod tests {
             let app = app.clone();
             async move {
                 let mut request = Request::builder()
+                    .extension(crate::local_access::Owner::User(0))
                     .uri(path)
                     .header(header::HOST, "127.0.0.1:3000");
                 if let Some(prefix) = prefix {
@@ -757,6 +766,7 @@ mod tests {
 
         let call = |app: Router, host: &'static str| async move {
             let request = Request::builder()
+                .extension(crate::local_access::Owner::User(0))
                 .uri("/api/healthz")
                 .header(header::HOST, host)
                 .body(Body::empty())

@@ -73,6 +73,11 @@ pub const RULES: &[ReloadRule] = &[
         prefix: "dashboard_urls",
         kind: ReloadKind::Hot,
     },
+    // Read for each request from this host.
+    ReloadRule {
+        prefix: "local_access",
+        kind: ReloadKind::Hot,
+    },
     // New config fields default to "restart required". `[channels]` and
     // `[[bindings]]` are hot (issues #273, #519): the tables are swapped
     // whole, and the session of an account dropped or given another
@@ -265,6 +270,8 @@ pub struct ReloadHandles {
     pub allowed_origins: Arc<ArcSwap<Vec<String>>>,
     /// `dashboard_urls`.
     pub dashboard_urls: Arc<ArcSwap<Vec<String>>>,
+    /// `[local_access]`.
+    pub local_access: crate::local_access::Handle,
     pub models: Arc<ArcSwap<crate::model_catalog::ModelCatalog>>,
     /// `[workspace] browse`.
     pub workspace_browse: Arc<std::sync::atomic::AtomicBool>,
@@ -302,6 +309,7 @@ impl ReloadHandles {
         Self {
             allowed_origins: Arc::new(ArcSwap::from_pointee(cfg.allowed_origins.clone())),
             dashboard_urls: Arc::new(ArcSwap::from_pointee(cfg.dashboard_urls.clone())),
+            local_access: Arc::new(ArcSwap::from_pointee(cfg.local_access.clone())),
             models: Arc::new(ArcSwap::from_pointee(cfg.llm.catalog())),
             workspace_browse: Arc::new(std::sync::atomic::AtomicBool::new(cfg.workspace.browse)),
             tasks_enabled: Arc::new(std::sync::atomic::AtomicBool::new(cfg.tasks.enabled)),
@@ -360,6 +368,12 @@ impl ReloadHandles {
                 info!(
                     new_count = new.allowed_origins.len(),
                     "hot-reloaded allowed_origins"
+                );
+            } else if path.starts_with("local_access") {
+                self.local_access.store(Arc::new(new.local_access.clone()));
+                info!(
+                    users = ?new.local_access.users,
+                    "hot-reloaded which users of this host may use the management API"
                 );
             } else if path.starts_with("dashboard_urls") {
                 self.dashboard_urls

@@ -721,6 +721,7 @@ pub(crate) mod tests {
             trusted_proxies: trust.then(|| Arc::new(trusted_proxies(&[]).expect("loopback"))),
             sign_ins: SignIns::default(),
             identity: IdentityHeader::from_config(&TrustHeaderConfig::default()).expect("default"),
+            local_access: Arc::default(),
             http: reqwest::Client::new(),
             registry,
             cron_scheduler,

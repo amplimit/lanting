@@ -49,6 +49,13 @@ UMask=0077
 # /run/lanting/channel.sock, which it may connect to though /run is read-only
 # here: connecting needs write permission on the socket only.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Nothing else that listens on this host's loopback, but systemd-resolved's
+# DNS. `lanting channel install` and `lanting update` write here what this
+# host needs: the addresses of another resolver /etc/resolv.conf has on
+# loopback, and no IPAddressDeny= where a drop-in of this unit names a
+# loopback address (a local proxy or Bot API server) or an EnvironmentFile=.
+IPAddressDeny=localhost
+IPAddressAllow=127.0.0.53 127.0.0.54
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -74,3 +81,5 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 MemoryMax=512M
 TasksMax=128
+# Its memory holds the chat app's secrets.
+LimitCORE=0

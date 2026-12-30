@@ -88,6 +88,14 @@ header = "X-User-ID"
 # Unset: true for X-User-ID, false for any other header. Only enable it
 # for another header if users cannot choose their own names at the SSO.
 # match_user_id = true
+
+# Who on this host may use the management API without signing in, besides
+# root, the gateway's own user and members of the groups sudo and wheel.
+# With trust_header and a proxy on this host, name the user it runs as:
+# until then other programs here may send the identity header too. Never a
+# chat app adapter's user.
+# [local_access]
+# users = ["www-data"]
 "#,
             listen = self.listen,
             db = db.display().to_string(),

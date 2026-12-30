@@ -59,6 +59,11 @@ pub struct GatewayConfig {
     /// set by an upstream reverse proxy. Required for any non-loopback
     /// listen address; the startup guard refuses to bind otherwise.
     pub trust_header: TrustHeaderConfig,
+    /// `[local_access]`: which users of this host may use the management API
+    /// without signing in, besides root, the gateway's own user and the
+    /// host's administrators. Hot-reloaded.
+    #[serde(default)]
+    pub local_access: crate::local_access::LocalAccess,
     /// `[embedding]`, no longer used: search is by keyword only (issue
     /// #428). Still read, so a config that sets it starts, with a warning
     /// ([`Self::embedding_warning`]).
@@ -1283,6 +1288,7 @@ impl Default for GatewayConfig {
             dashboard_urls: Vec::new(),
             reload: ReloadConfig::default(),
             trust_header: TrustHeaderConfig::default(),
+            local_access: crate::local_access::LocalAccess::default(),
             embedding: None,
             extra_mounts: Vec::new(),
             tmpfs_mounts: Vec::new(),
