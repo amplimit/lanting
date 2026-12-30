@@ -9,6 +9,12 @@
 //! frame arrives. Each tick carries a gateway-assigned `run_id`; a result is
 //! accepted only for a run that is still pending, once.
 //!
+//! The jobs of an agent whose policy has `can_schedule_cron` off are held
+//! (issue #548): none is sent while it is off, and nothing of the jobs
+//! themselves says so, so they go on once it is on. Recurring ones move on
+//! to their next time as they come due; a one-shot stays due, and runs once
+//! then.
+//!
 //! Per-tick state is in-memory; long-lived state lives in `cron_jobs`
 //! (next_run_at, enabled) and `cron_runs` (history). Restarting the
 //! gateway resumes from whatever the DB says without losing schedule
@@ -107,6 +113,9 @@ pub struct CronScheduler {
 /// `deliver` of a job whose output goes to one conversation: this prefix
 /// and the conversation's channel id.
 pub const DELIVER_CONVERSATION: &str = "conversation:";
+
+/// Why an agent's jobs are held.
+pub const HELD: &str = "can_schedule_cron is off in the agent's policy";
 
 impl CronScheduler {
     pub fn new(
@@ -269,7 +278,14 @@ impl CronScheduler {
 
     async fn tick_once(&self) {
         let now = Utc::now();
-        let due = match cron::list_due(&self.db, now, TICK_BATCH_LIMIT).await {
+        let held = match self.hold(now).await {
+            Ok(held) => held,
+            Err(e) => {
+                warn!(error = %e, "could not read whose jobs are due");
+                return;
+            }
+        };
+        let due = match cron::list_due(&self.db, now, TICK_BATCH_LIMIT, &held).await {
             Ok(d) => d,
             Err(e) => {
                 warn!(error = %e, "list_due failed");
@@ -284,6 +300,35 @@ impl CronScheduler {
             let scheduler = self.clone();
             tokio::spawn(async move { scheduler.dispatch(job, now).await });
         }
+    }
+
+    /// The agents with jobs due at `now` that may not run, their recurring
+    /// ones moved on to their next time. Left out of the tick's batch as a
+    /// whole: one-shots waiting in it would keep other agents' jobs out.
+    async fn hold(&self, now: DateTime<Utc>) -> Result<Vec<AgentId>, DbError> {
+        let mut held = Vec::new();
+        for agent_id in cron::agents_due(&self.db, now).await? {
+            let agent = match lanting_db::repo::agents::find_by_id(&self.db, agent_id).await {
+                Ok(Some(agent)) => agent,
+                Ok(None) => continue,
+                Err(e) => {
+                    warn!(%agent_id, error = %e, "could not read whose jobs are due; not run in this tick");
+                    held.push(agent_id);
+                    continue;
+                }
+            };
+            let policy =
+                crate::policy_resolver::for_session(&self.db, &agent, self.multi_user).await;
+            if policy.permissions.can_schedule_cron {
+                continue;
+            }
+            debug!(%agent_id, "scheduled jobs held (can_schedule_cron=false)");
+            held.push(agent_id);
+            if let Err(e) = cron::skip_due(&self.db, agent_id, now).await {
+                warn!(%agent_id, error = %e, "could not move held jobs on to their next time");
+            }
+        }
+        Ok(held)
     }
 
     /// Fire one due job. `tick_at` is when the tick that found it due
@@ -1180,6 +1225,114 @@ mod tests {
             "and is done, not paused: {:?}",
             done.schedule
         );
+    }
+
+    #[tokio::test]
+    async fn jobs_are_held_while_the_policy_does_not_let_the_agent_schedule() {
+        use lanting_db::repo::agents::{NewAgent, create as create_agent, update_config};
+        let pool = lanting_db::connect_in_memory().await.expect("db");
+        let owner = lanting_db::repo::users::ensure_default(&pool)
+            .await
+            .expect("owner")
+            .id;
+        let config =
+            |on: bool| serde_json::json!({"policy": {"permissions": {"can_schedule_cron": on}}});
+        let s = make_scheduler(pool.clone());
+        let connect = async |on: bool| {
+            let new = NewAgent {
+                owner_id: owner,
+                team_id: None,
+                name: "a",
+                config: config(on),
+            };
+            let id = create_agent(&pool, new).await.expect("agent").id;
+            s.registry
+                .register(lanting_spawner::AgentHandle::new(id, 1))
+                .await;
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            s.registry.attach(id, tx).await.expect("attach");
+            (id, rx)
+        };
+        let hour_ago = Utc::now() - chrono::Duration::hours(1);
+        let once = Schedule::At { instant: hour_ago };
+        let job = async |agent_id: AgentId, name: &str, schedule: &Schedule| {
+            let new = cron::NewCronJob {
+                chat: None,
+                agent_id,
+                name,
+                prompt: name,
+                schedule,
+                next_run_at: hour_ago,
+                wake_check: None,
+                deliver: "local",
+                enabled_toolsets: &[],
+            };
+            cron::create(&pool, new).await.expect("job").id
+        };
+        let find = async |id: CronJobId| {
+            cron::find_by_id(&pool, id)
+                .await
+                .expect("find")
+                .expect("job")
+        };
+        // What an agent was sent, until nothing comes for a while.
+        async fn sent(rx: &mut tokio::sync::mpsc::Receiver<GatewayToAgent>) -> Vec<String> {
+            let mut prompts = Vec::new();
+            while let Ok(Some(frame)) = timeout(Duration::from_millis(400), rx.recv()).await {
+                let GatewayToAgent::CronTick(tick) = frame else {
+                    panic!("a cron tick");
+                };
+                prompts.push(tick.prompt);
+            }
+            prompts.sort();
+            prompts
+        }
+
+        let (held, mut held_rx) = connect(false).await;
+        let every = job(held, "every", &Schedule::Interval { seconds: 1 }).await;
+        let reminder = job(held, "reminder", &once).await;
+        let paused = job(held, "paused", &Schedule::Interval { seconds: 1 }).await;
+        cron::set_enabled(&pool, paused, false)
+            .await
+            .expect("pause");
+        // More held one-shots than one tick takes, due as long as another
+        // agent's job.
+        let (crowd, _crowd_rx) = connect(false).await;
+        for _ in 0..TICK_BATCH_LIMIT {
+            job(crowd, "waiting", &once).await;
+        }
+        let (free, mut free_rx) = connect(true).await;
+        job(free, "free", &once).await;
+
+        for _ in 0..2 {
+            s.tick_once().await;
+        }
+        assert_eq!(sent(&mut free_rx).await, ["free"], "others go on");
+        assert!(sent(&mut held_rx).await.is_empty(), "held");
+        assert!(find(every).await.next_run_at > hour_ago + chrono::Duration::minutes(59));
+        assert!(find(every).await.enabled && find(reminder).await.enabled);
+        assert!(!find(paused).await.enabled);
+        assert!(
+            cron::list_runs_for_job(&pool, every, 10)
+                .await
+                .expect("runs")
+                .is_empty()
+        );
+
+        let _ = update_config(&pool, held, None, |_| {
+            Ok::<_, std::convert::Infallible>(config(true))
+        })
+        .await
+        .expect("on");
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        s.tick_once().await;
+        assert_eq!(
+            sent(&mut held_rx).await,
+            ["every", "reminder"],
+            "each once, and not the paused one"
+        );
+        assert!(!find(reminder).await.enabled, "done");
+        assert!(!find(paused).await.enabled, "still paused");
     }
 
     #[tokio::test]

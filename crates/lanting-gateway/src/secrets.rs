@@ -1530,6 +1530,61 @@ mod tests {
         assert_eq!(secrets.mcp_tokens["slow"].access_token, "oauth-access-slow");
     }
 
+    /// A provider that refuses everything, and counts what it was asked.
+    #[derive(Default)]
+    struct Counted(std::sync::atomic::AtomicUsize);
+
+    impl rmcp::transport::auth::OAuthHttpClient for Counted {
+        fn execute(
+            &self,
+            _request: rmcp::transport::auth::OAuthHttpRequest,
+        ) -> rmcp::transport::auth::OAuthHttpClientFuture<'_> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err("no".into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn with_mcp_off_oauth_tokens_are_kept_but_neither_refreshed_nor_given() {
+        let db = lanting_db::connect_in_memory().await.expect("db");
+        let url = "https://mcp.example.com/mcp";
+        let config = |mcp: bool| {
+            json!({"policy": {
+                "permissions": {"can_use_mcp": mcp, "can_access_network": true},
+                "network_policy": {"egress_allowed": true, "egress_proxy": false},
+                "mcp_servers": {"s": {"url": url, "auth": {"type": "oauth"}}},
+            }})
+        };
+        let off = agent(&db, config(false)).await;
+        let provider = Arc::new(Counted::default());
+        let store = SecretStore::new(db.clone(), Some(KeyRing::from_passphrase("test-key")))
+            .with_oauth_http(provider.clone());
+        // Due: an hour's token issued 3500 s ago.
+        store
+            .oauth()
+            .keep_for_test(off.id, "s", url, "oauth-access", 3500)
+            .await;
+        let registry = AgentRegistry::new();
+        let wait = std::time::Duration::from_secs(5);
+        assert!(store.refresh_oauth(&registry, off.id, wait).await);
+        assert_eq!(provider.0.load(Ordering::Relaxed), 0, "not refreshed");
+        let policy = crate::policy_resolver::for_session(&db, &off, false).await;
+        let given = store.for_runtime(&off, &policy).await;
+        assert!(given.mcp_tokens.is_empty(), "not handed to the runtime");
+        assert!(store.oauth().status(off.id).await.contains_key("s"), "kept");
+
+        let Ok(on) = lanting_db::repo::agents::update_config(&db, off.id, None, |_| {
+            Ok::<_, std::convert::Infallible>(config(true))
+        })
+        .await
+        .expect("on");
+        let policy = crate::policy_resolver::for_session(&db, &on, false).await;
+        let given = store.for_runtime(&on, &policy).await;
+        assert_eq!(given.mcp_tokens["s"].access_token, "oauth-access");
+        assert!(store.refresh_oauth(&registry, on.id, wait).await);
+        assert!(provider.0.load(Ordering::Relaxed) > 0, "refreshed again");
+    }
+
     #[tokio::test]
     async fn a_protected_runtime_holds_a_placeholder_for_an_oauth_token() {
         let db = lanting_db::connect_in_memory().await.expect("db");
@@ -1546,6 +1601,7 @@ mod tests {
         let store = SecretStore::new(db.clone(), Some(KeyRing::from_passphrase("test-key")))
             .with_egress_ca(Some("CA PEM".into()));
         let mut policy = lanting_core::Policy::default();
+        policy.permissions.can_use_mcp = true;
         policy.permissions.can_access_network = true;
         policy.network_policy.egress_allowed = true;
         policy.mcp_servers = HashMap::from([("notion".to_string(), server)]);
@@ -1656,6 +1712,7 @@ mod tests {
             ..Default::default()
         };
         let mut policy = lanting_core::Policy::default();
+        policy.permissions.can_use_mcp = true;
         policy.permissions.can_access_network = true;
         policy.network_policy.egress_allowed = true;
         policy.mcp_servers = HashMap::from([

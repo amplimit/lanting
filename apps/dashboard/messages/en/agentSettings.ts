@@ -93,6 +93,8 @@ const agentSettings = {
     next: "next",
     tasksInAll: "{name} · {count, plural, one {# task} other {# tasks}} in all",
     noneScheduled: "none scheduled",
+    held: "held",
+    heldWhy: "Scheduling is off in the agent's policy; no task runs.",
     schedulesWhenAsked: "The agent schedules tasks when you ask it to.",
   },
   ago: {
@@ -321,8 +323,10 @@ const agentSettings = {
     about:
       "Reminders and recurring jobs. Ask the agent in chat to create one, such as \"remind me at 17:00 to call Anna\" or \"every weekday at 9, summarise the news\".",
     none: "No scheduled tasks.",
+    held:
+      "These tasks are held, and none runs: <code>can_schedule_cron</code> is off in this agent's policy (its owner's role, or the agent's own). Once it is on they run again by themselves: recurring tasks at their next time, a one-time task whose time has passed once, right away. Paused tasks stay paused.",
     status:
-      "{state, select, next {next {time}} done {done} other {paused}}{last, select, failed {; last run failed: {error}} ran {; last run {lastTime}} other {}}",
+      "{state, select, next {next {time}} held {held, due {time}} done {done} other {paused}}{last, select, failed {; last run failed: {error}} ran {; last run {lastTime}} other {}}",
     runNowTitle: "run it now; a recurring task keeps its schedule, a one-shot is done",
     pause: "pause",
     resume: "resume",

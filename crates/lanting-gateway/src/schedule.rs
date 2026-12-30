@@ -76,11 +76,13 @@ pub fn spec() -> GatewayToolSpec {
 
 /// Run `schedule` for `agent`, owned by `owner`. `conversation` is where
 /// the call came from, and `chat` its chat; a task created there reports
-/// back to it.
+/// back to it. `held`: the agent's policy has `can_schedule_cron` off, so
+/// none of its tasks runs; they can be listed, paused and deleted.
 pub async fn run(
     db: &SqlitePool,
     owner: UserId,
     agent: AgentId,
+    held: bool,
     conversation: Option<&str>,
     chat: Option<&str>,
     input: &Value,
@@ -103,11 +105,18 @@ pub async fn run(
     if conversation.is_some_and(|c| c.starts_with(crate::agent_socket::WEBHOOK_CONVERSATION)) {
         return Err("scheduled tasks are not for a webhook's call".into());
     }
+    if held && matches!(action, "create" | "resume") {
+        return Err(format!(
+            "{}: its tasks are held, and none can be created or resumed until whoever sets the \
+             policy turns it on",
+            crate::cron::HELD
+        ));
+    }
     let scope = Scope::of(conversation);
     let _change = CHANGES.lock().await;
     match action {
         "create" => create(db, owner, agent, conversation, chat, input).await,
-        "list" => list(db, owner, agent, &scope).await,
+        "list" => list(db, owner, agent, held, &scope).await,
         "pause" | "resume" => {
             let job = own_job(db, agent, &scope, input).await?;
             let enabled = action == "resume";
@@ -405,6 +414,7 @@ async fn list(
     db: &SqlitePool,
     owner: UserId,
     agent: AgentId,
+    held: bool,
     scope: &Scope,
 ) -> Result<String, String> {
     let jobs: Vec<cron::CronJob> = cron::list_for_agent(db, agent)
@@ -419,6 +429,13 @@ async fn list(
     let zone_name = crate::timezone::for_user(db, owner).await;
     let tz = zone(&zone_name);
     let mut out = format!("Scheduled tasks (times in {zone_name}):\n");
+    if held {
+        out.push_str(&format!(
+            "They are held, none runs: {}. Once whoever sets the policy turns it on, those not \
+             paused run again by themselves.\n",
+            crate::cron::HELD
+        ));
+    }
     for job in jobs {
         let last = cron::list_runs_for_job(db, job.id, 1)
             .await
@@ -438,7 +455,8 @@ async fn list(
             job.name,
             crate::cron::describe_schedule(&job.schedule),
             if job.enabled {
-                format!("next {}", tz.format(job.next_run_at, "%a %m-%d %H:%M"))
+                let due = if held { "held, due" } else { "next" };
+                format!("{due} {}", tz.format(job.next_run_at, "%a %m-%d %H:%M"))
             } else if done(&job) {
                 "done".to_string()
             } else {
@@ -519,6 +537,7 @@ mod tests {
             &db,
             owner,
             agent,
+            false,
             HERE,
             None,
             &create(json!({"name": "news", "every": "daily 08:00"})),
@@ -531,9 +550,17 @@ mod tests {
         let id = job.id.to_string();
         let act = |action: &str| json!({"action": action, "id": id});
 
-        let listed = run(&db, owner, agent, HERE, None, &json!({"action": "list"}))
-            .await
-            .unwrap();
+        let listed = run(
+            &db,
+            owner,
+            agent,
+            false,
+            HERE,
+            None,
+            &json!({"action": "list"}),
+        )
+        .await
+        .unwrap();
         assert!(
             listed.contains("\"news\"") && listed.contains("next "),
             "{listed}"
@@ -542,6 +569,7 @@ mod tests {
             &db,
             owner,
             agent,
+            false,
             ELSEWHERE,
             None,
             &json!({"action": "list"}),
@@ -553,18 +581,18 @@ mod tests {
             "another sender's conversation"
         );
         assert!(
-            run(&db, owner, agent, ELSEWHERE, None, &act("delete"))
+            run(&db, owner, agent, false, ELSEWHERE, None, &act("delete"))
                 .await
                 .is_err()
         );
         assert!(
-            run(&db, owner, agent, None, None, &act("pause"))
+            run(&db, owner, agent, false, None, None, &act("pause"))
                 .await
                 .is_err(),
             "a scheduled run cannot change tasks"
         );
 
-        run(&db, owner, agent, HERE, None, &act("pause"))
+        run(&db, owner, agent, false, HERE, None, &act("pause"))
             .await
             .unwrap();
         assert!(
@@ -574,10 +602,10 @@ mod tests {
                 .unwrap()
                 .enabled
         );
-        run(&db, owner, agent, HERE, None, &act("resume"))
+        run(&db, owner, agent, false, HERE, None, &act("resume"))
             .await
             .unwrap();
-        run(&db, owner, agent, CHAT, None, &act("delete"))
+        run(&db, owner, agent, false, CHAT, None, &act("delete"))
             .await
             .unwrap();
         assert!(cron::find_by_id(&db, job.id).await.unwrap().is_none());
@@ -597,7 +625,7 @@ mod tests {
             json!({"in_minutes": 2.5}),
         ] {
             assert!(
-                run(&db, owner, agent, CHAT, None, &create(bad.clone()))
+                run(&db, owner, agent, false, CHAT, None, &create(bad.clone()))
                     .await
                     .is_err(),
                 "{bad}"
@@ -608,6 +636,7 @@ mod tests {
                 &db,
                 owner,
                 agent,
+                false,
                 None,
                 None,
                 &create(json!({"in_minutes": 30}))
@@ -620,6 +649,7 @@ mod tests {
             &db,
             owner,
             agent,
+            false,
             CHAT,
             None,
             &create(json!({"in_minutes": 30.0})),
@@ -632,6 +662,7 @@ mod tests {
             &db,
             owner,
             AgentId::new(),
+            false,
             CHAT,
             None,
             &json!({"action": "delete", "id": job.id.to_string()}),
@@ -646,6 +677,7 @@ mod tests {
                 &db,
                 owner,
                 agent,
+                false,
                 CHAT,
                 None,
                 &create(json!({"in_minutes": minutes})),
@@ -657,6 +689,7 @@ mod tests {
             &db,
             owner,
             agent,
+            false,
             CHAT,
             None,
             &create(json!({"in_minutes": 99})),
@@ -677,6 +710,7 @@ mod tests {
                 &db,
                 owner,
                 agent,
+                false,
                 Some("webhook:01999999-0000-7000-8000-000000000000"),
                 Some("chat"),
                 &input,
@@ -709,14 +743,23 @@ mod tests {
         .await
         .unwrap();
         cron::set_enabled(&db, job.id, false).await.unwrap();
-        let listed = run(&db, owner, agent, CHAT, None, &json!({"action": "list"}))
-            .await
-            .unwrap();
+        let listed = run(
+            &db,
+            owner,
+            agent,
+            false,
+            CHAT,
+            None,
+            &json!({"action": "list"}),
+        )
+        .await
+        .unwrap();
         assert!(listed.contains("done"), "{listed}");
         let refused = run(
             &db,
             owner,
             agent,
+            false,
             CHAT,
             None,
             &json!({"action": "resume", "id": job.id.to_string()}),
@@ -724,5 +767,37 @@ mod tests {
         .await
         .unwrap_err();
         assert!(refused.contains("already ran"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn held_tasks_are_listed_as_held_and_only_paused_or_deleted() {
+        let (db, owner, agent) = setup().await;
+        let daily = create(json!({"every": "daily 08:00"}));
+        run(&db, owner, agent, false, CHAT, None, &daily)
+            .await
+            .unwrap();
+        let id = cron::list_for_agent(&db, agent).await.unwrap()[0]
+            .id
+            .to_string();
+        let held = |input: Value| {
+            let db = db.clone();
+            async move { run(&db, owner, agent, true, CHAT, None, &input).await }
+        };
+        let listed = held(json!({"action": "list"})).await.unwrap();
+        assert!(
+            listed.contains(crate::cron::HELD) && listed.contains("held, due "),
+            "{listed}"
+        );
+        let refused = held(daily).await.unwrap_err();
+        assert!(refused.contains(crate::cron::HELD), "{refused}");
+        held(json!({"action": "pause", "id": id})).await.unwrap();
+        let refused = held(json!({"action": "resume", "id": id}))
+            .await
+            .unwrap_err();
+        assert!(refused.contains(crate::cron::HELD), "{refused}");
+        let listed = held(json!({"action": "list"})).await.unwrap();
+        assert!(listed.contains("paused"), "{listed}");
+        held(json!({"action": "delete", "id": id})).await.unwrap();
+        assert!(cron::list_for_agent(&db, agent).await.unwrap().is_empty());
     }
 }

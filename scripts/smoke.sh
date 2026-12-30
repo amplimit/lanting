@@ -45,10 +45,14 @@ LOG_DIR="${RUNNER_TEMP:-/tmp}"
 GATEWAY_LOG="$LOG_DIR/lanting-gateway.log"
 LANTING_AGE_KEY="${LANTING_AGE_KEY:-lanting-smoke-canary}" nohup lanting start >"$GATEWAY_LOG" 2>&1 &
 GW_PID=$!
+SWITCH_AGENTS=()
 cleanup() {
     if [ -n "${AGENT_ID:-}" ]; then
         curl -fs --max-time 5 -X POST "$GATEWAY_URL/agents/$AGENT_ID/stop" -o /dev/null || true
     fi
+    for id in "${SWITCH_AGENTS[@]}"; do
+        curl -fs --max-time 5 -X POST "$GATEWAY_URL/agents/$id/stop" -o /dev/null || true
+    done
     kill "$GW_PID" 2>/dev/null || true
     # The next gateway (CI starts more) needs this one's locks.
     wait "$GW_PID" 2>/dev/null || true
@@ -97,6 +101,56 @@ done
 [ "$CONNECTED" = "true" ] \
     || { tail -100 "$GATEWAY_LOG" >&2; die "agent never connected to socket"; }
 ok "agent connected (WebChat endpoint will now accept WS upgrades)"
+
+# What spawning an agent with both network switches on, or can_access_network
+# alone off, does to its network namespace and to the host (issue #548).
+# Without the egress proxy, so the first has a default route: the second must
+# have neither that nor a link.
+check_network_switches() {
+    local access id pid link route
+    for access in true false; do
+        id=$(curl -fs -X POST "$GATEWAY_URL/agents" -H "Content-Type: application/json" \
+            -d '{"name":"network-access-'"$access"'","config":{"policy":{
+                 "permissions":{"can_access_network":'"$access"'},
+                 "network_policy":{"egress_allowed":true,"egress_proxy":false}}}}' | jq -r .id)
+        [ -n "$id" ] && [ "$id" != "null" ] || die "cannot create an agent with can_access_network=$access"
+        SWITCH_AGENTS+=("$id")
+        curl -fs -X POST "$GATEWAY_URL/agents/$id/start" -o /dev/null \
+            || die "cannot start an agent with can_access_network=$access"
+        pid=""
+        for _ in $(seq 1 60); do
+            pid=$(pgrep -x -f "[^ ]*lanting-runtime --agent-id $id .*" | head -1 || true)
+            [ -n "$pid" ] \
+                && [ "$(curl -fs "$GATEWAY_URL/agents/$id" | jq -r '.connected // false')" = "true" ] \
+                && break
+            sleep 1
+        done
+        [ -n "$pid" ] || die "no lanting-runtime process for agent $id"
+        # The link is made beside the start: waited for where there must be
+        # one, and given as long where there must be none.
+        for _ in $(seq 1 20); do
+            link=$(nsenter -t "$pid" -n ip -o link show | grep -v ': lo:' || true)
+            route=$(nsenter -t "$pid" -n ip route show default)
+            [ -n "$link" ] && [ -n "$route" ] && break
+            sleep 0.5
+        done
+        if [ "$access" = true ]; then
+            [ -n "$link" ] && [ -n "$route" ] \
+                || die "an agent that may reach every address has no link or no default route"
+            grep -q "$id" /sys/class/net/*/ifalias \
+                || die "the host's end of the link of agent $id is not found"
+        else
+            [ -z "$link" ] || die "an agent with can_access_network off has a link: $link"
+            [ -z "$route" ] || die "an agent with can_access_network off has a default route: $route"
+            [ -z "$(nsenter -t "$pid" -n ip -4 route show table main)" ] \
+                || die "an agent with can_access_network off has routes"
+            if grep -q "$id" /sys/class/net/*/ifalias; then
+                die "the host has a link for an agent with can_access_network off"
+            fi
+        fi
+    done
+    ok "an agent with can_access_network off gets no link and no default route, with egress_allowed on and no proxy"
+}
 
 case "${LANTING_SMOKE_EXPECT_SPAWNER:-}" in
     namespace)
@@ -245,6 +299,7 @@ case "${LANTING_SMOKE_EXPECT_SPAWNER:-}" in
                 die "an agent whose network goes through the proxy gets past the host with a route"
             fi
             ok "the agent reaches the internet only through the egress proxy"
+            check_network_switches
         else
             log "the agent has no network link (no iptables?); egress proxy not checked"
         fi

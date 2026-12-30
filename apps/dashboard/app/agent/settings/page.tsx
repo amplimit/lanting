@@ -986,7 +986,12 @@ function ScheduleTile({ jobs, onOpen }: { jobs: CronJobView[] | undefined; onOpe
     .sort((a, b) => a.next_run_at.localeCompare(b.next_run_at))[0];
   return (
     <Tile size="m" icon={Clock} label={t("sections.schedule")} onOpen={onOpen}>
-      {next ? (
+      {next?.held ? (
+        <>
+          <span className="datum datum-words">{t("tiles.held")}</span>
+          <span className="caption">{t("tiles.heldWhy")}</span>
+        </>
+      ) : next ? (
         <>
           <span className="datum">
             {format.dateTime(new Date(next.next_run_at), {
@@ -2774,6 +2779,8 @@ function ScheduledTasks({ agentId }: { agentId: string }) {
     }
   }
   if (!jobs) return error ? <p className="mt-10 text-sm" role="alert">{error}</p> : null;
+  // Off for the agent as a whole, so every task says the same.
+  const held = jobs.some((job) => job.held);
   return (
     <section className="mt-10 card px-4 py-4" aria-labelledby="tasks-title">
       <h3 id="tasks-title" className="display-h3 mb-2">
@@ -2782,6 +2789,13 @@ function ScheduledTasks({ agentId }: { agentId: string }) {
       <p className="mb-3 text-sm" style={{ color: "var(--color-body)" }}>
         {t("schedule.about")}
       </p>
+      {held && (
+        <p id="tasks-held" className="notice notice-attention mb-3" role="status">
+          {t.rich("schedule.held", {
+            code: (chunks) => <span className="font-mono">{chunks}</span>,
+          })}
+        </p>
+      )}
       {error && (
         <p className="mb-2 text-sm" role="alert" style={{ color: "var(--color-danger)" }}>
           {error}
@@ -2801,7 +2815,9 @@ function ScheduledTasks({ agentId }: { agentId: string }) {
                 <div className="text-xs" style={{ color: "var(--color-body)" }}>
                   {t("schedule.status", {
                     state: job.enabled
-                      ? "next"
+                      ? held
+                        ? "held"
+                        : "next"
                       : job.summary.startsWith("once") && new Date(job.next_run_at) <= new Date()
                         ? "done"
                         : "paused",
@@ -2820,17 +2836,19 @@ function ScheduledTasks({ agentId }: { agentId: string }) {
               <div className="flex gap-2">
                 <button
                   type="button"
-                  className="btn-ghost"
-                  disabled={busy}
-                  title={t("schedule.runNowTitle")}
+                  className="btn-ghost disabled:cursor-not-allowed disabled:opacity-40"
+                  disabled={busy || held}
+                  aria-describedby={held ? "tasks-held" : undefined}
+                  title={held ? undefined : t("schedule.runNowTitle")}
                   onClick={() => act(() => api.cron.runNow(agentId, job.id))}
                 >
                   {t("actions.runNow")}
                 </button>
                 <button
                   type="button"
-                  className="btn-ghost"
-                  disabled={busy}
+                  className="btn-ghost disabled:cursor-not-allowed disabled:opacity-40"
+                  disabled={busy || (held && !job.enabled)}
+                  aria-describedby={held && !job.enabled ? "tasks-held" : undefined}
                   onClick={() => act(() => api.cron.setEnabled(agentId, job.id, !job.enabled))}
                 >
                   {job.enabled ? t("schedule.pause") : t("schedule.resume")}

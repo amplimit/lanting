@@ -1537,7 +1537,10 @@ export type CronJobView = {
   summary: string;
   next_run_at: string;
   deliver: string;
+  /** Its own state: false when it is paused, or a one-shot that is done. */
   enabled: boolean;
+  /** Why the agent's tasks are held, none of them running (its policy has scheduling off). */
+  held?: string;
   last_run?: { started_at: string; error: string | null };
 };
 

@@ -7,6 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use lanting_core::CronJobId;
+use lanting_db::repo::agents::Agent;
 use lanting_db::repo::cron::{self, CronJob, CronRun, NewCronJob, Schedule};
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -142,6 +143,10 @@ pub struct CronJobView {
     pub created_at: DateTime<Utc>,
     /// The schedule in words, such as `cron 0 8 * * * in Asia/Shanghai`.
     pub summary: String,
+    /// Why the agent's jobs are held, none of them running whatever its
+    /// `enabled` says; `None` when they are not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<&'static str>,
     /// The latest run, in listings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run: Option<CronRunView>,
@@ -179,6 +184,7 @@ impl From<CronJob> for CronJobView {
             enabled_toolsets: j.enabled_toolsets,
             enabled: j.enabled,
             created_at: j.created_at,
+            held: None,
             last_run: None,
         }
     }
@@ -207,18 +213,39 @@ impl From<CronRun> for CronRunView {
     }
 }
 
+/// Why `agent`'s jobs are held now, when its policy has `can_schedule_cron`
+/// off.
+async fn held(state: &AppState, agent: &Agent) -> Option<&'static str> {
+    let policy =
+        crate::policy_resolver::for_session(&state.db, agent, state.trusted_proxies.is_some())
+            .await;
+    (!policy.permissions.can_schedule_cron).then_some(crate::cron::HELD)
+}
+
+/// Refuse what would have a job of `agent` run while its jobs are held.
+async fn refuse_held(state: &AppState, agent: &Agent) -> Result<(), ApiError> {
+    match held(state, agent).await {
+        Some(why) => Err(ApiError::Forbidden(format!(
+            "{why}: its scheduled jobs are held, and none can be made, resumed or run now until \
+             it is on"
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub async fn list(
     State(state): State<AppState>,
     user: AuthedUser,
     Path(agent_id): Path<String>,
 ) -> Result<Json<Vec<CronJobView>>, ApiError> {
     let agent = crate::api::agents::resolve_agent(&agent_id, &user, &state).await?;
-    let agent_id = agent.id;
-    let jobs = cron::list_for_agent(&state.db, agent_id).await?;
+    let jobs = cron::list_for_agent(&state.db, agent.id).await?;
+    let held = held(&state, &agent).await;
     let mut views = Vec::with_capacity(jobs.len());
     for job in jobs {
         let id = job.id;
         let mut view = CronJobView::from(job);
+        view.held = held;
         view.last_run = cron::list_runs_for_job(&state.db, id, 1)
             .await?
             .into_iter()
@@ -238,16 +265,9 @@ pub async fn create(
     let agent = crate::api::agents::resolve_agent(&agent_id, &user, &state).await?;
     let agent_id = agent.id;
 
-    // Policy enforcement: `can_schedule_cron` is a per-user
-    // capability (the owner's team role for a team agent); refuse here
-    // before INSERT so a denied user can never get a cron job into the table.
-    let user_policy = crate::policy_resolver::for_owner(&state.db, &agent).await;
-    if !user_policy.permissions.can_schedule_cron {
-        return Err(ApiError::Forbidden(
-            "this user's policy does not allow scheduling cron jobs (can_schedule_cron=false)"
-                .into(),
-        ));
-    }
+    // Refused before INSERT, so a denied user can never get a cron job into
+    // the table.
+    refuse_held(&state, &agent).await?;
 
     if req.wake_check.is_some() {
         let multi_user = state.trusted_proxies.is_some();
@@ -339,12 +359,17 @@ pub async fn update(
         return Err(ApiError::NotFound);
     }
     if let Some(enabled) = req.enabled {
+        if enabled {
+            refuse_held(&state, &agent).await?;
+        }
         cron::set_enabled(&state.db, job_id, enabled).await?;
     }
     let updated = cron::find_by_id(&state.db, job_id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    Ok(Json(updated.into()))
+    let mut view = CronJobView::from(updated);
+    view.held = held(&state, &agent).await;
+    Ok(Json(view))
 }
 
 pub async fn delete(
@@ -400,14 +425,8 @@ pub async fn run_now(
     if job.agent_id != agent.id {
         return Err(ApiError::NotFound);
     }
-    // As when a task is made: the owner's policy must let them schedule.
-    let policy = crate::policy_resolver::for_owner(&state.db, &agent).await;
-    if !policy.permissions.can_schedule_cron {
-        return Err(ApiError::Forbidden(
-            "this user's policy does not allow scheduling cron jobs (can_schedule_cron=false)"
-                .into(),
-        ));
-    }
+    // As when a task is made.
+    refuse_held(&state, &agent).await?;
     let run_id = state
         .cron_scheduler
         .run_now(&job)
@@ -490,6 +509,104 @@ mod tests {
                 made => assert!(made.is_ok() && !multi_user, "{multi_user}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn held_jobs_are_listed_as_held_and_not_made_resumed_or_run() {
+        let (state, id) = crate::auth::tests::state_with(false).await;
+        let agent = lanting_db::repo::agents::create(
+            &state.db,
+            lanting_db::repo::agents::NewAgent {
+                owner_id: id,
+                team_id: None,
+                name: "a",
+                config: serde_json::json!({}),
+            },
+        )
+        .await
+        .expect("agent");
+        let user = || AuthedUser {
+            id,
+            display_name: "u".into(),
+            operator: true,
+        };
+        let make = || {
+            let req = serde_json::from_value(serde_json::json!({
+                "name": "j", "prompt": "p", "schedule": { "interval_seconds": 3600 },
+            }))
+            .expect("request");
+            create(
+                State(state.clone()),
+                user(),
+                Path(agent.id.to_string()),
+                Json(req),
+            )
+        };
+        let turn = |job: &str, enabled: bool| {
+            update(
+                State(state.clone()),
+                user(),
+                Path((agent.id.to_string(), job.to_string())),
+                Json(UpdateCronRequest {
+                    enabled: Some(enabled),
+                }),
+            )
+        };
+        let listed = || list(State(state.clone()), user(), Path(agent.id.to_string()));
+        let runs = make().await.expect("made").1.0.id;
+        let paused = make().await.expect("made").1.0.id;
+        assert!(!turn(&paused, false).await.expect("pause").0.enabled);
+        assert!(
+            listed()
+                .await
+                .expect("list")
+                .0
+                .iter()
+                .all(|j| j.held.is_none())
+        );
+
+        let allow = |on: bool| {
+            lanting_db::repo::agents::update_config(&state.db, agent.id, None, move |_| {
+                Ok::<_, std::convert::Infallible>(
+                    serde_json::json!({"policy": {"permissions": {"can_schedule_cron": on}}}),
+                )
+            })
+        };
+        let _ = allow(false).await.expect("off");
+        let jobs = listed().await.expect("list").0;
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|j| j.held == Some(crate::cron::HELD)));
+        assert_eq!(
+            jobs.iter().filter(|j| j.enabled).count(),
+            1,
+            "their own state is as it was"
+        );
+        let refused = |e: ApiError| match e {
+            ApiError::Forbidden(why) => assert!(why.contains(crate::cron::HELD), "{why}"),
+            other => panic!("{other:?}"),
+        };
+        refused(make().await.expect_err("made while held"));
+        refused(turn(&paused, true).await.expect_err("resumed while held"));
+        let now = run_now(
+            State(state.clone()),
+            user(),
+            Path((agent.id.to_string(), runs.clone())),
+        );
+        refused(now.await.expect_err("run now while held"));
+        // Pausing goes on working.
+        let view = turn(&runs, false).await.expect("pause").0;
+        assert!(!view.enabled && view.held.is_some());
+
+        let _ = allow(true).await.expect("on");
+        assert!(turn(&paused, true).await.expect("resume").0.enabled);
+        assert!(
+            listed()
+                .await
+                .expect("list")
+                .0
+                .iter()
+                .all(|j| j.held.is_none())
+        );
     }
 
     #[test]
