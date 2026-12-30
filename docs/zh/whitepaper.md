@@ -78,6 +78,8 @@ Token 上限由网关在调用发出之前执行：按 key、按共用 key 的�
 
 | 公告 | 严重程度 | 发布日期 | 受影响版本 | 修复版本 | 内容 |
 |---|---|---|---|---|---|
+| [GHSA-5v2m-mf9m-4p74](https://github.com/amplimit/lanting/security/advisories/GHSA-5v2m-mf9m-4p74) | 高 | 2026-12-30 | 0.4.5 及以前 | 0.4.6 | 服务器上其他用户的程序（包括聊天应用的适配器）不用登录就能使用管理 API |
+| [GHSA-c2f8-289v-3qx3](https://github.com/amplimit/lanting/security/advisories/GHSA-c2f8-289v-3qx3) | 中 | 2026-12-29 | 0.4.4 及以前 | 0.4.5 | 关闭 `can_access_network` 后，Agent 仍可能访问网络 |
 | [GHSA-wg63-9rg2-2m9p](https://github.com/amplimit/lanting/security/advisories/GHSA-wg63-9rg2-2m9p) | 严重 | 2026-12-14 | 0.3.2 至 0.3.4 | 0.3.5 | 以 Claude Code 作为模型时，消息里的 `@路径` 会让它读取服务器上的文件 |
 | [GHSA-9r9q-v7xw-qgg5](https://github.com/amplimit/lanting/security/advisories/GHSA-9r9q-v7xw-qgg5) | 高 | 2026-12-14 | 0.3.4 及以前 | 0.3.5 | 多用户模式下，成员的 wake-check 脚本可以冒充任何用户 |
 | [GHSA-7ccv-xq4g-jw77](https://github.com/amplimit/lanting/security/advisories/GHSA-7ccv-xq4g-jw77) | 中 | 2026-12-08 | 0.3.2 及以前 | 0.3.3 | Agent 的工具可以读写它自己的数据库 |

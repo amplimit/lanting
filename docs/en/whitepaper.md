@@ -78,6 +78,8 @@ Report a vulnerability privately, through GitHub's private vulnerability reporti
 
 | Advisory | Severity | Published | Affected | Fixed in | What |
 |---|---|---|---|---|---|
+| [GHSA-5v2m-mf9m-4p74](https://github.com/amplimit/lanting/security/advisories/GHSA-5v2m-mf9m-4p74) | High | 2026-12-30 | up to 0.4.5 | 0.4.6 | Programs of other users on the server, chat app adapters included, could use the management API without signing in |
+| [GHSA-c2f8-289v-3qx3](https://github.com/amplimit/lanting/security/advisories/GHSA-c2f8-289v-3qx3) | Medium | 2026-12-29 | up to 0.4.4 | 0.4.5 | Turning off `can_access_network` did not cut an agent off from the network |
 | [GHSA-wg63-9rg2-2m9p](https://github.com/amplimit/lanting/security/advisories/GHSA-wg63-9rg2-2m9p) | Critical | 2026-12-14 | 0.3.2 to 0.3.4 | 0.3.5 | With Claude Code as a model, `@path` in a message had it read a file on the server |
 | [GHSA-9r9q-v7xw-qgg5](https://github.com/amplimit/lanting/security/advisories/GHSA-9r9q-v7xw-qgg5) | High | 2026-12-14 | up to 0.3.4 | 0.3.5 | In multi-user mode, a member's wake-check script could act as any user |
 | [GHSA-7ccv-xq4g-jw77](https://github.com/amplimit/lanting/security/advisories/GHSA-7ccv-xq4g-jw77) | Medium | 2026-12-08 | up to 0.3.2 | 0.3.3 | An agent's tools could read and write its own database |
