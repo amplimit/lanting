@@ -72,6 +72,10 @@ pub struct Attachment {
     /// A document whose text could not be read, and why (issue #230).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread: Option<Unread>,
+    /// An audio file not transcribed because the agent's policy has
+    /// transcription off (issue #548).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transcription_off: bool,
 }
 
 /// The pages of a PDF without a text layer (issue #230).
@@ -318,6 +322,7 @@ mod tests {
                 shown: vec![1, 2, 3],
             }),
             unread: None,
+            transcription_off: false,
         };
         assert_eq!(pdf.page_path(2), "inbox/.20261126-scan.pdf.page-2.jpg");
         assert!(!Attachment::in_inbox(&pdf.page_path(1)));

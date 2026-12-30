@@ -369,10 +369,10 @@ const agentSettings = {
     fetch:
       "<b>read web pages</b>: the gateway reads a page or PDF for the agent and answers its question about it with a model call, so it works without network access. The agent can read only links you sent it, search results and links on pages it read.",
     transcribe:
-      "<b>transcribe audio</b>: the gateway sends an audio file of the agent's workspace to the transcription service and gives the agent its transcript, counted against the agent's budget.",
-    noTranscription: " The gateway has no [transcription] set up, so it is not offered.",
+      "<b>transcribe audio</b>: the gateway sends voice messages the agent gets, and audio files of its workspace, to the transcription service and gives the agent the transcript, counted against the agent's budget. When off, no audio is sent there, from the next message on: the agent gets a voice message as a file and is told to ask for text.",
+    noTranscription: " The gateway has no [transcription] set up, so audio is not transcribed.",
     video:
-      "<b>watch videos</b>: the gateway sends a video of the agent's workspace and the agent's question to the gateway's video model and gives the agent its answer, counted against the agent's budget.",
+      "<b>watch videos</b>: the gateway sends a video of the agent's workspace and the agent's question to the gateway's video model and gives the agent its answer, counted against the agent's budget. When off, videos sent in chats do not go to the agent's own model either.",
     noVideo: " The gateway has no [video] set up, so it is not offered.",
     images:
       "<b>make pictures</b>: the gateway has an image model make a picture the agent describes, or change one of its workspace (which is sent there), on your credentials, and sends it to the conversation.",

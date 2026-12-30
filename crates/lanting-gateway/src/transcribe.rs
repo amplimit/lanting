@@ -68,6 +68,8 @@ pub const MAX_TRANSCRIPT_CHARS: usize = 20_000;
 /// How long a transcription may take: within what a channel adapter waits
 /// for its upload to be answered.
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+/// Why no audio of an agent whose policy does not allow it is transcribed.
+const OFF: &str = "this agent's policy does not allow transcribing audio";
 /// Transcriptions running at once; more wait their turn.
 static RUNNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
@@ -242,7 +244,21 @@ pub(crate) fn model_call<'a>(
             paid_by: None,
         },
         allowed: &policy.allowed_models,
+        transcribes: policy.permissions.transcribes(),
     }
+}
+
+/// Whether the policy of `agent`, as it is now, lets its audio be
+/// transcribed.
+pub async fn allowed_for(
+    db: &sqlx::SqlitePool,
+    agent: &lanting_db::repo::agents::Agent,
+    multi_user: bool,
+) -> bool {
+    crate::policy_resolver::for_session(db, agent, multi_user)
+        .await
+        .permissions
+        .transcribes()
 }
 
 /// Transcribe audio `bytes` in `format` sent in to `agent` with `how`: a
@@ -325,7 +341,7 @@ pub async fn run_tool(
 ) -> Result<Heard, String> {
     let policy = crate::policy_resolver::for_session(gateway.db, agent, gateway.multi_user).await;
     if !policy.permissions.transcribes() {
-        return Err("this agent's policy does not allow transcribing audio".into());
+        return Err(OFF.into());
     }
     let Some(_mine) = UserCall::take(TOOL_NAME, agent.owner_id) else {
         return Err(
@@ -413,6 +429,9 @@ pub struct ModelCall<'a> {
     pub billing: Billing,
     /// The models the agent's policy allows.
     pub allowed: &'a [String],
+    /// The agent's policy lets its audio be transcribed; else [`heard`],
+    /// which all audio goes through, sends none.
+    pub transcribes: bool,
 }
 
 /// Transcribe `bytes`, audio in `format` sent in to an agent: the
@@ -439,6 +458,8 @@ pub async fn transcribe(
 }
 
 /// The whole transcript of `bytes`, audio in `format`, trimmed; why not.
+/// The one place audio is sent to be transcribed from, so what
+/// `can_transcribe` says is held to here, whoever asks.
 async fn heard(
     how: &Transcription,
     http: &reqwest::Client,
@@ -446,6 +467,9 @@ async fn heard(
     bytes: Vec<u8>,
     format: &str,
 ) -> Result<String, String> {
+    if !call.transcribes {
+        return Err(OFF.into());
+    }
     if bytes.len() > MAX_AUDIO_BYTES {
         return Err(format!(
             "the file is over {} MB",
