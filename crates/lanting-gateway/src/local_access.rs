@@ -19,9 +19,12 @@
 //! for each one's secret. A connection from another host is none of this
 //! module's: `trust_header.allowed_proxies` decides about it.
 
+use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use axum::Json;
@@ -62,11 +65,33 @@ pub struct LocalAccess {
     /// Users of this host, by name or uid, who may use the management API
     /// besides root, the gateway's own user and the host's administrators;
     /// `*` for every user.
+    #[serde(deserialize_with = "names_or_uids")]
     pub users: Vec<String>,
 }
 
+/// Users as config.toml has them: a uid may be written as a number.
+fn names_or_uids<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(
+        untagged,
+        expecting = "a user of this host: a name in quotes, or a uid"
+    )]
+    enum User {
+        Uid(u32),
+        Name(String),
+    }
+    let users = Vec::<User>::deserialize(from)?;
+    Ok(users
+        .into_iter()
+        .map(|user| match user {
+            User::Uid(uid) => uid.to_string(),
+            User::Name(name) => name,
+        })
+        .collect())
+}
+
 /// Who opened the other end of a connection, as the kernel says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Owner {
     /// A process on this host, of this user.
     User(u32),
@@ -120,13 +145,57 @@ fn owner_of(stream: &TcpStream, peer: SocketAddr) -> Owner {
     let Ok(here) = stream.local_addr() else {
         return Owner::Unknown;
     };
-    let found = sock_diag(peer, here).or_else(|_| proc_net(peer, here));
+    judged(
+        sock_diag(peer, here),
+        || proc_net(peer, here),
+        || held(stream),
+        || from_this_host(peer, here),
+    )
+}
+
+/// Whether a connection from `peer` to `here`, this end's address, was made
+/// on this host: nothing else reaches loopback.
+fn from_this_host(peer: SocketAddr, here: SocketAddr) -> bool {
+    here.ip().to_canonical().is_loopback() || on_this_host(peer.ip())
+}
+
+/// The [`Owner`], by what `sock_diag` answered; where it knows no such
+/// socket, or cannot be asked, by what `/proc/net` says. A kernel without
+/// `tcp_diag` answers as one that has no such socket does, so for a
+/// connection from this host its "none" is never taken alone.
+fn judged(
+    diag: io::Result<Found>,
+    proc: impl FnOnce() -> io::Result<Found>,
+    held: impl Fn() -> bool,
+    here: impl FnOnce() -> bool,
+) -> Owner {
+    let found = match diag {
+        Ok(Found::None) | Err(_) => {
+            if !here() {
+                return Owner::Elsewhere;
+            }
+            // One that is gone already is in no table either.
+            if !held() {
+                return Owner::Unknown;
+            }
+            proc()
+        }
+        found => found,
+    };
     match found {
-        Ok(Some(uid)) if held(stream) => Owner::User(uid),
-        Ok(Some(_)) => Owner::Unknown,
-        Ok(None) | Err(_) if on_this_host(peer.ip()) => Owner::Unknown,
-        Ok(None) | Err(_) => Owner::Elsewhere,
+        Ok(Found::Of(uid)) if held() => Owner::User(uid),
+        _ => Owner::Unknown,
     }
+}
+
+/// A socket looked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// A process of this user holds it.
+    Of(u32),
+    /// It is there, but no process holds it, or it is not connected.
+    Unheld,
+    None,
 }
 
 const TCP_ESTABLISHED: u8 = 1;
@@ -172,10 +241,9 @@ const DIAG_ANSWER: usize = 72;
 const DIAG_UID: usize = 64;
 const DIAG_INODE: usize = 68;
 
-/// The user whose process holds the TCP socket from `of` to `to`, from the
-/// kernel's `sock_diag`, asked for that one socket; `None` when there is
-/// none, or no process holds it.
-fn sock_diag(of: SocketAddr, to: SocketAddr) -> std::io::Result<Option<u32>> {
+/// The TCP socket from `of` to `to`, from the kernel's `sock_diag`, asked
+/// for that one socket.
+fn sock_diag(of: SocketAddr, to: SocketAddr) -> io::Result<Found> {
     // SAFETY: no pointers; the descriptor returned is this process's own.
     let socket = unsafe {
         let fd = libc::socket(
@@ -257,7 +325,7 @@ fn diag_request(of: SocketAddr, to: SocketAddr) -> Vec<u8> {
     out
 }
 
-fn diag_answer(answer: &[u8]) -> std::io::Result<Option<u32>> {
+fn diag_answer(answer: &[u8]) -> io::Result<Found> {
     let cut = || std::io::Error::other("sock_diag gave no whole answer");
     let kind = answer
         .get(4..6)
@@ -274,7 +342,7 @@ fn diag_answer(answer: &[u8]) -> std::io::Result<Option<u32>> {
     if i32::from(kind) == libc::NLMSG_ERROR {
         let error = word(0)?.cast_signed().saturating_neg();
         return if error == libc::ENOENT {
-            Ok(None)
+            Ok(Found::None)
         } else {
             Err(std::io::Error::from_raw_os_error(error))
         };
@@ -285,15 +353,18 @@ fn diag_answer(answer: &[u8]) -> std::io::Result<Option<u32>> {
     let state = body.get(1).copied().unwrap_or_default();
     // The kernel reads the uid before the inode: with an inode, the socket
     // was still a process's when its uid was read.
-    let held = connected(state) && word(DIAG_INODE)? != 0;
-    Ok(if held { Some(word(DIAG_UID)?) } else { None })
+    if connected(state) && word(DIAG_INODE)? != 0 {
+        Ok(Found::Of(word(DIAG_UID)?))
+    } else {
+        Ok(Found::Unheld)
+    }
 }
 
-/// As [`sock_diag`], from `/proc/net/tcp` and `tcp6`, where a kernel or a
-/// container has no `sock_diag`. Read twice: a socket that still has its
-/// inode the second time had its process when the uid was read the first.
-fn proc_net(of: SocketAddr, to: SocketAddr) -> std::io::Result<Option<u32>> {
-    let read = || -> std::io::Result<Option<(u32, u64)>> {
+/// As [`sock_diag`], from `/proc/net/tcp` and `tcp6`. Read twice: a socket
+/// that still has its inode the second time had its process when the uid was
+/// read the first.
+fn proc_net(of: SocketAddr, to: SocketAddr) -> io::Result<Found> {
+    let read = || -> io::Result<Option<(u32, u64)>> {
         let four = std::fs::read_to_string("/proc/net/tcp")?;
         if let Some(found) = in_table(&four, of, to) {
             return Ok(Some(found));
@@ -303,10 +374,9 @@ fn proc_net(of: SocketAddr, to: SocketAddr) -> std::io::Result<Option<u32>> {
         Ok(in_table(&six, of, to))
     };
     let first = read()?;
-    Ok(if first.is_some() && first == read()? {
-        first.map(|(uid, _)| uid)
-    } else {
-        None
+    Ok(match first {
+        Some((uid, _)) if first == read()? => Found::Of(uid),
+        _ => Found::None,
     })
 }
 
@@ -394,73 +464,114 @@ struct Account {
     admin: bool,
 }
 
-/// `uid` in the host's user database.
-fn account(uid: u32) -> Account {
+/// The most a call may ask for to hold an entry of the user database.
+const ENTRY_MOST: usize = 1 << 20;
+
+/// `ask`ed with more and more room until its entry fits; `None` when there is
+/// no such entry.
+///
+/// # Errors
+///
+/// The database could not be read: whether there is one is not known.
+fn entry_of<T>(
+    mut ask: impl FnMut(&mut [u8]) -> (libc::c_int, Option<T>),
+) -> io::Result<Option<T>> {
     let mut buf = vec![0_u8; 16 * 1024];
-    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: the pointers are valid for the call, `buf` for its length.
-    let failed = unsafe {
-        libc::getpwuid_r(
-            uid,
-            entry.as_mut_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            &raw mut result,
-        )
-    };
-    if failed != 0 || result.is_null() {
-        return Account::default();
+    loop {
+        match ask(&mut buf) {
+            (0, entry) => return Ok(entry),
+            (libc::EINTR, _) => {}
+            (libc::ERANGE, _) if buf.len() < ENTRY_MOST => buf.resize(buf.len() * 2, 0),
+            (error, _) => return Err(io::Error::from_raw_os_error(error)),
+        }
     }
-    // SAFETY: with a result, `entry` is filled in and its name a C string in
-    // `buf`, which lives until the end of this function.
-    let (name, gid) = unsafe {
-        let entry = entry.assume_init();
-        (
-            std::ffi::CStr::from_ptr(entry.pw_name).to_owned(),
-            entry.pw_gid,
-        )
+}
+
+/// `uid` in the host's user database; without a name when it has none there.
+///
+/// # Errors
+///
+/// The database could not be read, so nothing is known of `uid`.
+fn account(uid: u32) -> io::Result<Account> {
+    let found = entry_of(|buf| {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: the pointers are valid for the call, `buf` for its length.
+        // With a result, `entry` is filled in and its name a C string in
+        // `buf`, copied here.
+        unsafe {
+            let error = libc::getpwuid_r(
+                uid,
+                entry.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &raw mut result,
+            );
+            let found = (error == 0 && !result.is_null()).then(|| {
+                let entry = entry.assume_init();
+                (
+                    std::ffi::CStr::from_ptr(entry.pw_name).to_owned(),
+                    entry.pw_gid,
+                )
+            });
+            (error, found)
+        }
+    })?;
+    let Some((name, gid)) = found else {
+        return Ok(Account::default());
     };
-    let mut groups = vec![0; 1024];
+    let groups = groups_of(&name, gid)?;
+    let mut admin = false;
+    for group in ADMIN_GROUPS {
+        admin |= group_id(group)?.is_some_and(|gid| groups.contains(&gid));
+    }
+    Ok(Account {
+        // As it is, so that a name that is not text is still seen to start
+        // as a helper's does.
+        name: Some(name.to_string_lossy().into_owned()),
+        admin,
+    })
+}
+
+/// The groups of the user `name`, whose own is `gid`.
+fn groups_of(name: &std::ffi::CStr, gid: libc::gid_t) -> io::Result<Vec<libc::gid_t>> {
+    // As many as the kernel lets a process have.
+    let mut groups = vec![0; 65_536];
     let mut count = libc::c_int::try_from(groups.len()).unwrap_or_default();
     // SAFETY: `groups` is valid for writes of `count` ids.
     let listed =
         unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &raw mut count) };
-    groups.truncate(if listed < 0 {
-        0
-    } else {
-        usize::try_from(count).unwrap_or_default()
-    });
-    Account {
-        admin: ADMIN_GROUPS
-            .iter()
-            .filter_map(|group| group_id(group))
-            .any(|gid| groups.contains(&gid)),
-        name: name.into_string().ok(),
+    if listed < 0 {
+        return Err(io::Error::other("the user's groups could not be listed"));
     }
+    groups.truncate(usize::try_from(count).unwrap_or_default());
+    Ok(groups)
 }
 
-fn group_id(name: &str) -> Option<libc::gid_t> {
-    let name = std::ffi::CString::new(name).ok()?;
-    let mut buf = vec![0_u8; 64 * 1024];
-    let mut entry = std::mem::MaybeUninit::<libc::group>::uninit();
-    let mut result: *mut libc::group = std::ptr::null_mut();
-    // SAFETY: the pointers are valid for the call, `buf` for its length.
-    let failed = unsafe {
-        libc::getgrnam_r(
-            name.as_ptr(),
-            entry.as_mut_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            &raw mut result,
-        )
-    };
-    // SAFETY: with a result, `entry` is filled in.
-    (failed == 0 && !result.is_null()).then(|| unsafe { entry.assume_init().gr_gid })
+/// The id of the group `name`; `None` when there is no such group.
+fn group_id(name: &str) -> io::Result<Option<libc::gid_t>> {
+    let name = std::ffi::CString::new(name)?;
+    entry_of(|buf| {
+        let mut entry = std::mem::MaybeUninit::<libc::group>::uninit();
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: the pointers are valid for the call, `buf` for its length;
+        // with a result, `entry` is filled in.
+        unsafe {
+            let error = libc::getgrnam_r(
+                name.as_ptr(),
+                entry.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &raw mut result,
+            );
+            let found = (error == 0 && !result.is_null()).then(|| entry.assume_init().gr_gid);
+            (error, found)
+        }
+    })
 }
 
-/// Whether `uid` is known to run what handles strangers' input: an adapter,
-/// a wake-check script.
+/// Whether `uid` is one that adapters or wake-checks run as: a dynamic
+/// user, or one named as a helper of Lanting's. It may be another program's.
 fn handles_strangers(uid: u32, account: &Account) -> bool {
     DYNAMIC_USERS.contains(&uid)
         || account
@@ -470,30 +581,62 @@ fn handles_strangers(uid: u32, account: &Account) -> bool {
 }
 
 /// Whether the user `uid`, neither root nor the gateway's own, may use the
-/// management API; why not, and what to do, when not.
+/// management API; why not, and what to do, when not. `account` is what the
+/// user database says of them: when it could not be read, only a uid that is
+/// listed lets in.
 fn allowed(
     uid: u32,
-    account: &Account,
+    account: &io::Result<Account>,
     access: &LocalAccess,
     trust_header: bool,
 ) -> Result<(), String> {
-    let listed = access.users.iter().any(|user| {
-        user == EVERYONE || *user == uid.to_string() || Some(user) == account.name.as_ref()
-    });
-    let taken_for_the_proxy =
-        trust_header && access.users.is_empty() && !handles_strangers(uid, account);
+    if access
+        .users
+        .iter()
+        .any(|user| user == EVERYONE || *user == uid.to_string())
+    {
+        return Ok(());
+    }
+    let account = account.as_ref().map_err(|e| {
+        format!(
+            "the gateway could not look up the user with uid {uid} of its host ({e}), so it does \
+             not let them use its management API: run the command as root (sudo)"
+        )
+    })?;
+    let listed = access
+        .users
+        .iter()
+        .any(|user| Some(user) == account.name.as_ref());
+    let helper = handles_strangers(uid, account);
+    let taken_for_the_proxy = trust_header && access.users.is_empty() && !helper;
     if listed || account.admin || taken_for_the_proxy {
         return Ok(());
     }
-    let user = account.name.clone().unwrap_or_else(|| uid.to_string());
     let who = match &account.name {
         Some(name) => format!("the user {name} (uid {uid})"),
         None => format!("the uid {uid}"),
     };
-    if handles_strangers(uid, account) {
+    if account.name.as_deref() == Some(crate::cron::WAKECHECK_USERNAME) {
         return Err(format!(
-            "{who} of the gateway's host may not use its management API: it runs what handles \
-             other people's input, such as a chat app's adapter, which needs /api/v1/channel only"
+            "{who} of the gateway's host may not use its management API: wake-check scripts run \
+             as this user"
+        ));
+    }
+    if DYNAMIC_USERS.contains(&uid) {
+        return Err(format!(
+            "{who} of the gateway's host may not use its management API: systemd gives such uids \
+             to units with DynamicUser=yes, as chat apps' adapters are, and an adapter needs \
+             /api/v1/channel only. A reverse proxy needs a user of its own (User= in its unit), \
+             listed under [local_access] in the gateway's config.toml"
+        ));
+    }
+    let user = account.name.clone().unwrap_or_else(|| uid.to_string());
+    if helper {
+        return Err(format!(
+            "{who} of the gateway's host may not use its management API: chat apps' adapters have \
+             users named so, and an adapter needs /api/v1/channel only. If it is another \
+             program's, such as a reverse proxy's, add it to users under [local_access] in the \
+             gateway's config.toml: users = [\"{user}\"]"
         ));
     }
     Err(format!(
@@ -504,6 +647,31 @@ fn allowed(
          without a restart"
     ))
 }
+
+/// How often a refusal of one user is logged.
+const SAID_EVERY: Duration = Duration::from_secs(60);
+
+/// When the refusals of each user were last logged, and how many were not
+/// since. A user can only be refused as itself, so there are few.
+#[derive(Debug, Default)]
+struct Said(HashMap<Owner, (Instant, u64)>);
+
+impl Said {
+    /// Whether to log a refusal of `owner` at `now`, and then how many went
+    /// unlogged before it.
+    fn due(&mut self, owner: Owner, now: Instant) -> Option<u64> {
+        if let Some((last, unsaid)) = self.0.get_mut(&owner)
+            && now.saturating_duration_since(*last) < SAID_EVERY
+        {
+            *unsaid += 1;
+            return None;
+        }
+        let before = self.0.insert(owner, (now, 0));
+        Some(before.map_or(0, |(_, unsaid)| unsaid))
+    }
+}
+
+static SAID: LazyLock<Mutex<Said>> = LazyLock::new(Mutex::default);
 
 /// Stands before the management API: refuses a connection from this host
 /// whose user may not use it. On the dashboard's port, whoever the login let
@@ -524,8 +692,13 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
     let owner = request.extensions().get::<Owner>().copied();
     let access = state.local_access.load_full();
     let trust_header = state.trusted_proxies.is_some();
-    let refused = match owner.unwrap_or(Owner::Unknown) {
-        Owner::Elsewhere => None,
+    let owner = owner.unwrap_or(Owner::Unknown);
+    let refused = match owner {
+        // Without trust_header the gateway listens on loopback alone.
+        Owner::Elsewhere if trust_header => None,
+        Owner::Elsewhere => Some(
+            "the gateway takes no connection from another host without trust_header".to_string(),
+        ),
         // SAFETY: geteuid has no preconditions and cannot fail.
         Owner::User(uid) if uid == 0 || uid == unsafe { libc::geteuid() } => None,
         Owner::User(uid) => tokio::task::spawn_blocking(move || {
@@ -537,14 +710,27 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
         Owner::Unknown => Some(
             "the gateway could not tell which user of its host opened this connection, so it \
              does not answer it: try again. If every request is refused so, this kernel or \
-             container shows the gateway neither sock_diag nor /proc/net/tcp"
+             container shows the gateway neither sock_diag nor /proc/net/tcp (see Users of the \
+             host in configuration.md)"
                 .to_string(),
         ),
     };
     let Some(why) = refused else {
         return next.run(request).await;
     };
-    warn!(?owner, method = %request.method(), path, "refusing a user of this host: {why}");
+    let due = SAID
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .due(owner, Instant::now());
+    if let Some(unlogged) = due {
+        warn!(
+            ?owner,
+            method = %request.method(),
+            path,
+            unlogged,
+            "refusing a user of this host: {why}"
+        );
+    }
     let page = !path.starts_with("/api/") && !path.starts_with("/ws/");
     if request
         .extensions()
@@ -573,8 +759,9 @@ pub fn warn_open(access: &LocalAccess, proxies: Option<&[crate::auth::IpCidr]>) 
     {
         warn!(
             "trust_header takes the identity header from this host, and [local_access] users does \
-             not say which user the proxy runs as: every user but the chat apps' adapters' and \
-             the wake-checks' may set it. Name the proxy's, such as users = [\"www-data\"]"
+             not say which user the proxy runs as: every user may set it but those of units with \
+             DynamicUser=yes and those named lanting-... or havn-..., as adapters and wake-checks \
+             are. Name the proxy's, such as users = [\"www-data\"]"
         );
     }
 }
@@ -649,8 +836,22 @@ mod tests {
                 let (stream, peer) = accepted(listener).await;
                 assert_eq!(owner_of(&stream, peer), Owner::User(uid), "{to}");
                 let here = stream.local_addr().unwrap();
-                assert_eq!(sock_diag(peer, here).unwrap(), Some(uid), "{to}");
-                assert_eq!(proc_net(peer, here).unwrap(), Some(uid), "{to}");
+                assert_eq!(sock_diag(peer, here).unwrap(), Found::Of(uid), "{to}");
+                assert_eq!(proc_net(peer, here).unwrap(), Found::Of(uid), "{to}");
+                // A kernel without tcp_diag says that there is none, one
+                // without sock_diag nothing.
+                for diag in [
+                    Ok(Found::None),
+                    Err(io::Error::from_raw_os_error(libc::EPROTONOSUPPORT)),
+                ] {
+                    let owner = judged(
+                        diag,
+                        || proc_net(peer, here),
+                        || held(&stream),
+                        || from_this_host(peer, here),
+                    );
+                    assert_eq!(owner, Owner::User(uid), "{to}");
+                }
                 drop(client);
             }
         }
@@ -717,12 +918,116 @@ mod tests {
             out
         };
         let read = |bytes: &[u8]| diag_answer(bytes).ok();
-        assert_eq!(read(&answer(TCP_ESTABLISHED, 33, 9)), Some(Some(33)));
-        assert_eq!(read(&answer(TCP_FIN_WAIT2, 0, 0)), Some(None), "closed");
-        assert_eq!(read(&answer(2, 0, 9)), Some(None), "still connecting");
-        assert_eq!(read(&answer(10, 0, 9)), Some(None), "a listener");
+        assert_eq!(read(&answer(TCP_ESTABLISHED, 33, 9)), Some(Found::Of(33)));
+        assert_eq!(
+            read(&answer(TCP_FIN_WAIT2, 0, 0)),
+            Some(Found::Unheld),
+            "closed"
+        );
+        assert_eq!(
+            read(&answer(2, 0, 9)),
+            Some(Found::Unheld),
+            "still connecting"
+        );
+        assert_eq!(read(&answer(10, 0, 9)), Some(Found::Unheld), "a listener");
         assert_eq!(read(&answer(TCP_ESTABLISHED, 33, 9)[..60]), None, "cut");
         assert_eq!(read(&[]), None);
+        // As the kernel answers when it has none, and when it has no tcp_diag.
+        let mut none = vec![0_u8; 36];
+        none[4..6].copy_from_slice(&2_u16.to_ne_bytes());
+        none[16..20].copy_from_slice(&(-libc::ENOENT).to_ne_bytes());
+        assert_eq!(read(&none), Some(Found::None));
+        none[16..20].copy_from_slice(&(-libc::EPERM).to_ne_bytes());
+        assert_eq!(read(&none), None);
+    }
+
+    #[test]
+    fn a_socket_not_found_is_looked_for_again_and_never_taken_for_another_hosts() {
+        let unasked = || -> io::Result<Found> { panic!("/proc is not read") };
+        let failed = || io::Error::from_raw_os_error(libc::EPERM);
+        // Of this host: what /proc says, else unknown.
+        for diag in [Ok(Found::None), Err(failed())] {
+            let again = diag.as_ref().map(|f| *f).map_err(|_| failed());
+            let by = |proc: io::Result<Found>| {
+                let diag = again.as_ref().map(|f| *f).map_err(|_| failed());
+                judged(diag, || proc, || true, || true)
+            };
+            assert_eq!(by(Ok(Found::Of(33))), Owner::User(33));
+            assert_eq!(by(Ok(Found::None)), Owner::Unknown);
+            assert_eq!(by(Err(failed())), Owner::Unknown);
+            assert_eq!(
+                judged(diag, unasked, || false, || true),
+                Owner::Unknown,
+                "this end is gone"
+            );
+        }
+        assert_eq!(
+            judged(Ok(Found::Unheld), unasked, || true, || true),
+            Owner::Unknown
+        );
+        assert_eq!(
+            judged(Ok(Found::Of(33)), unasked, || false, || true),
+            Owner::Unknown
+        );
+        assert_eq!(
+            judged(Ok(Found::None), unasked, || true, || false),
+            Owner::Elsewhere
+        );
+    }
+
+    #[test]
+    fn a_uid_may_be_a_number_in_config_toml() {
+        let users = |text: &str| toml::from_str::<LocalAccess>(text).map(|a| a.users);
+        assert_eq!(
+            users("users = [33, \"ada\", \"1000\"]").unwrap(),
+            ["33", "ada", "1000"]
+        );
+        assert_eq!(users("").unwrap(), [""; 0]);
+        for wrong in ["users = [-1]", "users = [1.5]", "users = \"ada\""] {
+            assert!(users(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn refusals_of_one_user_are_logged_once_a_minute() {
+        let mut said = Said::default();
+        let now = Instant::now();
+        let (a, b) = (Owner::User(997), Owner::User(998));
+        assert_eq!(said.due(a, now), Some(0));
+        assert_eq!(said.due(a, now), None);
+        assert_eq!(said.due(a, now + SAID_EVERY / 2), None);
+        assert_eq!(said.due(b, now), Some(0), "another user's are not held");
+        assert_eq!(said.due(a, now + SAID_EVERY), Some(2));
+        assert_eq!(said.due(a, now + SAID_EVERY), None);
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_read_is_not_taken_for_none() {
+        assert_eq!(entry_of::<u32>(|_| (0, None)).unwrap(), None);
+        for error in [libc::EIO, libc::EMFILE, libc::ENOENT, libc::ERANGE] {
+            let failed = entry_of::<u32>(|_| (error, None)).unwrap_err();
+            assert_eq!(failed.raw_os_error(), Some(error));
+        }
+        // One larger than the room there was first.
+        let entry = entry_of(|buf| match buf.len() {
+            0..100_000 => (libc::ERANGE, None),
+            _ => (0, Some(7)),
+        });
+        assert_eq!(entry.unwrap(), Some(7));
+
+        // Then nobody is let in by it, not even as the proxy: only a uid that
+        // is listed.
+        let failed = || Err(io::Error::from_raw_os_error(libc::EIO));
+        let users = |users: &[&str]| LocalAccess {
+            users: users.iter().map(|u| (*u).to_string()).collect(),
+        };
+        for trust_header in [false, true] {
+            for access in [users(&[]), users(&["www-data"])] {
+                let why = allowed(33, &failed(), &access, trust_header).unwrap_err();
+                assert!(why.contains("could not look up"), "{why}");
+            }
+            assert!(allowed(33, &failed(), &users(&["33"]), trust_header).is_ok());
+        }
     }
 
     #[test]
@@ -761,6 +1066,11 @@ mod tests {
         // Documentation's, no host's.
         assert!(!on_this_host(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77))));
         assert!(!on_this_host("2001:db8::77".parse().unwrap()));
+        let at = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 1);
+        for here in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(from_this_host(at("192.0.2.77"), at(here)), "{here}");
+        }
+        assert!(!from_this_host(at("192.0.2.77"), at("192.0.2.1")));
     }
 
     #[test]
@@ -774,7 +1084,7 @@ mod tests {
         };
         let none = users(&[]);
         let may = |uid, account: &Account, access: &LocalAccess, trust_header| {
-            allowed(uid, account, access, trust_header).is_ok()
+            allowed(uid, &Ok(account.clone()), access, trust_header).is_ok()
         };
         let adapter = named("lanting-tg", false);
         let proxy = named("www-data", false);
@@ -810,10 +1120,19 @@ mod tests {
         assert!(!may(996, &named("havn-tg", false), &none, true));
         assert!(!may(61184, &Account::default(), &none, true));
 
-        let why = allowed(997, &adapter, &none, false).unwrap_err();
+        let why = allowed(997, &Ok(adapter.clone()), &none, false).unwrap_err();
         assert!(why.contains("lanting-tg (uid 997)"), "{why}");
+        assert!(why.contains("/api/v1/channel only"), "{why}");
+        let wakecheck = Ok(named("lanting-wakecheck", false));
+        let why = allowed(995, &wakecheck, &none, false).unwrap_err();
         assert!(!why.contains("[local_access]"), "not to be let in: {why}");
-        let why = allowed(33, &proxy, &none, false).unwrap_err();
+        // It may be no adapter's.
+        let why = allowed(61184, &Ok(Account::default()), &none, false).unwrap_err();
+        assert!(
+            why.contains("DynamicUser=yes") && why.contains("User="),
+            "{why}"
+        );
+        let why = allowed(33, &Ok(proxy.clone()), &none, false).unwrap_err();
         assert!(why.contains("www-data (uid 33)"), "{why}");
         assert!(why.contains("[local_access]"), "{why}");
         assert!(why.contains("users = [\"www-data\"]"), "{why}");
@@ -821,8 +1140,8 @@ mod tests {
 
     #[test]
     fn an_account_is_looked_up() {
-        assert_eq!(account(0).name.as_deref(), Some("root"));
-        assert_eq!(account(STRANGER), Account::default());
+        assert_eq!(account(0).unwrap().name.as_deref(), Some("root"));
+        assert_eq!(account(STRANGER).unwrap(), Account::default());
     }
 
     async fn asked(app: &Router, method: &str, path: &str, owner: Option<Owner>) -> (u16, String) {
@@ -865,6 +1184,7 @@ mod tests {
         ] {
             for owner in [
                 stranger,
+                Some(Owner::Elsewhere),
                 Some(Owner::User(0xEF00)),
                 Some(Owner::Unknown),
                 None,
@@ -951,6 +1271,8 @@ mod tests {
         };
         assert_eq!(call(Owner::User(0xEF00)).await, StatusCode::FORBIDDEN);
         assert_eq!(call(Owner::Unknown).await, StatusCode::FORBIDDEN);
+        // allowed_proxies says whether it may.
+        assert_eq!(call(Owner::Elsewhere).await, StatusCode::OK);
         assert_eq!(call(Owner::User(STRANGER)).await, StatusCode::OK);
     }
 }

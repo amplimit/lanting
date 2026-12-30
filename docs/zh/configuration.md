@@ -17,7 +17,7 @@ db_path = "~/.local/share/lanting/lanting.db"
 <a id="local-access"></a>
 ## 主机上的用户
 
-在网关主机上，root、网关运行所用的用户以及 `sudo` 和 `wheel` 组的成员无需登录就能使用管理 API 和 Dashboard（见[网关主机上信任谁](security.md#local-users)）。`[local_access]` 可以按用户名或 uid 再放行其他用户：
+在网关主机上，root、网关运行所用的用户以及 `sudo` 和 `wheel` 组的成员无需登录就能使用管理 API 和 Dashboard（见[网关主机上信任谁](security.md#local-users)）。`[local_access]` 可以按用户名或 uid（`33` 或 `"33"`）再放行其他用户：
 
 ```toml
 [local_access]
@@ -26,10 +26,15 @@ users = ["www-data", "ada"]   # 反向代理的用户、一位同事的用户
 
 它就地生效，可以写在文件末尾。列在这里的用户能做运维者能做的一切，所以绝不要列适配器的用户。以下情况需要它：
 
-- **本机上的反向代理配合 `trust_header`**：写代理运行所用的用户（nginx：Debian 和 Ubuntu 上是 `www-data`，其他发行版是 `nginx`；Caddy：`caddy`；可用 `ps -o user= -C nginx` 查看）。不写也能工作，但主机上的其他用户也能设置身份头，网关启动时会发出警告。一旦 `users` 列出了用户，就只有列出的才会被当作代理；
+- **本机上的反向代理配合 `trust_header`**：写代理运行所用的用户（nginx：Debian 和 Ubuntu 上是 `www-data`，其他发行版是 `nginx`；Caddy：`caddy`；可用 `ps -o user= -C nginx` 查看）。不写也能工作，但主机上的其他用户也能设置身份头，网关启动时会发出警告。一旦 `users` 列出了用户（比如一位同事），就只有列出的才会被当作代理，所以也要写上代理的用户；
 - **反向代理指向没有开启兰亭登录的 Dashboard**，例如由代理自己要求密码。改为开启[兰亭的登录](accounts.md#accounts)则不需要写；
+- **监控程序**，以自己的用户访问 `listen` 上除 `/healthz`（对所有人应答）以外的地址；
 - **不是主机管理员的人**，在登录关闭时使用 `lanting`、`curl` 或到 Dashboard 的 SSH 隧道；
 - **容器里的网关**，由容器外的程序进入容器的网络命名空间来访问：它的用户显示为 uid 65534，即 `nobody`。LXD 的 proxy 设备以容器的 root 身份连接，不需要写。
+
+用户和组只从 `/etc/passwd` 和 `/etc/group` 读取：兰亭的二进制是静态链接的，不会查询 SSSD 或 LDAP。因此来自目录服务的用户会被拒绝，管理员也一样，除非按 uid 列出（用 `id -u` 查看）；由 `/etc/sudoers.d` 中的文件允许使用 `sudo`、但不在 `sudo` 或 `wheel` 组里的用户，例如某些云镜像的默认用户，也会被拒绝，直到列出。这两种人都可以用 `sudo lanting`。读不到这两个文件时，只有 root、网关自己的用户和按 uid 列出的用户能进入。
+
+连接属于哪个用户，由内核告诉网关：先问 `sock_diag`；它查不到时（内核没有 `tcp_diag` 模块），再读 `/proc/net/tcp`。对同一用户的拒绝，每分钟最多记录一次日志。
 
 `"*"` 放行主机上的所有用户，包括适配器的用户，与 0.4.6 之前相同：只用于没有任何程序处理陌生人输入的主机，或内核无法告诉网关连接属于谁的情况。
 

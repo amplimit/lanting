@@ -49,7 +49,7 @@ use crate::webchat::WebChatRouter;
 
 /// Dedicated system user the wake-check subprocess setuid()s to.
 /// Created by `install.sh`; missing in dev environments — see [`resolve_wakecheck_creds`].
-const WAKECHECK_USERNAME: &str = "lanting-wakecheck";
+pub const WAKECHECK_USERNAME: &str = "lanting-wakecheck";
 
 /// Tick cadence.
 const TICK_INTERVAL: Duration = Duration::from_secs(60);

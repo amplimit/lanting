@@ -66,6 +66,13 @@ const TEMPLATE: &str = include_str!("../../../contrib/systemd/lanting-channel@.s
 /// Of [`TEMPLATE`], what keeps an adapter off this host's loopback.
 const LOOPBACK_DENIED: &str = "IPAddressDeny=localhost\n";
 const LOOPBACK_ALLOWED: &str = "IPAddressAllow=127.0.0.53 127.0.0.54\n";
+/// Where systemd reads its settings and units.
+const SYSTEMD_DIRS: &[&str] = &[
+    "/etc/systemd",
+    "/run/systemd",
+    "/usr/local/lib/systemd",
+    "/usr/lib/systemd",
+];
 
 /// The version of managed mode this Lanting speaks, as an adapter's
 /// `--capabilities` says it under `managed`.
@@ -210,13 +217,14 @@ impl Machine {
 
     /// [`TEMPLATE`] as `kind`'s adapter can run on this machine: let to the
     /// resolver on loopback that `/etc/resolv.conf` names, and to all of
-    /// loopback where a drop-in of its unit has it use something there.
+    /// loopback where a drop-in of its unit, or systemd's settings, have it use
+    /// something there.
     fn template_text(&self, kind: &str) -> String {
         if self.uses_loopback(kind) {
             return TEMPLATE
                 .replace(
                     LOOPBACK_DENIED,
-                    "# Not denied here: a drop-in of this unit may name a loopback address.\n",
+                    "# Not denied here: a drop-in or systemd's settings may name a loopback address.\n",
                 )
                 .replace(LOOPBACK_ALLOWED, "");
         }
@@ -233,36 +241,50 @@ impl Machine {
         TEMPLATE.replace(LOOPBACK_ALLOWED, &allowed)
     }
 
-    /// Whether a drop-in of `kind`'s template, or of an instance of it, names
-    /// a loopback address, or a file of settings that could.
+    /// Whether a drop-in of `kind`'s template, of an instance of it or of
+    /// every service, or systemd's own settings, whose `DefaultEnvironment=`
+    /// services get, name a loopback address, or a file of settings that
+    /// could.
     fn uses_loopback(&self, kind: &str) -> bool {
         let template = format!("{}@", adapter_name(kind));
-        [
-            "/etc/systemd/system",
-            "/run/systemd/system",
-            "/usr/local/lib/systemd/system",
-        ]
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(self.at(dir)).ok())
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            // systemd reads those of a name's prefixes, up to a `-`, too.
-            entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.strip_suffix(".service.d"))
-                .is_some_and(|unit| {
-                    unit.starts_with(&template)
-                        || (unit.ends_with('-') && template.starts_with(unit))
+        // Those of its manager.
+        let settings = SYSTEMD_DIRS.iter().flat_map(|dir| {
+            let dir = self.at(dir);
+            [dir.join("system.conf"), dir.join("system.conf.d")]
+        });
+        // Those of its units.
+        let drop_ins = ["system", "system.control"]
+            .iter()
+            .flat_map(|units| SYSTEMD_DIRS.iter().map(move |dir| self.at(dir).join(units)))
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                // systemd reads those of a name's prefixes, up to a `-`, too.
+                entry.file_name().to_str().is_some_and(|name| {
+                    name == "service.d"
+                        || name.strip_suffix(".service.d").is_some_and(|unit| {
+                            unit.starts_with(&template)
+                                || (unit.ends_with('-') && template.starts_with(unit))
+                        })
                 })
-        })
-        .filter_map(|entry| std::fs::read_dir(entry.path()).ok())
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|e| e == "conf"))
-        // One that cannot be read may name one.
-        .any(|entry| std::fs::read_to_string(entry.path()).map_or(true, |t| names_loopback(&t)))
+            })
+            .map(|entry| entry.path());
+        settings
+            .chain(drop_ins)
+            .flat_map(|path| match std::fs::read_dir(&path) {
+                Ok(files) => files
+                    .filter_map(Result::ok)
+                    .map(|file| file.path())
+                    .collect(),
+                Err(_) => vec![path],
+            })
+            .filter(|path| path.extension().is_some_and(|e| e == "conf"))
+            .any(|path| match std::fs::read_to_string(&path) {
+                Ok(text) => names_loopback(&text),
+                // One that cannot be read may name one.
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            })
     }
 
     fn record_path(&self, kind: &str) -> PathBuf {
@@ -1772,6 +1794,30 @@ mod tests {
             drop_in(unit, "");
         }
         assert_eq!(machine.template_text("telegram"), TEMPLATE);
+
+        // What every service gets.
+        for (path, text) in [
+            (
+                "/etc/systemd/system/service.d/proxy.conf",
+                "[Service]\nEnvironment=ALL_PROXY=socks5://127.0.0.1:1080\n",
+            ),
+            (
+                "/etc/systemd/system.conf",
+                "[Manager]\nDefaultEnvironment=HTTPS_PROXY=http://localhost:7890\n",
+            ),
+            (
+                "/usr/lib/systemd/system.conf.d/10-proxy.conf",
+                "[Manager]\nDefaultEnvironment=\"HTTPS_PROXY=http://127.0.0.1:7890\"\n",
+            ),
+        ] {
+            let path = machine.at(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            let text = machine.template_text("telegram");
+            assert!(!text.contains("\nIPAddress"), "{}", path.display());
+            std::fs::write(&path, "[Manager]\n#DefaultEnvironment=X=127.0.0.1\n").unwrap();
+            assert_eq!(machine.template_text("telegram"), TEMPLATE);
+        }
     }
 
     #[tokio::test]

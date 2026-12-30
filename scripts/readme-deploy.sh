@@ -104,6 +104,15 @@ else
     printf '\n[llm.base_url]\n%s\n' "$MOCK_ENTRY" | "${AS_ROOT[@]}" tee -a "$CONFIG" >/dev/null
 fi
 
+# The browser below, and this script, ask the gateway as whoever runs the
+# script, who need not be one of the server's administrators (the groups sudo
+# and wheel), whom the README's reader is: docs/en/configuration.md says to
+# name such a user.
+ME="$(id -un)"
+if ! "${AS_ROOT[@]}" grep -q '^\[local_access\]' "$CONFIG"; then
+    printf '\n[local_access]\nusers = ["%s"]\n' "$ME" | "${AS_ROOT[@]}" tee -a "$CONFIG" >/dev/null
+fi
+
 # README: `export LANTING_AGE_KEY=...`, `lanting start`.
 log "lanting start"
 "${AS_ROOT[@]}" env LANTING_AGE_KEY="$AGE_KEY" LANTING_SPAWNER="${LANTING_SPAWNER:-}" \
@@ -120,6 +129,9 @@ trap cleanup EXIT
 
 wait_for gateway "$GATEWAY_URL/healthz" 60 \
     || { tail -50 "$GATEWAY_LOG" >&2; die "gateway never became healthy"; }
+
+curl -fs -o /dev/null "$GATEWAY_URL/agents" \
+    || die "the gateway refuses the user $ME: $(curl -s "$GATEWAY_URL/agents")"
 
 # README: `lanting credential add anthropic sk-ant-...`.
 log "lanting credential add anthropic"
