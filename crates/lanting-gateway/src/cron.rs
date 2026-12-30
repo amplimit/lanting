@@ -1238,11 +1238,11 @@ mod tests {
         let config =
             |on: bool| serde_json::json!({"policy": {"permissions": {"can_schedule_cron": on}}});
         let s = make_scheduler(pool.clone());
-        let connect = async |on: bool| {
+        let connect = async |name: &str, on: bool| {
             let new = NewAgent {
                 owner_id: owner,
                 team_id: None,
-                name: "a",
+                name,
                 config: config(on),
             };
             let id = create_agent(&pool, new).await.expect("agent").id;
@@ -1288,7 +1288,7 @@ mod tests {
             prompts
         }
 
-        let (held, mut held_rx) = connect(false).await;
+        let (held, mut held_rx) = connect("held", false).await;
         let every = job(held, "every", &Schedule::Interval { seconds: 1 }).await;
         let reminder = job(held, "reminder", &once).await;
         let paused = job(held, "paused", &Schedule::Interval { seconds: 1 }).await;
@@ -1297,11 +1297,11 @@ mod tests {
             .expect("pause");
         // More held one-shots than one tick takes, due as long as another
         // agent's job.
-        let (crowd, _crowd_rx) = connect(false).await;
+        let (crowd, _crowd_rx) = connect("crowd", false).await;
         for _ in 0..TICK_BATCH_LIMIT {
             job(crowd, "waiting", &once).await;
         }
-        let (free, mut free_rx) = connect(true).await;
+        let (free, mut free_rx) = connect("free", true).await;
         job(free, "free", &once).await;
 
         for _ in 0..2 {
