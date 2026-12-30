@@ -2463,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "lanting-cli"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2488,7 +2488,7 @@ dependencies = [
 
 [[package]]
 name = "lanting-core"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "chrono",
  "jiff",
@@ -2505,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "lanting-db"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
@@ -2524,7 +2524,7 @@ dependencies = [
 
 [[package]]
 name = "lanting-gateway"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "age",
  "aho-corasick",
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "lanting-init"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "lanting-spawner",
  "libc",
@@ -2599,7 +2599,7 @@ dependencies = [
 
 [[package]]
 name = "lanting-proto"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "chrono",
  "lanting-core",
@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "lanting-runtime"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2647,7 +2647,7 @@ dependencies = [
 
 [[package]]
 name = "lanting-spawner"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "async-trait",
  "landlock",
