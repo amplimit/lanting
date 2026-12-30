@@ -121,9 +121,7 @@ pub async fn run(
             let job = own_job(db, agent, &scope, input).await?;
             let enabled = action == "resume";
             if enabled && !job.enabled {
-                if let Schedule::At { instant } = job.schedule
-                    && instant <= Utc::now()
-                {
+                if done(db, &job).await? {
                     return Err(format!(
                         "task \"{}\" already ran; create a new one instead",
                         job.name
@@ -388,8 +386,8 @@ async fn prune_done(db: &SqlitePool, agent: AgentId) -> Result<(), String> {
     let mut kept = jobs.len();
     for job in &jobs {
         if let Schedule::At { instant } = job.schedule
-            && !job.enabled
             && instant < cutoff
+            && done(db, job).await?
         {
             cron::delete(db, job.id)
                 .await
@@ -406,8 +404,10 @@ async fn prune_done(db: &SqlitePool, agent: AgentId) -> Result<(), String> {
 }
 
 /// Whether `job` is a one-shot that already ran.
-fn done(job: &cron::CronJob) -> bool {
-    matches!(job.schedule, Schedule::At { instant } if !job.enabled && instant <= Utc::now())
+async fn done(db: &SqlitePool, job: &cron::CronJob) -> Result<bool, String> {
+    cron::is_done(db, job)
+        .await
+        .map_err(|e| format!("looking up the task's runs failed: {e}"))
 }
 
 async fn list(
@@ -457,7 +457,7 @@ async fn list(
             if job.enabled {
                 let due = if held { "held, due" } else { "next" };
                 format!("{due} {}", tz.format(job.next_run_at, "%a %m-%d %H:%M"))
-            } else if done(&job) {
+            } else if done(db, &job).await? {
                 "done".to_string()
             } else {
                 "paused".to_string()
@@ -743,6 +743,34 @@ mod tests {
         .await
         .unwrap();
         cron::set_enabled(&db, job.id, false).await.unwrap();
+        // Paused past its time, as while its tasks were held: it never ran.
+        let act = |action: &str| json!({"action": action, "id": job.id.to_string()});
+        let listed = run(
+            &db,
+            owner,
+            agent,
+            false,
+            CHAT,
+            None,
+            &json!({"action": "list"}),
+        )
+        .await
+        .unwrap();
+        assert!(listed.contains("paused"), "{listed}");
+        sqlx::query("UPDATE cron_jobs SET schedule = 'at:2020-01-01T00:00:00Z' WHERE id = ?1")
+            .bind(job.id.to_string())
+            .execute(&db)
+            .await
+            .unwrap();
+        prune_done(&db, agent).await.unwrap();
+        run(&db, owner, agent, false, CHAT, None, &act("resume"))
+            .await
+            .expect("kept, and resumed");
+        cron::set_enabled(&db, job.id, false).await.unwrap();
+
+        cron::start_run(&db, "run", job.id, Utc::now())
+            .await
+            .unwrap();
         let listed = run(
             &db,
             owner,
@@ -767,6 +795,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(refused.contains("already ran"), "{refused}");
+        prune_done(&db, agent).await.unwrap();
+        assert!(cron::list_for_agent(&db, agent).await.unwrap().is_empty());
     }
 
     #[tokio::test]

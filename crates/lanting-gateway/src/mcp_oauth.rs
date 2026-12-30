@@ -1269,7 +1269,8 @@ impl OAuthHttpClient for Http {
 }
 
 /// Every 15 seconds, refresh the due tokens of running agents, at most
-/// [`PARALLEL_REFRESHES`] agents at once, and send each its new ones.
+/// [`PARALLEL_REFRESHES`] agents at once, and send each its new ones; and
+/// give agents back the tokens withheld while `can_use_mcp` was off.
 pub async fn refresh_loop(
     secrets: crate::secrets::SecretStore,
     registry: crate::agent_registry::AgentRegistry,
@@ -1293,6 +1294,7 @@ pub async fn refresh_loop(
                 }
             })
             .await;
+        secrets.give_back(&registry).await;
     }
 }
 

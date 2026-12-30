@@ -107,7 +107,7 @@ ok "agent connected (WebChat endpoint will now accept WS upgrades)"
 # Without the egress proxy, so the first has a default route: the second must
 # have neither that nor a link.
 check_network_switches() {
-    local access id pid link route
+    local access id pid link route routes
     for access in true false; do
         id=$(curl -fs -X POST "$GATEWAY_URL/agents" -H "Content-Type: application/json" \
             -d '{"name":"network-access-'"$access"'","config":{"policy":{
@@ -134,6 +134,12 @@ check_network_switches() {
             [ -n "$link" ] && [ -n "$route" ] && break
             sleep 0.5
         done
+        routes=$(nsenter -t "$pid" -n ip -4 route show table main || true)
+        # An agent that exited has no network either.
+        tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" | grep -q -- "lanting-runtime --agent-id $id " \
+            || { tail -50 "$GATEWAY_LOG" >&2; die "agent $id (can_access_network=$access) exited while its network was looked at"; }
+        [ "$(curl -fs "$GATEWAY_URL/agents/$id" | jq -r '.connected // false')" = "true" ] \
+            || { tail -50 "$GATEWAY_LOG" >&2; die "agent $id (can_access_network=$access) is not connected"; }
         if [ "$access" = true ]; then
             [ -n "$link" ] && [ -n "$route" ] \
                 || die "an agent that may reach every address has no link or no default route"
@@ -142,8 +148,7 @@ check_network_switches() {
         else
             [ -z "$link" ] || die "an agent with can_access_network off has a link: $link"
             [ -z "$route" ] || die "an agent with can_access_network off has a default route: $route"
-            [ -z "$(nsenter -t "$pid" -n ip -4 route show table main)" ] \
-                || die "an agent with can_access_network off has routes"
+            [ -z "$routes" ] || die "an agent with can_access_network off has routes: $routes"
             if grep -q "$id" /sys/class/net/*/ifalias; then
                 die "the host has a link for an agent with can_access_network off"
             fi

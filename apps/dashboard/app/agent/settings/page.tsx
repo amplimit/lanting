@@ -2818,7 +2818,7 @@ function ScheduledTasks({ agentId }: { agentId: string }) {
                       ? held
                         ? "held"
                         : "next"
-                      : job.summary.startsWith("once") && new Date(job.next_run_at) <= new Date()
+                      : job.summary.startsWith("once") && job.last_run
                         ? "done"
                         : "paused",
                     time: format.dateTime(new Date(job.next_run_at), { dateStyle: "medium", timeStyle: "short" }),

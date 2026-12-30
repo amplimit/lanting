@@ -142,6 +142,11 @@ pub fn operator_refuses(server: &lanting_core::McpServerConfig, operator: bool) 
 /// union of capabilities, because they're the same human. An agent created
 /// in a team is governed by [`for_team_member`] instead.
 pub async fn for_user(db: &SqlitePool, user_id: UserId) -> Policy {
+    user_policy(db, user_id).await.0
+}
+
+/// [`for_user`], and whether all of it could be read.
+async fn user_policy(db: &SqlitePool, user_id: UserId) -> (Policy, bool) {
     let mut base = Policy::default();
     let env_cap = max_agents_env_cap();
     base.max_agents = env_cap.unwrap_or(50);
@@ -150,12 +155,13 @@ pub async fn for_user(db: &SqlitePool, user_id: UserId) -> Policy {
         Ok(m) => m,
         Err(e) => {
             warn!(%user_id, error = %e, "team membership lookup failed; using the most restrictive policy");
-            return restrictive_fallback();
+            return (restrictive_fallback(), false);
         }
     };
     if memberships.is_empty() {
-        return base;
+        return (base, true);
     }
+    let mut read = true;
     let mut merged: Option<Policy> = None;
     for m in memberships {
         match lanting_db::repo::roles::find_by_id(db, m.role_id).await {
@@ -168,17 +174,20 @@ pub async fn for_user(db: &SqlitePool, user_id: UserId) -> Policy {
             Ok(None) => {
                 warn!(%user_id, role_id = %m.role_id, "membership references a missing role")
             }
-            Err(e) => warn!(%user_id, role_id = %m.role_id, error = %e, "role lookup failed"),
+            Err(e) => {
+                warn!(%user_id, role_id = %m.role_id, error = %e, "role lookup failed");
+                read = false;
+            }
         }
     }
     let Some(mut policy) = merged else {
         warn!(%user_id, "no role policy could be loaded; using the most restrictive policy");
-        return restrictive_fallback();
+        return (restrictive_fallback(), read);
     };
     if let Some(cap) = env_cap {
         policy.max_agents = policy.max_agents.min(cap);
     }
-    policy
+    (policy, read)
 }
 
 /// The policy of `user_id`'s role in `team_id`, with
@@ -186,32 +195,37 @@ pub async fn for_user(db: &SqlitePool, user_id: UserId) -> Policy {
 /// member (for example, removed after creating a team agent), or whose role
 /// cannot be loaded, gets the most restrictive policy.
 pub async fn for_team_member(db: &SqlitePool, user_id: UserId, team_id: TeamId) -> Policy {
+    team_member_policy(db, user_id, team_id).await.0
+}
+
+/// [`for_team_member`], and whether it could be read.
+async fn team_member_policy(db: &SqlitePool, user_id: UserId, team_id: TeamId) -> (Policy, bool) {
     let membership = match lanting_db::repo::team_memberships::find(db, user_id, team_id).await {
         Ok(Some(m)) => m,
         Ok(None) => {
             warn!(%user_id, %team_id, "not a member of the team; using the most restrictive policy");
-            return restrictive_fallback();
+            return (restrictive_fallback(), true);
         }
         Err(e) => {
             warn!(%user_id, %team_id, error = %e, "team membership lookup failed; using the most restrictive policy");
-            return restrictive_fallback();
+            return (restrictive_fallback(), false);
         }
     };
     let mut policy = match lanting_db::repo::roles::find_by_id(db, membership.role_id).await {
         Ok(Some(role)) => role.policy,
         Ok(None) => {
             warn!(%user_id, role_id = %membership.role_id, "membership references a missing role");
-            return restrictive_fallback();
+            return (restrictive_fallback(), true);
         }
         Err(e) => {
             warn!(%user_id, role_id = %membership.role_id, error = %e, "role lookup failed");
-            return restrictive_fallback();
+            return (restrictive_fallback(), false);
         }
     };
     if let Some(cap) = max_agents_env_cap() {
         policy.max_agents = policy.max_agents.min(cap);
     }
-    policy
+    (policy, true)
 }
 
 fn max_agents_env_cap() -> Option<u32> {
@@ -346,20 +360,28 @@ pub async fn for_owner(db: &SqlitePool, agent: &Agent) -> Policy {
     owner_policy(db, agent).await.0
 }
 
-/// [`for_owner`], and whether the owner's domain lists could be read.
-async fn owner_policy(db: &SqlitePool, agent: &Agent) -> (Policy, bool) {
-    let mut lists_read = true;
-    let mut policy = match agent.team_id {
-        Some(team_id) => for_team_member(db, agent.owner_id, team_id).await,
-        None => for_user(db, agent.owner_id).await,
+/// What of an owner's policy could be read.
+#[derive(Clone, Copy)]
+struct Read {
+    roles: bool,
+    /// Their own domain lists.
+    lists: bool,
+}
+
+/// [`for_owner`], and what of it could be read.
+async fn owner_policy(db: &SqlitePool, agent: &Agent) -> (Policy, Read) {
+    let (mut policy, roles) = match agent.team_id {
+        Some(team_id) => team_member_policy(db, agent.owner_id, team_id).await,
+        None => user_policy(db, agent.owner_id).await,
     };
+    let mut read = Read { roles, lists: true };
     let personal = match lanting_db::repo::users::domains(db, agent.owner_id).await {
         Ok(lists) => lists,
         Err(e) => {
             // Without the user's blocked domains, reading the web and
             // network egress are off rather than unguarded.
             warn!(user_id = %agent.owner_id, error = %e, "domain list lookup failed; turning web_fetch and egress off");
-            lists_read = false;
+            read.lists = false;
             unguarded(&mut policy);
             lanting_db::repo::users::UserDomains::default()
         }
@@ -370,7 +392,7 @@ async fn owner_policy(db: &SqlitePool, agent: &Agent) -> (Policy, bool) {
         &union(&net.blocked_domains, &personal.blocked_domains),
         operator_blocked_domains(),
     );
-    (policy, lists_read)
+    (policy, read)
 }
 
 /// Reading the web and network egress off, for a policy whose domain
@@ -384,13 +406,19 @@ fn unguarded(policy: &mut Policy) {
 /// who is calling, everyone's are, and otherwise those of everyone but the
 /// gateway's operators (issue #453). When this cannot be told, they are.
 pub async fn clamps(db: &SqlitePool, owner: UserId, multi_user: bool) -> bool {
-    multi_user
-        || !lanting_db::repo::logins::is_operator(db, owner)
-            .await
-            .unwrap_or_else(|e| {
-                warn!(%owner, error = %e, "could not tell whether a user is an operator");
-                false
-            })
+    read_clamps(db, owner, multi_user).await.unwrap_or(true)
+}
+
+/// [`clamps`], `None` when it cannot be told.
+async fn read_clamps(db: &SqlitePool, owner: UserId, multi_user: bool) -> Option<bool> {
+    if multi_user {
+        return Some(true);
+    }
+    lanting_db::repo::logins::is_operator(db, owner)
+        .await
+        .map(|operator| !operator)
+        .map_err(|e| warn!(%owner, error = %e, "could not tell whether a user is an operator"))
+        .ok()
 }
 
 /// Full per-session resolution chain: the owner's policy
@@ -416,6 +444,15 @@ pub async fn for_session(db: &SqlitePool, agent: &Agent, multi_user: bool) -> Po
     resolve(db, agent, multi_user, packs.as_deref()).await
 }
 
+/// [`for_session`], or `None` when the owner's roles, or whether they are an
+/// operator, could not be read and it is only the strictest policy in their
+/// place: for what is not to be decided by that.
+pub async fn read_for_session(db: &SqlitePool, agent: &Agent, multi_user: bool) -> Option<Policy> {
+    let packs = INSTALLED_PACKS.get().map(crate::packs::Packs::snapshot);
+    let (policy, read) = resolved(db, agent, multi_user, packs.as_deref()).await;
+    read.then_some(policy)
+}
+
 /// [`for_session`], by the installed packs `packs` (none without them).
 pub async fn resolve(
     db: &SqlitePool,
@@ -423,8 +460,20 @@ pub async fn resolve(
     multi_user: bool,
     packs: Option<&crate::packs::Installed>,
 ) -> Policy {
-    let multi_user = clamps(db, agent.owner_id, multi_user).await;
-    let (mut owner, lists_read) = owner_policy(db, agent).await;
+    resolved(db, agent, multi_user, packs).await.0
+}
+
+/// [`resolve`], and whether the owner's roles, and whether they are an
+/// operator, could be read.
+async fn resolved(
+    db: &SqlitePool,
+    agent: &Agent,
+    multi_user: bool,
+    packs: Option<&crate::packs::Installed>,
+) -> (Policy, bool) {
+    let clamped = read_clamps(db, agent.owner_id, multi_user).await;
+    let multi_user = clamped.unwrap_or(true);
+    let (mut owner, read) = owner_policy(db, agent).await;
     // On a single-user gateway the agents may hand tasks to subagents
     // (issue #222) and ask each other (issue #460) unless their own policy
     // turns it off: what they cost, and what they know, is the one user's.
@@ -447,7 +496,7 @@ pub async fn resolve(
         None => owner.clone(),
     };
     // An unclamped override must not turn them back on.
-    if !lists_read {
+    if !read.lists {
         unguarded(&mut policy);
     }
     if let Some(packs) = packs {
@@ -463,7 +512,7 @@ pub async fn resolve(
     if crate::secrets::protected(&agent.config) && policy.network_policy.egress_allowed {
         policy.network_policy.egress_proxy = true;
     }
-    policy
+    (policy, clamped.is_some() && read.roles)
 }
 
 /// Whether `server` runs as `other` does, the owner's chats aside: the same

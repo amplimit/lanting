@@ -34,7 +34,7 @@ use chrono::{DateTime, Utc};
 use lanting_core::{AgentId, CronJobId, MessageContent, OutboundMessage};
 use lanting_db::DbError;
 use lanting_db::repo::cron::{
-    self, CronJob, NewCronRun, RunOutcome, Schedule, advance_after_run, record_run,
+    self, CronJob, NewCronRun, RunOutcome, Schedule, advance_after_run, finish_run, record_run,
 };
 use lanting_proto::{CronOutcome, CronTick, GatewayToAgent};
 use sqlx::SqlitePool;
@@ -249,6 +249,7 @@ impl CronScheduler {
                 _ => CronError::NotRunning,
             });
         }
+        self.note_one_shot(job, &run_id).await;
         // A reminder run now is done: not run again at its time, nor
         // resumed to be.
         if job.enabled
@@ -258,6 +259,16 @@ impl CronScheduler {
             warn!(job_id = %job.id, error = %e, "could not mark a one-shot run now as done");
         }
         Ok(run_id)
+    }
+
+    /// Note that one-shot `job` was sent as `run_id`: whether it ran is how
+    /// one that is done is told from one that was paused.
+    async fn note_one_shot(&self, job: &CronJob, run_id: &str) {
+        if matches!(job.schedule, Schedule::At { .. })
+            && let Err(e) = cron::start_run(&self.db, run_id, job.id, Utc::now()).await
+        {
+            warn!(job_id = %job.id, error = %e, "could not note that a one-shot ran");
+        }
     }
 
     pub async fn run(self) {
@@ -305,6 +316,8 @@ impl CronScheduler {
     /// The agents with jobs due at `now` that may not run, their recurring
     /// ones moved on to their next time. Left out of the tick's batch as a
     /// whole: one-shots waiting in it would keep other agents' jobs out.
+    /// Those of an agent whose policy cannot be read wait for the next tick,
+    /// their time not skipped.
     async fn hold(&self, now: DateTime<Utc>) -> Result<Vec<AgentId>, DbError> {
         let mut held = Vec::new();
         for agent_id in cron::agents_due(&self.db, now).await? {
@@ -317,8 +330,13 @@ impl CronScheduler {
                     continue;
                 }
             };
-            let policy =
-                crate::policy_resolver::for_session(&self.db, &agent, self.multi_user).await;
+            let Some(policy) =
+                crate::policy_resolver::read_for_session(&self.db, &agent, self.multi_user).await
+            else {
+                warn!(%agent_id, "could not read the agent's policy; its due jobs wait for the next tick");
+                held.push(agent_id);
+                continue;
+            };
             if policy.permissions.can_schedule_cron {
                 continue;
             }
@@ -387,6 +405,7 @@ impl CronScheduler {
             crate::metrics::cron_run("failure");
             return;
         }
+        self.note_one_shot(&job, &run_id).await;
         if let Err(e) = advance_after_run(&self.db, &job, tick_at).await {
             warn!(%job_id, error = %e, "advance_after_run failed");
         }
@@ -628,8 +647,9 @@ impl CronScheduler {
             _ => "failure",
         });
 
-        record_run(
+        finish_run(
             &self.db,
+            &result.run_id,
             NewCronRun {
                 job_id,
                 started_at: run.dispatched_at,
@@ -1333,6 +1353,129 @@ mod tests {
         );
         assert!(!find(reminder).await.enabled, "done");
         assert!(!find(paused).await.enabled, "still paused");
+    }
+
+    #[tokio::test]
+    async fn a_policy_that_cannot_be_read_holds_jobs_without_skipping_their_time() {
+        use lanting_db::repo::{roles, team_memberships, teams};
+        let pool = lanting_db::connect_in_memory().await.expect("db");
+        let s = make_scheduler(pool.clone()).with_multi_user(true);
+        let (agent_id, job_id) = job_fixture(&pool).await;
+        let owner = lanting_db::repo::agents::find_by_id(&pool, agent_id)
+            .await
+            .expect("find")
+            .expect("agent")
+            .owner_id;
+        let team = teams::create(&pool, teams::NewTeam { name: "t" })
+            .await
+            .expect("team");
+        let policy = lanting_core::Policy::default();
+        let role = roles::create(
+            &pool,
+            roles::NewRole {
+                team_id: Some(team.id),
+                name: "r",
+                policy: &policy,
+            },
+        )
+        .await
+        .expect("role");
+        team_memberships::add(&pool, owner, team.id, role.id)
+            .await
+            .expect("member");
+        s.registry
+            .register(lanting_spawner::AgentHandle::new(agent_id, 1))
+            .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        s.registry.attach(agent_id, tx).await.expect("attach");
+        let due = async || {
+            cron::find_by_id(&pool, job_id)
+                .await
+                .expect("find")
+                .expect("job")
+                .next_run_at
+        };
+        let was = due().await;
+
+        let break_role = "UPDATE roles SET policy = 'not json' WHERE id = ?1";
+        sqlx::query(break_role)
+            .bind(role.id.to_string())
+            .execute(&pool)
+            .await
+            .expect("break");
+        s.tick_once().await;
+        assert!(
+            timeout(Duration::from_millis(300), rx.recv())
+                .await
+                .is_err(),
+            "not run unread"
+        );
+        assert_eq!(due().await, was, "its time is not skipped");
+
+        roles::set_policy(&pool, role.id, &policy)
+            .await
+            .expect("mend");
+        s.tick_once().await;
+        assert!(
+            matches!(
+                timeout(Duration::from_secs(5), rx.recv()).await,
+                Ok(Some(GatewayToAgent::CronTick(_)))
+            ),
+            "run at the next tick"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_one_shot_is_done_once_it_was_sent_and_its_run_is_one_row() {
+        let pool = lanting_db::connect_in_memory().await.expect("db");
+        let s = make_scheduler(pool.clone());
+        let (agent_id, _) = job_fixture(&pool).await;
+        let hour_ago = Utc::now() - chrono::Duration::hours(1);
+        let id = cron::create(
+            &pool,
+            cron::NewCronJob {
+                chat: None,
+                agent_id,
+                name: "r",
+                prompt: "r",
+                schedule: &Schedule::At { instant: hour_ago },
+                next_run_at: hour_ago,
+                wake_check: None,
+                deliver: "local",
+                enabled_toolsets: &[],
+            },
+        )
+        .await
+        .expect("job")
+        .id;
+        let job = async || {
+            cron::find_by_id(&pool, id)
+                .await
+                .expect("find")
+                .expect("job")
+        };
+        let done = async || cron::is_done(&pool, &job().await).await.expect("done");
+        cron::set_enabled(&pool, id, false).await.expect("pause");
+        assert!(!done().await, "paused, its time passed, never run");
+        cron::set_enabled(&pool, id, true).await.expect("resume");
+
+        s.registry
+            .register(lanting_spawner::AgentHandle::new(agent_id, 1))
+            .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        s.registry.attach(agent_id, tx).await.expect("attach");
+        s.dispatch(job().await, Utc::now()).await;
+        let Some(GatewayToAgent::CronTick(tick)) = rx.recv().await else {
+            panic!("a cron tick");
+        };
+        assert!(done().await, "sent, its result not here yet");
+        s.record_result(agent_id, result_for(id, &tick.run_id, "x".into()))
+            .await
+            .expect("result");
+        let runs = cron::list_runs_for_job(&pool, id, 10).await.expect("runs");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!(runs[0].finished_at.is_some() && runs[0].output_path.contains(&tick.run_id));
+        assert!(done().await);
     }
 
     #[tokio::test]

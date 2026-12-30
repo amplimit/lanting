@@ -420,12 +420,39 @@ pub struct NewCronRun<'a> {
     pub error: Option<&'a str>,
 }
 
+/// Note that run `run_id` of `job_id` was sent to its agent at `at`, until
+/// [`finish_run`] has its result: a one-shot whose run gives none still ran.
+pub async fn start_run(
+    pool: &SqlitePool,
+    run_id: &str,
+    job_id: CronJobId,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO cron_runs (id, job_id, started_at, output_path) VALUES (?1, ?2, ?3, '') \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(run_id)
+    .bind(job_id.to_string())
+    .bind(at.to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn record_run(pool: &SqlitePool, new: NewCronRun<'_>) -> Result<()> {
+    finish_run(pool, &uuid::Uuid::now_v7().to_string(), new).await
+}
+
+/// Record how run `run_id` went, noted by [`start_run`] or not.
+pub async fn finish_run(pool: &SqlitePool, run_id: &str, new: NewCronRun<'_>) -> Result<()> {
     sqlx::query(
         "INSERT INTO cron_runs (id, job_id, started_at, finished_at, output_path, silent, error) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT (id) DO UPDATE SET finished_at = excluded.finished_at, \
+             output_path = excluded.output_path, silent = excluded.silent, error = excluded.error",
     )
-    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(run_id)
     .bind(new.job_id.to_string())
     .bind(new.started_at.to_rfc3339())
     .bind(new.finished_at.map(|t| t.to_rfc3339()))
@@ -435,6 +462,15 @@ pub async fn record_run(pool: &SqlitePool, new: NewCronRun<'_>) -> Result<()> {
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Whether `job` is a one-shot that is done: it ran, and is not to run
+/// again. One paused before it ran is not, its time passed or not.
+pub async fn is_done(pool: &SqlitePool, job: &CronJob) -> Result<bool> {
+    if job.enabled || !matches!(job.schedule, Schedule::At { .. }) {
+        return Ok(false);
+    }
+    Ok(!list_runs_for_job(pool, job.id, 1).await?.is_empty())
 }
 
 pub async fn list_runs_for_job(
